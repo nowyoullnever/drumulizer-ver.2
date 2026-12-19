@@ -1,0 +1,59 @@
+MSVC 1944
+fs 44100
+stereo_0.5s_ms 49.1357
+PASS unaligned length
+PASS reconstruction
+PASS stereo anti-phase T
+PASS stationary probe in S
+PASS no signal invented
+PASS 2 ms pre-roll and fades
+PASS linked sample peak
+PASS T survives short decay
+PASS gain invariance and stable tie
+PASS silent descriptor excluded
+PASS invalid range
+PASS invalid knob
+PASS unequal channels
+PASS long buffer rejected
+PASS NaN rejected
+PASS short buffer
+PASS short buffer
+PASS short buffer
+PASS short buffer
+PASS scan partial final bin
+PASS scan chunk invariance and antiphase
+fs 48000
+stereo_0.5s_ms 53.8783
+PASS unaligned length
+PASS reconstruction
+PASS stereo anti-phase T
+PASS stationary probe in S
+PASS no signal invented
+PASS 2 ms pre-roll and fades
+PASS linked sample peak
+PASS T survives short decay
+PASS gain invariance and stable tie
+PASS silent descriptor excluded
+PASS invalid range
+PASS invalid knob
+PASS unequal channels
+PASS long buffer rejected
+PASS NaN rejected
+PASS short buffer
+PASS short buffer
+PASS short buffer
+PASS short buffer
+PASS scan partial final bin
+PASS scan chunk invariance and antiphase
+PASS quiet section plus loud section, exclude double
+PASS two within-bin onsets
+PASS silence gives no candidate
+PASS sustained fallback
+PASS first-sample impact protected
+PASS invalid region count
+600s_scan_ms 580.88 descriptor_bytes 1920000
+PASS 600s default region coverage
+PASS 600s positions
+PASS 600s plus one rejected
+PASS unsupported internal rate
+52 checks passed

@@ -1,0 +1,9 @@
+source_frames 28800000 bins 60000 candidates 24 attacks 12
+scan_incl_fixture_ms 629.922 detailed_ms 6114.56 total_ms 6744.48 checksum 12.9431
+peak_working_set_bytes 13180928
+source_frames 28800000 bins 60000 candidates 24 attacks 12
+scan_incl_fixture_ms 633.308 detailed_ms 6520.26 total_ms 7153.56 checksum 12.9431
+peak_working_set_bytes 13172736
+source_frames 28800000 bins 60000 candidates 24 attacks 12
+scan_incl_fixture_ms 649.106 detailed_ms 6208.96 total_ms 6858.07 checksum 12.9431
+peak_working_set_bytes 13168640

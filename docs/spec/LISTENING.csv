@@ -1,0 +1,1 @@
+﻿run_id,listener_id,source_fingerprint,source_type,position_frame,sample_rate,candidate_id,blind_id,matched_gain_db,manual_gain_db,attack_1to5_high_better,source_texture_1to5_high_better,melody_leak_1to5_low_better,artificial_tail_1to5_low_better,preference,failure_reason,notes

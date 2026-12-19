@@ -1,0 +1,34 @@
+# Build outputs
+build/
+lab-build/
+out/
+release/
+outputs/
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+
+# Reference ZIPs, author oracle scripts, test audio, and run outputs
+reference/
+oracle/
+runs/
+*.zip
+*.wav
+*.mp3
+*.flac
+*.bin
+*.local.json
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Node (if used later for optional shell/UI)
+node_modules/

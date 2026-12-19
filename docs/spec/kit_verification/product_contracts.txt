@@ -1,0 +1,51 @@
+fs=44100
+PASS minimum
+PASS one frame short
+PASS maximum
+PASS one frame over
+PASS cropped
+PASS negative
+PASS minimum
+PASS one frame short
+PASS maximum
+PASS one frame over
+PASS cropped
+PASS negative
+PASS file position
+PASS C equals Lab
+PASS aligned RMS ceiling antiphase
+PASS file position
+PASS C equals Lab
+PASS aligned RMS ceiling antiphase
+PASS short read rejected
+PASS no silence amplification
+fs=48000
+PASS minimum
+PASS one frame short
+PASS maximum
+PASS one frame over
+PASS cropped
+PASS negative
+PASS minimum
+PASS one frame short
+PASS maximum
+PASS one frame over
+PASS cropped
+PASS negative
+PASS file position
+PASS C equals Lab
+PASS aligned RMS ceiling antiphase
+PASS file position
+PASS C equals Lab
+PASS aligned RMS ceiling antiphase
+PASS short read rejected
+PASS no silence amplification
+PASS center
+PASS corners
+PASS 10201 positions
+PASS nonfinite
+PASS old source
+PASS old target
+PASS target-independent source view
+PASS old controls
+48 checks passed

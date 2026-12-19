@@ -1,0 +1,80 @@
+ID,첫 단계,검사 항목,동봉된 관련 증거,제품 검증 상태,결과 파일,비고
+PR-01,P6,실행 중 네트워크 차단 확인,,NOT_RUN,,P5/P6 UI 통합 후 검증
+PR-02,P1,SOURCE 단독으로 후보 획득,v2_engine_tests | cli_smoke,PASS,docs/reports/P1_P4_REPORT.md,
+PR-03,P4,동일 시점·다른 감쇠 TARGET 비교,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,청취 평가는 NOT_LISTENED
+PR-04,P1,무음·재료 부족 시 내장음 미추가,v2_engine_tests | core,PASS,docs/reports/P1_P4_REPORT.md,
+PR-05,P2,동일 파일 3회 후보 ID·잠금,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+PR-06,P6,두 모드 KIT 저장 및 재열기,cli_smoke,NOT_RUN,,DRUMULIZE CLI 완료; UI/모드 통합 미실시
+PR-07,미정,기본 루프 입력 방식,,OPEN_DECISION,,사용자 결정 대기
+AR-01,P0,코어 UI 종속성 없음,CMake build,PASS,docs/reports/P0_BASELINE.md,
+AR-02,P1,메모리/파일 리더 동일 PCM,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+AR-03,P1,취소 시 미완료 캐시 비노출,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+AR-04,P1,청취 게인 변경 시 저장본 불변,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+AR-05,P2,Undo 묶음과 revision 단조 증가,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+AR-06,P5,오디오 콜백 무할당·무락,v2_engine_tests (harness),NOT_RUN,,오프라인 PlaybackBridge만 통과; 실제 장치 미실시
+AR-07,P6,오류 시 기존 파일·표시 유지,,NOT_RUN,,P5/P6 미실시
+SS-01,P2,의존 revision만 변경,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+SS-02,P2,오래된 완료 결과 폐기,v2_engine_tests | product_contracts,PASS,docs/reports/P1_P4_REPORT.md,
+SS-03,P2,A->B->C 역순 완료 시 C 유지,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+SS-04,P5,큐 포화·교체 시 안전 회수,v2_engine_tests (harness),NOT_RUN,,오프라인 하네스 통과; 실제 장치 미실시
+SS-05,P2,LRU 캐시·취소 항목 미게시,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+IN-01,P1,WAV PCM16/24/float32; MP3 별도,v2_engine_tests,NOT_RUN,,WAV 3종 PASS; MP3 미구현
+IN-02,P1,44.1/48kHz 길이 경계 ±1프레임,product_contracts,PASS,docs/reports/P1_P4_REPORT.md,
+IN-03,P5,긴 파일 구간 선택 UI,,NOT_RUN,,P5 미실시
+IN-04,P1,96kHz->48kHz 리샘플링 및 좌표,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+IN-05,P1,NaN/Inf/피크 초과 오류 주입,v2_engine_tests | core,PASS,docs/reports/P1_P4_REPORT.md,
+IN-06,P1,첫/마지막 프레임·짧은 읽기·프리롤,product_contracts | core | v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+AN-01,P1,블록 크기 무관 Probe 일치,core | ten_minute_chain,PASS,docs/reports/P0_BASELINE.md,
+AN-02,P2,동일 RMS 음색 변화 flux 비교,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+AN-03,P1,12구역 시간 분산,core | ten_minute_chain,PASS,docs/reports/P0_BASELINE.md,
+AN-04,P1,문턱 경계·중복 억제,core,PASS,docs/reports/P0_BASELINE.md,
+AN-05,P1,부분 읽기 원본 위치 매핑,core | product_contracts,PASS,docs/reports/P0_BASELINE.md,
+AN-06,P1,무음·지속음·짧은 입력 구분,core | v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+ST-01,P0,길이/레이트 초과·256 비정렬,core,PASS,docs/reports/P0_BASELINE.md,
+ST-02,P0,S/T/N 및 역상 확인,core,PASS,docs/reports/P0_BASELINE.md,
+ST-03,P0,짝수 중앙값·0패딩 오라클,,SKIP,docs/reports/P0_BASELINE.md,외부 decomposeSTN.py 미번들
+ST-04,P0,재결합 오차·충격 보존,core,PASS,docs/reports/P0_BASELINE.md,
+ST-05,P0,Python 오라클 14행 대조,,SKIP,docs/reports/P0_BASELINE.md,외부 decomposeSTN.py 미번들
+PV-01,P1,첫/마지막 타격 동일 출력 프레임,product_contracts | core,PASS,docs/reports/P1_P4_REPORT.md,
+PV-02,P1,C와 Lab 동일성·피크 제한,v2_engine_tests | product_contracts,PASS,docs/reports/P1_P4_REPORT.md,
+PV-03,P1,A/B/C/D 4개 WAV·메트릭,cli_smoke | v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,청취 평가는 NOT_LISTENED
+PV-04,P1,공통 RMS 오차·무음 거부,v2_engine_tests | product_contracts,PASS,docs/reports/P1_P4_REPORT.md,
+PV-05,P5,비교 전환 크로스페이드 UI,,NOT_RUN,,P5 미실시
+MX-01,P2,IDENTITY 0/55/100 변화,,NOT_RUN,,스윕 수치 기록 미완
+MX-02,P3,CHARACTER 독립 후보/타격 고정,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+MX-03,P2,P/D 극단값 검사,core,NOT_RUN,,정량 감쇠 스윕 미완
+MX-04,P3,DIRT 0 바이패스·분리,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+MX-05,P3,101x101 XY 가중치 검사,product_contracts,PASS,docs/reports/P1_P4_REPORT.md,
+MX-06,P4,FIDELITY 대역 추종·누출 없음,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,청취 평가는 NOT_LISTENED
+MX-07,P2,민감도 변경 재디코딩 없음,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+MX-08,P3,4방향 단독·무음·피크,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,청취 평가는 NOT_LISTENED
+RS-01,P4,TARGET 교체 시 SOURCE/KIT 유지,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+RS-02,P4,TargetAnalysis PCM/경로 미포함,analysis.hpp,PASS,docs/reports/P1_P4_REPORT.md,구조적 분리
+RS-03,P4,describe 게인 불변·동률·무음,core,PASS,docs/reports/P0_BASELINE.md,
+RS-04,P4,역상·복합 대역 에너지 보존,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+RS-05,P4,동일 시점·상이 감쇠 쌍 구별,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+RS-06,P4,무음 출력 <=1e-8·프레임 일치,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+RS-07,P4,반복 결정성·대역 지표,v2_engine_tests | cli_smoke,PASS,docs/reports/P1_P4_REPORT.md,
+RS-08,P4,재료 부족 실패·내장음 미혼입,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+UI-01,P5,모드 왕복 상태 유지,,NOT_RUN,,P5 미실시
+UI-02,P5,파일 선택/드롭 동등성,,NOT_RUN,,P5 미실시
+UI-03,P5,패드 키보드·드래그 충돌,,NOT_RUN,,P5 미실시
+UI-04,P5,Undo/Redo UI 연동,,NOT_RUN,,코어 모델만 v2_engine_tests PASS
+UI-05,P5,기존 색상·패턴 비교,,NOT_RUN,,design/ 자산 준비 완료
+UI-06,P5,한/영 i18n·4배율 QA,,NOT_RUN,,P5 미실시
+UI-07,P5,실측 진행률·가짜 지표 제거,,NOT_RUN,,P5 미실시
+EX-01,P6,KIT 원샷 WAV·sidecar 재열기,cli_smoke,PASS,docs/reports/P1_P4_REPORT.md,
+EX-02,P6,LOOP/STEMS 합산 검사,,NOT_RUN,,미구현
+EX-03,P6,MIDI 옵션,,NOT_RUN,,PR-07 확정 이후
+EX-04,P6,헤더·재열기·청취 게인 제외,v2_engine_tests | cli_smoke,PASS,docs/reports/P1_P4_REPORT.md,
+EX-05,P6,충돌 회피·원자적 쓰기,v2_engine_tests,PASS,docs/reports/P1_P4_REPORT.md,
+EX-06,P6,Explorer/FL Studio 드래그,,NOT_RUN,,미실시
+QA-01,P0,CTest/오라클 구분 기록,P0_BASELINE.md,PASS,docs/reports/P0_BASELINE.md,
+QA-02,P0,10분 가상 PCM 검사,ten_minute_chain,PASS,docs/reports/P0_BASELINE.md,
+QA-03,P2,실파일 600s 시간·peak WS,drumulizer-lab bench,PASS,docs/reports/P1_P4_REPORT.md,peak 13.93 MiB / total 4.19 s (합성 WAV)
+QA-04,P2,환경·반복 기록,P1_P4_REPORT.md,PASS,docs/reports/P1_P4_REPORT.md,콜드/OS 캐시 비움 미분리
+QA-05,P2,블라인드 청취 평가,,NOT_LISTENED,,음원 및 평가자 필요
+QA-06,P2,청취 기반 결정표,,NOT_LISTENED,,음원 및 평가자 필요
+CL-01,P1,inspect JSON·ID 검증,cli_smoke,PASS,docs/reports/P1_P4_REPORT.md,
+CL-02,P1,compare 4 WAV·blind_key,cli_smoke,PASS,docs/reports/P1_P4_REPORT.md,
+CL-03,P1,bench JSON 시간 분리,cli_smoke | 600s bench,PASS,docs/reports/P1_P4_REPORT.md,
