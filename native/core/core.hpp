@@ -22,6 +22,8 @@ using Frame = std::int64_t;
 
 enum class Role { Source, Target };
 
+enum class Mode { Drumulize, Resynth };
+
 enum class RangeDecision { Ready, SelectRange, TooShort, Invalid };
 
 enum class ErrorCode {
@@ -36,8 +38,16 @@ enum class ErrorCode {
     PeakOverRange,
     Silent,
     NoCandidate,
+    LimitedMaterial,
+    PartialResult,
     TargetMissing,
     TargetSilent,
+    TargetNoEvents,
+    CatalogMissing,
+    CatalogInvalid,
+    NoAlternative,
+    FidelityInvalid,
+    TimingInvalid,
     DeviceLost,
     ExportIo,
     DiskFull,
@@ -89,6 +99,29 @@ inline bool acceptResult(const Stamp& current, const Stamp& done, bool usesTarge
     if (usesTarget && current.target != done.target) return false;
     if (usesSelection && current.selection != done.selection) return false;
     return true;
+}
+
+// Product-level request stamp separating mode, kit, rhythm, and monotonic serial (SES-02).
+struct RequestStamp {
+    Mode mode = Mode::Drumulize;
+    std::uint64_t source = 0;
+    std::uint64_t target = 0;
+    std::uint64_t kit = 0;
+    std::uint64_t rhythm = 0;
+    std::uint64_t controls = 0;
+    std::uint64_t format = 0;
+    std::uint64_t serial = 0;
+    bool operator==(const RequestStamp&) const = default;
+};
+
+inline bool publishable(const RequestStamp& current, const RequestStamp& done) noexcept {
+    if (current.mode != done.mode || current.serial != done.serial ||
+        current.source != done.source || current.kit != done.kit ||
+        current.controls != done.controls || current.format != done.format) {
+        return false;
+    }
+    return (current.mode == Mode::Drumulize) ? (current.rhythm == done.rhythm)
+                                             : (current.target == done.target);
 }
 
 class CancelToken {

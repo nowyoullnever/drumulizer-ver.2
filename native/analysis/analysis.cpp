@@ -378,7 +378,8 @@ std::vector<FluxComparisonRow> analyzeMultiBandFlux(const io::SourceReader& read
 TargetAnalysis analyzeTarget(const io::SourceReader& targetReader, core::CancelToken* cancel) {
     const auto& inf = targetReader.info();
     const int fs = inf.engineHz;
-    const int hop = fs / 100; // 10ms analysis frame
+    const int hop = std::max(1, fs / 200); // 5ms analysis frame (FIX-08: detects tight double hits)
+    const double hopMs = 1000.0 * static_cast<double>(hop) / static_cast<double>(fs);
     constexpr int kFft = 512;
     const int bins = kFft / 2 + 1;
 
@@ -400,7 +401,9 @@ TargetAnalysis analyzeTarget(const io::SourceReader& targetReader, core::CancelT
             throw core::EngineError(core::ErrorCode::ReadShort, "Short read in analyzeTarget");
         }
 
-        const core::Frame rmsFrames = std::min<core::Frame>(hop, avail);
+        // Measure RMS across the exact same kFft window as the spectrum so impacts in the
+        // second half of the FFT frame are never discarded (FIX-08).
+        const core::Frame rmsFrames = avail;
         double eSum = 0.0;
         for (core::Frame i = 0; i < rmsFrames; ++i) {
             double fe = 0.0;
@@ -437,7 +440,7 @@ TargetAnalysis analyzeTarget(const io::SourceReader& targetReader, core::CancelT
         return out;
     }
 
-    // Detect events via multi-band positive flux peaks + RMS rise, with 45ms refractory period.
+    // Multi-band positive spectral flux + RMS rise with 25ms refractory period (FIX-08).
     const std::size_t numFrames = out.envelope.size();
     std::vector<double> flux(numFrames, 0.0);
     double maxFlux = 0.0;
@@ -451,14 +454,16 @@ TargetAnalysis analyzeTarget(const io::SourceReader& targetReader, core::CancelT
         flux[i] = f;
         maxFlux = std::max(maxFlux, f);
     }
-    // Check frame 0 for first-sample impact.
     if (numFrames > 0 && out.envelope[0].totalRms >= maxRms * 0.15) {
-        flux[0] = maxFlux > 0.0 ? maxFlux * 0.5 : out.envelope[0].totalRms;
+        flux[0] = maxFlux > 0.0 ? maxFlux * 0.6 : out.envelope[0].totalRms;
     }
 
     const double fluxThresh = std::max(1e-6, maxFlux * 0.18);
-    const core::Frame minGap = static_cast<core::Frame>(fs * 45 / 1000);
+    const core::Frame minGap = static_cast<core::Frame>(fs * 25 / 1000); // 25ms (FIX-08)
     core::Frame lastOnset = -minGap - 1;
+
+    std::vector<std::size_t> peakBins;
+    std::vector<core::Frame> peakOnsets;
 
     for (std::size_t i = 0; i < numFrames; ++i) {
         if (flux[i] < fluxThresh) continue;
@@ -469,66 +474,129 @@ TargetAnalysis analyzeTarget(const io::SourceReader& targetReader, core::CancelT
         const core::Frame approxStart = out.envelope[i].startFrame;
         if (approxStart - lastOnset < minGap) continue;
 
-        // Refine exact onset inside this 10ms hop without leaking PCM outside TargetAnalysis.
-        const core::Frame avail = std::min<core::Frame>(hop, inf.engineFrames - approxStart);
+        const core::Frame avail = std::min<core::Frame>(kFft, inf.engineFrames - approxStart);
         drum::Channels local(static_cast<std::size_t>(inf.channels),
                              drum::Signal(static_cast<std::size_t>(avail), 0.0));
         targetReader.read(approxStart, avail, local, 0);
-        drum::Probe probe{0, static_cast<int>(avail), out.envelope[i].totalRms, 0.0, 0.0};
-        const int localHit =
-            core::ref::refine(local[0], inf.channels == 2 ? drum::View(local[1]) : drum::View{}, probe);
+        // Pick exact sample peak/onset inside the same kFft window where the flux peak appeared.
+        int localHit = 0;
+        double bestAmp = -1.0;
+        for (core::Frame j = 0; j < avail; ++j) {
+            double a = std::abs(local[0][static_cast<std::size_t>(j)]);
+            if (inf.channels == 2) a = std::max(a, std::abs(local[1][static_cast<std::size_t>(j)]));
+            if (a > bestAmp) {
+                bestAmp = a;
+                localHit = static_cast<int>(j);
+            }
+        }
+        // Walk back to start of rising edge (15% of local peak) within 4ms for tight attack alignment.
+        const double edgeThresh = bestAmp * 0.15;
+        const int walkBack = std::min(localHit, fs * 4 / 1000);
+        for (int k = 1; k <= walkBack; ++k) {
+            const core::Frame idx = static_cast<core::Frame>(localHit - k);
+            double a = std::abs(local[0][static_cast<std::size_t>(idx)]);
+            if (inf.channels == 2) a = std::max(a, std::abs(local[1][static_cast<std::size_t>(idx)]));
+            if (a < edgeThresh) {
+                localHit = static_cast<int>(idx + 1);
+                break;
+            }
+        }
         const core::Frame exactOnset = approxStart + localHit;
         if (exactOnset - lastOnset < minGap) continue;
         lastOnset = exactOnset;
+        peakBins.push_back(i);
+        peakOnsets.push_back(exactOnset);
+    }
 
-        // Estimate per-band energy and decay time (time to drop to -20 dB = 0.01 power ratio).
-        const std::size_t endFrame = std::min(numFrames, i + 25); // up to 250ms window
+    for (std::size_t pIdx = 0; pIdx < peakBins.size(); ++pIdx) {
+        const std::size_t i = peakBins[pIdx];
+        const core::Frame exactOnset = peakOnsets[pIdx];
+        const std::size_t obsFrames =
+            static_cast<std::size_t>(std::max(1, static_cast<int>(std::llround(250.0 / hopMs))));
+        const std::size_t endFrame = std::min(numFrames, i + obsFrames);
+
         std::array<double, 4> bandSum{};
         std::array<double, 4> bandPeak{};
+        std::array<std::size_t, 4> bandPeakIdx{i, i, i, i};
         std::array<double, 4> bandDecayMs{};
+        std::array<bool, 4> bandDecayMeasured{};
         double earlyE = 0.0;
         double tailE = 0.0;
+
         for (std::size_t f = i; f < endFrame; ++f) {
-            const double dtMs = static_cast<double>(f - i) * 10.0;
+            const double dtMs = static_cast<double>(f - i) * hopMs;
             double fe = 0.0;
             for (int b = 0; b < 4; ++b) {
-                const double e = out.envelope[f].energy[static_cast<std::size_t>(b)];
-                bandSum[static_cast<std::size_t>(b)] += e;
-                bandPeak[static_cast<std::size_t>(b)] =
-                    std::max(bandPeak[static_cast<std::size_t>(b)], e);
+                const auto ub = static_cast<std::size_t>(b);
+                const double e = out.envelope[f].energy[ub];
+                bandSum[ub] += e;
+                if (e > bandPeak[ub]) {
+                    bandPeak[ub] = e;
+                    bandPeakIdx[ub] = f;
+                }
                 fe += e;
             }
             if (dtMs <= 20.0) earlyE += fe;
             else tailE += fe;
         }
+
         double totalE = 0.0;
         for (int b = 0; b < 4; ++b) {
-            totalE += bandSum[static_cast<std::size_t>(b)];
-            const double targetThresh = bandPeak[static_cast<std::size_t>(b)] * 0.05;
-            double decay = 10.0;
-            if (bandPeak[static_cast<std::size_t>(b)] > 1e-16) {
-                for (std::size_t f = i + 1; f < endFrame; ++f) {
-                    if (out.envelope[f].energy[static_cast<std::size_t>(b)] <= targetThresh) {
-                        decay = static_cast<double>(f - i) * 10.0;
+            const auto ub = static_cast<std::size_t>(b);
+            totalE += bandSum[ub];
+            // FIX-04: unified T20 = time after band peak to reach 1% power (-20 dB).
+            const double targetThresh = bandPeak[ub] * 0.01;
+            double t20Ms = static_cast<double>(endFrame - bandPeakIdx[ub]) * hopMs;
+            bool measured = false;
+            if (bandPeak[ub] > 1e-16) {
+                for (std::size_t f = bandPeakIdx[ub] + 1; f < endFrame; ++f) {
+                    if (out.envelope[f].energy[ub] <= targetThresh) {
+                        t20Ms = static_cast<double>(f - bandPeakIdx[ub]) * hopMs;
+                        measured = true;
                         break;
                     }
-                    decay = static_cast<double>(f - i) * 10.0;
                 }
+            } else {
+                t20Ms = hopMs;
             }
-            bandDecayMs[static_cast<std::size_t>(b)] = decay;
+            bandDecayMs[ub] = std::max(hopMs, t20Ms);
+            bandDecayMeasured[ub] = measured;
         }
         if (totalE <= 1e-16) continue;
+
         std::array<double, 4> normBands{};
         for (int b = 0; b < 4; ++b) normBands[static_cast<std::size_t>(b)] = bandSum[b] / totalE;
 
+        // RES-03: normalized per-frame band amplitude envelope trajectory for temporal shaping.
+        std::vector<std::array<double, 4>> envNorm;
+        envNorm.reserve(endFrame - i);
+        for (std::size_t f = i; f < endFrame; ++f) {
+            std::array<double, 4> row{};
+            for (int b = 0; b < 4; ++b) {
+                const auto ub = static_cast<std::size_t>(b);
+                row[ub] = (bandPeak[ub] > 1e-16)
+                              ? std::clamp(std::sqrt(out.envelope[f].energy[ub] / bandPeak[ub]), 0.0, 1.0)
+                              : 0.0;
+            }
+            envNorm.push_back(row);
+        }
+
+        double evPeakRms = out.envelope[i].totalRms;
+        for (std::size_t f = i; f < std::min(endFrame, i + 4); ++f) {
+            evPeakRms = std::max(evPeakRms, out.envelope[f].totalRms);
+        }
+
         TargetEvent ev;
         ev.onsetFrame = exactOnset;
-        ev.strength = std::clamp(out.envelope[i].totalRms / maxRms, 0.0, 1.0);
+        ev.strength = std::clamp(evPeakRms / maxRms, 0.0, 1.0);
         ev.bandEnergy = normBands;
         ev.bandDecayMs = bandDecayMs;
+        ev.bandDecayMeasured = bandDecayMeasured;
+        ev.bandEnvNorm = std::move(envNorm);
+        ev.envHopMs = hopMs;
         ev.totalEnergy = totalE;
         ev.attackRatio = earlyE / std::max(1e-18, earlyE + tailE);
-        out.events.push_back(ev);
+        out.events.push_back(std::move(ev));
     }
     return out;
 }

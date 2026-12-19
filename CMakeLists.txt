@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(DrumulizerV2 VERSION 0.1.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.22)
+project(DrumulizerV2 VERSION 2.0.0 LANGUAGES CXX)
 
 enable_testing()
 
@@ -28,11 +28,17 @@ target_include_directories(d2_core PUBLIC native/core)
 target_link_libraries(d2_core PUBLIC drum_lab)
 d2_configure_target(d2_core)
 
-# native/io: WAV reader/writer & resampler
+# native/io: WAV streaming reader/writer & resampler
 add_library(d2_io STATIC native/io/wav.cpp)
 target_include_directories(d2_io PUBLIC native/io)
 target_link_libraries(d2_io PUBLIC d2_core)
 d2_configure_target(d2_io)
+
+# native/rhythm: independent PD rhythm catalog, exact integer timing, MIDI export
+add_library(d2_rhythm STATIC native/rhythm/rhythm.cpp)
+target_include_directories(d2_rhythm PUBLIC native/rhythm)
+target_link_libraries(d2_rhythm PUBLIC d2_core)
+d2_configure_target(d2_rhythm)
 
 # native/analysis: scan, deterministic IDs, flux, TargetAnalysis boundary
 add_library(d2_analysis STATIC native/analysis/analysis.cpp)
@@ -40,7 +46,7 @@ target_include_directories(d2_analysis PUBLIC native/analysis)
 target_link_libraries(d2_analysis PUBLIC d2_io)
 d2_configure_target(d2_analysis)
 
-# native/rendering: A/B/C/D, audition match, Material XY, RESYNTH, KIT export
+# native/rendering: PreparedShot, A/B/C/D, Material XY, RESYNTH, KIT export
 add_library(d2_rendering STATIC native/rendering/rendering.cpp)
 target_include_directories(d2_rendering PUBLIC native/rendering)
 target_link_libraries(d2_rendering PUBLIC d2_analysis)
@@ -52,20 +58,89 @@ target_include_directories(d2_session PUBLIC native/session)
 target_link_libraries(d2_session PUBLIC d2_rendering)
 d2_configure_target(d2_session)
 
-# native/device: header-only lock-free SPSC PlaybackBridge
+# native/application: shared DRUMULIZE loop, ActiveKit, session JSON, bundle export
+add_library(d2_app STATIC native/application/app_service.cpp)
+target_include_directories(d2_app PUBLIC native/application)
+target_link_libraries(d2_app PUBLIC d2_session d2_rhythm)
+d2_configure_target(d2_app)
+
+# native/device: header-only lock-free SPSC PlaybackBridge & LoopPlaybackEngine
 add_library(d2_device INTERFACE)
 target_include_directories(d2_device INTERFACE native/device)
 
 # native/cli: drumulizer-lab CLI
 add_executable(drumulizer-lab native/cli/main.cpp)
-target_link_libraries(drumulizer-lab PRIVATE d2_session d2_device)
+target_link_libraries(drumulizer-lab PRIVATE d2_app d2_device)
 if(WIN32)
   target_link_libraries(drumulizer-lab PRIVATE psapi shell32)
 endif()
 d2_configure_target(drumulizer-lab)
+add_custom_command(TARGET drumulizer-lab POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_SOURCE_DIR}/resources" "$<TARGET_FILE_DIR:drumulizer-lab>/resources")
 
 # native/tests: comprehensive P1-P4 + device suite
 add_executable(v2_tests native/tests/v2_tests.cpp)
-target_link_libraries(v2_tests PRIVATE d2_session d2_device)
+target_link_libraries(v2_tests PRIVATE d2_app d2_device)
 d2_configure_target(v2_tests)
 add_test(NAME v2_engine_tests COMMAND v2_tests)
+
+# native/tests: v2 product contract & regression suite (FIX-01..08, M1..M3)
+add_executable(product_tests native/tests/product_tests.cpp)
+target_link_libraries(product_tests PRIVATE d2_app d2_device)
+d2_configure_target(product_tests)
+add_custom_command(TARGET product_tests POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_SOURCE_DIR}/resources" "$<TARGET_FILE_DIR:product_tests>/resources")
+add_test(NAME v2_product_tests COMMAND product_tests
+         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+# Optional JUCE 8 Standalone Windows GUI Application (Drumulizer.exe)
+set(DRUMULIZER_JUCE_DIR "" CACHE PATH "Path to local JUCE 8 source checkout")
+if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
+  add_subdirectory("${DRUMULIZER_JUCE_DIR}" "${CMAKE_BINARY_DIR}/juce" EXCLUDE_FROM_ALL)
+
+  juce_add_gui_app(Drumulizer
+    PRODUCT_NAME "Drumulizer"
+    COMPANY_NAME "Drumulizer"
+    BUNDLE_ID "local.drumulizer.v2"
+    VERSION "2.0.0")
+
+  target_sources(Drumulizer PRIVATE
+    native/ui/Main.cpp
+    native/ui/MainComponent.cpp
+    native/ui/MainComponent.hpp
+    native/ui/AudioLoader.cpp
+    native/ui/AudioLoader.hpp)
+
+  target_include_directories(Drumulizer PRIVATE native/ui)
+
+  target_compile_definitions(Drumulizer PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:Drumulizer,JUCE_PRODUCT_NAME>"
+    JUCE_APPLICATION_VERSION_STRING="$<TARGET_PROPERTY:Drumulizer,JUCE_VERSION>"
+    JUCE_USE_MP3AUDIOFORMAT=1
+    JUCE_USE_FLAC=1
+    JUCE_WASAPI=1
+    JUCE_DIRECTSOUND=1
+    JUCE_STRICT_REFCOUNTEDPOINTER=1)
+
+  target_link_libraries(Drumulizer PRIVATE
+    d2_app
+    d2_device
+    juce::juce_gui_basics
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_recommended_config_flags)
+
+  if(MSVC)
+    target_compile_options(Drumulizer PRIVATE /utf-8 /fp:precise)
+    # Use global CMAKE_MSVC_RUNTIME_LIBRARY (static /MT in release packaging)
+  endif()
+
+  add_custom_command(TARGET Drumulizer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+      "${CMAKE_SOURCE_DIR}/resources" "$<TARGET_FILE_DIR:Drumulizer>/resources")
+endif()

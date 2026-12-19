@@ -1,5 +1,6 @@
 # Build outputs
 build/
+build-v2/
 lab-build/
 out/
 release/

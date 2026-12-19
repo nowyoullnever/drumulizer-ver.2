@@ -1,12 +1,15 @@
 #include "analysis.hpp"
+#include "app_service.hpp"
 #include "core.hpp"
 #include "json.hpp"
 #include "rendering.hpp"
+#include "rhythm.hpp"
 #include "wav.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -50,20 +53,88 @@ fs::path utf8ToPath(const std::string& s) {
     return fs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
+fs::path getExeDir() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (n > 0) return fs::path(buf).parent_path();
+#endif
+    return {};
+}
+
+bool hasFlag(const std::vector<std::string>& args, const std::string& flag) {
+    return std::find(args.begin(), args.end(), flag) != args.end();
+}
+
+// Strict single-option getter rejecting duplicate flags (CLI-02).
 std::string getOpt(const std::vector<std::string>& args, const std::string& flag,
                    const std::string& fallback = "") {
-    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
-        if (args[i] == flag) return args[i + 1];
+    bool found = false;
+    std::string val = fallback;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == flag) {
+            if (i + 1 >= args.size()) {
+                throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid,
+                                            "Missing value for flag: " + flag);
+            }
+            if (found) {
+                throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid,
+                                            "Duplicate flag: " + flag);
+            }
+            val = args[i + 1];
+            found = true;
+            ++i;
+        }
     }
-    return fallback;
+    return val;
 }
 
 std::vector<std::string> getOpts(const std::vector<std::string>& args, const std::string& flag) {
     std::vector<std::string> out;
     for (std::size_t i = 0; i + 1 < args.size(); ++i) {
-        if (args[i] == flag) out.push_back(args[i + 1]);
+        if (args[i] == flag) {
+            out.push_back(args[i + 1]);
+            ++i;
+        }
     }
     return out;
+}
+
+// Strict numeric parsers rejecting NaN/Inf/trailing garbage (FIX-03, CLI-02).
+double parseStrictDouble(const std::string& s, const std::string& name) {
+    if (s.empty()) throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid, name + " is empty");
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() + s.size() || !std::isfinite(v)) {
+        throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid,
+                                    "Invalid number for " + name + ": " + s);
+    }
+    return v;
+}
+
+std::uint64_t parseStrictU64(const std::string& s, const std::string& name) {
+    if (s.empty() || s[0] == '-') {
+        throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid,
+                                    "Invalid unsigned integer for " + name + ": " + s);
+    }
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (end != s.c_str() + s.size()) {
+        throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid,
+                                    "Invalid unsigned integer for " + name + ": " + s);
+    }
+    return static_cast<std::uint64_t>(v);
+}
+
+int parseStrictInt(const std::string& s, const std::string& name) {
+    if (s.empty()) throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid, name + " is empty");
+    char* end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (end != s.c_str() + s.size()) {
+        throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid,
+                                    "Invalid integer for " + name + ": " + s);
+    }
+    return static_cast<int>(v);
 }
 
 void writeTextFile(const fs::path& path, const std::string& text) {
@@ -72,6 +143,209 @@ void writeTextFile(const fs::path& path, const std::string& text) {
     if (!out) throw d2::core::EngineError(d2::core::ErrorCode::ExportIo, "Cannot write output file");
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     if (!out) throw d2::core::EngineError(d2::core::ErrorCode::ExportIo, "Failed writing output file");
+}
+
+void printUsage() {
+    std::cout << "Drumulizer v2 CLI (drumulizer-lab)\n"
+              << "Commands:\n"
+              << "  loop           --source <wav> --out <dir> [--bpm 60..240] [--bars 1|2|4|8]\n"
+              << "                 [--seed U64] [--rhythm ID] [--rhythm-bank <json>]\n"
+              << "                 [--format float32|pcm24] [--with-kit] [--with-stems] [--with-midi]\n"
+              << "  render-session --session <session.json> --out <dir> [--rhythm-bank <json>]\n"
+              << "  flux-compare   --source <wav> --out <flux.json>\n"
+              << "  inspect        --source <wav> --out <index.json> [--first N] [--end M] [--sensitivity S]\n"
+              << "  compare        --source <wav> --candidate-id <ID> --out <dir> [--identity I] [--punch P] [--decay D]\n"
+              << "  bench          --source <wav> --repeat <N> --out <metrics.json>\n"
+              << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24]\n"
+              << "  resynth        --source <wav> [--source <wav> ...] --target <wav> --out <dir>\n"
+              << "                 [--fidelity 0..1] [--identity I] [--punch P] [--decay D]\n"
+              << "                 [--character C] [--dirt R] [--mat-x X] [--mat-y Y]\n";
+}
+
+d2::rendering::MacroSettings parseMacrosFromArgs(const std::vector<std::string>& args) {
+    d2::rendering::MacroSettings m;
+    if (auto s = getOpt(args, "--identity"); !s.empty()) m.identity = parseStrictDouble(s, "--identity");
+    if (auto s = getOpt(args, "--punch"); !s.empty()) m.punch = parseStrictDouble(s, "--punch");
+    if (auto s = getOpt(args, "--decay"); !s.empty()) m.decay = parseStrictDouble(s, "--decay");
+    if (auto s = getOpt(args, "--character"); !s.empty()) m.character = parseStrictDouble(s, "--character");
+    if (auto s = getOpt(args, "--dirt"); !s.empty()) m.dirt = parseStrictDouble(s, "--dirt");
+    if (auto s = getOpt(args, "--mat-x"); !s.empty()) m.materialX = parseStrictDouble(s, "--mat-x");
+    if (auto s = getOpt(args, "--mat-y"); !s.empty()) m.materialY = parseStrictDouble(s, "--mat-y");
+    return m;
+}
+
+int cmdLoop(const std::vector<std::string>& args) {
+    const std::string srcStr = getOpt(args, "--source");
+    const std::string outStr = getOpt(args, "--out");
+    if (srcStr.empty() || outStr.empty()) {
+        std::cerr << "Usage: drumulizer-lab loop --source <wav> --out <dir> [--bpm 120] [--bars 2] [--seed 42]\n";
+        return 2;
+    }
+
+    const double bpm = parseStrictDouble(getOpt(args, "--bpm", "120"), "--bpm");
+    const int bpmMilli = static_cast<int>(std::llround(bpm * 1000.0));
+    const int bars = parseStrictInt(getOpt(args, "--bars", "2"), "--bars");
+    const std::uint64_t seed = parseStrictU64(getOpt(args, "--seed", "42"), "--seed");
+    const std::string rhythmId = getOpt(args, "--rhythm");
+    const std::string fmtStr = getOpt(args, "--format", "float32");
+    if (fmtStr != "float32" && fmtStr != "pcm24") {
+        throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid, "Invalid --format (use float32|pcm24)");
+    }
+    const auto fmt = (fmtStr == "pcm24") ? d2::io::WavFormat::Pcm24 : d2::io::WavFormat::Float32;
+    const auto macros = parseMacrosFromArgs(args);
+
+    std::string bankStr = getOpt(args, "--rhythm-bank");
+    fs::path bankPath = bankStr.empty() ? d2::rhythm::RhythmCatalog::findDefaultBankPath(getExeDir())
+                                        : utf8ToPath(bankStr);
+    const auto catalog = d2::rhythm::RhythmCatalog::loadFromFile(bankPath);
+
+    const auto t0 = Clock::now();
+    const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
+    const auto t1 = Clock::now();
+    const auto idx = d2::analysis::scanSource(reader);
+    if (idx.silent) {
+        throw d2::core::EngineError(d2::core::ErrorCode::Silent, "SOURCE is silent; loop not generated");
+    }
+    if (idx.candidates.empty()) {
+        throw d2::core::EngineError(d2::core::ErrorCode::NoCandidate, "No candidates detected in SOURCE");
+    }
+
+    const d2::rhythm::RhythmPattern* patPtr = nullptr;
+    if (!rhythmId.empty()) {
+        patPtr = catalog.findById(rhythmId);
+        if (!patPtr) {
+            throw d2::core::EngineError(d2::core::ErrorCode::NotFound, "Rhythm ID not found: " + rhythmId);
+        }
+    } else {
+        patPtr = &catalog.selectDeterministic(seed, 1, bars);
+    }
+
+    const auto t2 = Clock::now();
+    const auto kit = d2::app::buildActiveKit(reader, idx, macros, seed, 0);
+    const auto t3 = Clock::now();
+    auto loop = d2::app::renderDrumulizeLoop(kit, *patPtr, catalog.version(), bpmMilli, bars, seed,
+                                             1, 0, macros);
+    loop.timings.loadMs = elapsedMs(t0, t1);
+    loop.timings.scanMs = idx.scanMs;
+    loop.timings.shortlistMs = idx.shortlistMs;
+    loop.timings.kitPrepMs = elapsedMs(t2, t3);
+    loop.timings.totalMs = elapsedMs(t0, Clock::now());
+
+    if (!loop.ok) {
+        throw d2::core::EngineError(loop.status, loop.reason);
+    }
+
+    d2::app::BundleExportOptions eopts;
+    eopts.exportLoop = true;
+    eopts.exportKit = hasFlag(args, "--with-kit");
+    eopts.exportStems = hasFlag(args, "--with-stems");
+    eopts.exportMidi = hasFlag(args, "--with-midi");
+    eopts.exportManifest = true;
+    eopts.format = fmt;
+    eopts.avoidDirCollision = false;
+
+    const auto bRes = d2::app::exportLoopBundle(utf8ToPath(outStr), loop, macros, eopts);
+    if (!bRes.ok) {
+        throw d2::core::EngineError(d2::core::ErrorCode::ExportIo, bRes.errorMessage);
+    }
+
+    d2::app::SessionFileState ses;
+    ses.mode = d2::core::Mode::Drumulize;
+    ses.sourcePath = srcStr;
+    ses.sourceFingerprint = reader.info().contentFingerprint;
+    ses.sourceFirstFrame = reader.info().firstSourceFrame;
+    ses.sourceEndFrame = reader.info().endSourceFrame;
+    ses.sampleRate = loop.sampleRate;
+    ses.bpmMilli = bpmMilli;
+    ses.bars = bars;
+    ses.rhythmSeed = seed;
+    ses.kitSeed = seed;
+    ses.rhythmRevision = 1;
+    ses.kitRevision = 0;
+    ses.catalogVersion = catalog.version();
+    ses.rhythmId = patPtr->id;
+    ses.rhythmHash = patPtr->timingHash;
+    for (int i = 0; i < d2::app::kKitSlotCount; ++i) {
+        ses.kitCandidateIds[static_cast<std::size_t>(i)] = kit.slots[static_cast<std::size_t>(i)].candidateId;
+    }
+    ses.macros = macros;
+    ses.exportFormat = fmtStr;
+    d2::app::saveSessionJson(bRes.outputDir / "session.json", ses);
+    return 0;
+}
+
+int cmdRenderSession(const std::vector<std::string>& args) {
+    const std::string sesStr = getOpt(args, "--session");
+    const std::string outStr = getOpt(args, "--out");
+    if (sesStr.empty() || outStr.empty()) {
+        std::cerr << "Usage: drumulizer-lab render-session --session <session.json> --out <dir>\n";
+        return 2;
+    }
+    const auto ses = d2::app::loadSessionJson(utf8ToPath(sesStr));
+    if (ses.sourcePath.empty()) {
+        throw d2::core::EngineError(d2::core::ErrorCode::InputInvalid, "Session missing sourcePath");
+    }
+    d2::io::ReadOptions ro;
+    ro.firstFrame = ses.sourceFirstFrame;
+    ro.endFrame = ses.sourceEndFrame;
+    const d2::io::WavSourceReader reader(utf8ToPath(ses.sourcePath), d2::core::Role::Source, ro);
+    if (!ses.sourceFingerprint.empty() && reader.info().contentFingerprint != ses.sourceFingerprint) {
+        throw d2::core::EngineError(d2::core::ErrorCode::SourceChanged,
+                                    "SOURCE content fingerprint does not match session");
+    }
+    const auto idx = d2::analysis::scanSource(reader, {12, ses.sensitivity});
+
+    std::string bankStr = getOpt(args, "--rhythm-bank");
+    fs::path bankPath = bankStr.empty() ? d2::rhythm::RhythmCatalog::findDefaultBankPath(getExeDir())
+                                        : utf8ToPath(bankStr);
+    const auto catalog = d2::rhythm::RhythmCatalog::loadFromFile(bankPath);
+    const auto* pat = catalog.findById(ses.rhythmId);
+    if (!pat) {
+        throw d2::core::EngineError(d2::core::ErrorCode::NotFound,
+                                    "Rhythm pattern in session not found: " + ses.rhythmId);
+    }
+
+    std::vector<std::string> forced(ses.kitCandidateIds.begin(), ses.kitCandidateIds.end());
+    const auto kit = d2::app::buildActiveKit(reader, idx, ses.macros, ses.kitSeed, ses.kitRevision,
+                                             nullptr, ses.kitLocked, ses.slotLocks, forced);
+    const auto loop = d2::app::renderDrumulizeLoop(kit, *pat, catalog.version(), ses.bpmMilli,
+                                                   ses.bars, ses.rhythmSeed, ses.rhythmRevision,
+                                                   ses.kitRevision, ses.macros);
+    if (!loop.ok) throw d2::core::EngineError(loop.status, loop.reason);
+
+    d2::app::BundleExportOptions eopts;
+    eopts.exportLoop = true;
+    eopts.exportManifest = true;
+    eopts.format = (ses.exportFormat == "pcm24") ? d2::io::WavFormat::Pcm24 : d2::io::WavFormat::Float32;
+    eopts.avoidDirCollision = false;
+    const auto bRes = d2::app::exportLoopBundle(utf8ToPath(outStr), loop, ses.macros, eopts);
+    return bRes.ok ? 0 : 1;
+}
+
+int cmdFluxCompare(const std::vector<std::string>& args) {
+    const std::string srcStr = getOpt(args, "--source");
+    const std::string outStr = getOpt(args, "--out");
+    if (srcStr.empty() || outStr.empty()) {
+        std::cerr << "Usage: drumulizer-lab flux-compare --source <wav> --out <flux.json>\n";
+        return 2;
+    }
+    const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
+    const auto rows = d2::analysis::analyzeMultiBandFlux(reader);
+    std::ostringstream js;
+    js << "{\n  \"schemaVersion\": 2,\n"
+       << "  \"inputFingerprint\": " << d2::core::json::quote(reader.info().contentFingerprint) << ",\n"
+       << "  \"binCount\": " << rows.size() << ",\n  \"rows\": [\n";
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        js << "    {\"bin\": " << r.binIndex << ", \"startFrame\": " << r.startFrame
+           << ", \"rms\": " << d2::core::json::number(r.rms)
+           << ", \"rmsNovelty\": " << d2::core::json::number(r.rmsNovelty)
+           << ", \"multiBandFlux\": " << d2::core::json::number(r.multiBandFlux) << "}"
+           << (i + 1 < rows.size() ? "," : "") << "\n";
+    }
+    js << "  ]\n}\n";
+    writeTextFile(utf8ToPath(outStr), js.str());
+    return 0;
 }
 
 int cmdInspect(const std::vector<std::string>& args) {
@@ -91,7 +365,7 @@ int cmdInspect(const std::vector<std::string>& args) {
 
     d2::analysis::IndexOptions io;
     const std::string sensStr = getOpt(args, "--sensitivity");
-    if (!sensStr.empty()) io.sensitivity = std::stod(sensStr);
+    if (!sensStr.empty()) io.sensitivity = parseStrictDouble(sensStr, "--sensitivity");
 
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source, ro);
     const auto idx = d2::analysis::scanSource(reader, io);
@@ -147,9 +421,9 @@ int cmdCompare(const std::vector<std::string>& args) {
     }
 
     drum::Settings p;
-    if (auto s = getOpt(args, "--identity"); !s.empty()) p.identity = std::stod(s);
-    if (auto s = getOpt(args, "--punch"); !s.empty()) p.punch = std::stod(s);
-    if (auto s = getOpt(args, "--decay"); !s.empty()) p.decay = std::stod(s);
+    if (auto s = getOpt(args, "--identity"); !s.empty()) p.identity = parseStrictDouble(s, "--identity");
+    if (auto s = getOpt(args, "--punch"); !s.empty()) p.punch = parseStrictDouble(s, "--punch");
+    if (auto s = getOpt(args, "--decay"); !s.empty()) p.decay = parseStrictDouble(s, "--decay");
 
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
     const auto idx = d2::analysis::scanSource(reader);
@@ -178,7 +452,6 @@ int cmdCompare(const std::vector<std::string>& args) {
                                inf.engineHz, d2::io::WavFormat::Float32, false);
     }
 
-    // Deterministic blind ordering map seeded by contentFingerprint + candidateId (CL-02).
     std::array<int, 4> order = {0, 1, 2, 3};
     const std::string seedStr = inf.contentFingerprint + it->id;
     std::uint32_t h = 2166136261u;
@@ -241,7 +514,7 @@ int cmdCompare(const std::vector<std::string>& args) {
 int cmdBench(const std::vector<std::string>& args) {
     const std::string srcStr = getOpt(args, "--source");
     const std::string outStr = getOpt(args, "--out");
-    const int repeat = std::max(1, std::stoi(getOpt(args, "--repeat", "3")));
+    const int repeat = std::max(1, parseStrictInt(getOpt(args, "--repeat", "3"), "--repeat"));
     if (srcStr.empty() || outStr.empty()) {
         std::cerr << "Usage: drumulizer-lab bench --source <wav> --repeat <N> --out <metrics.json>\n";
         return 2;
@@ -258,7 +531,6 @@ int cmdBench(const std::vector<std::string>& args) {
         d2::io::WavSourceReader reader(srcPath, d2::core::Role::Source);
         const auto t1 = Clock::now();
         const auto idx = d2::analysis::scanSource(reader);
-        const auto t2 = Clock::now();
         double stnAcc = 0.0;
         double prvAcc = 0.0;
         for (const auto& c : idx.candidates) {
@@ -285,7 +557,6 @@ int cmdBench(const std::vector<std::string>& args) {
         lastCands = idx.candidates.size();
         lastProbes = idx.probes.size();
         lastInfo = reader.info();
-        (void)t2;
     }
 
     auto median = [](std::vector<double> v) {
@@ -334,7 +605,7 @@ int cmdExportKit(const std::vector<std::string>& args) {
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
     const auto idx = d2::analysis::scanSource(reader);
     const auto& inf = reader.info();
-    d2::rendering::MacroSettings macros;
+    const auto macros = parseMacrosFromArgs(args);
 
     std::vector<d2::rendering::KitExportItem> items;
     items.reserve(idx.candidates.size());
@@ -342,12 +613,13 @@ int cmdExportKit(const std::vector<std::string>& args) {
         const auto win = d2::analysis::gatherWindow(
             reader, idx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
         const auto parts = d2::core::ref::split(win.pcm, inf.engineHz);
-        auto rendered = d2::rendering::renderMaterial(win, parts, inf.engineHz, macros);
-        items.push_back({c.id, c.attack, win.base + win.hit, inf.engineHz / 500, std::move(rendered),
-                         inf.engineHz});
+        auto shot = d2::rendering::prepareShot(c.id, inf.contentFingerprint, c.attack, win, parts,
+                                               inf.engineHz, macros, c.timbre);
+        items.push_back({shot.candidateId, shot.attack, shot.impactFrame, shot.leadFrames,
+                         std::move(shot.pcm), shot.sampleRate});
     }
     const auto res = d2::rendering::exportKit(utf8ToPath(outStr), items, fmt,
-                                              inf.contentFingerprint, macros);
+                                              inf.contentFingerprint, macros, false);
     return res.allVerified ? 0 : 1;
 }
 
@@ -355,7 +627,8 @@ int cmdResynth(const std::vector<std::string>& args) {
     const auto srcList = getOpts(args, "--source");
     const std::string tgtStr = getOpt(args, "--target");
     const std::string outStr = getOpt(args, "--out");
-    const double fidelity = std::stod(getOpt(args, "--fidelity", "0.7"));
+    const double fidelity = d2::rendering::validateFidelity(
+        parseStrictDouble(getOpt(args, "--fidelity", "0.7"), "--fidelity"));
     if (srcList.empty() || tgtStr.empty() || outStr.empty()) {
         std::cerr << "Usage: drumulizer-lab resynth --source <wav> [--source <wav> ...] "
                      "--target <wav> --out <dir> [--fidelity 0..1]\n";
@@ -364,6 +637,7 @@ int cmdResynth(const std::vector<std::string>& args) {
 
     const d2::io::WavSourceReader tgtReader(utf8ToPath(tgtStr), d2::core::Role::Target);
     const auto targetAnalysis = d2::analysis::analyzeTarget(tgtReader);
+    const auto macros = parseMacrosFromArgs(args);
 
     const bool multiSource = (srcList.size() > 1);
     int fs = 0;
@@ -387,33 +661,41 @@ int cmdResynth(const std::vector<std::string>& args) {
             const auto win = d2::analysis::gatherWindow(
                 srcReader, srcIdx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
             auto parts = d2::core::ref::split(win.pcm, fs);
+            const std::string cid =
+                multiSource ? ("s" + std::to_string(sIdx + 1) + "_" + c.id) : c.id;
+            auto shot = std::make_shared<const d2::rendering::PreparedShot>(
+                d2::rendering::prepareShot(cid, srcReader.info().contentFingerprint, c.attack, win,
+                                           parts, fs, macros, c.timbre));
             d2::rendering::SourceMaterial mat;
-            mat.candidateId =
-                multiSource ? ("s" + std::to_string(sIdx + 1) + ":" + c.id) : c.id;
+            mat.candidateId = cid;
+            mat.sourceFingerprint = srcReader.info().contentFingerprint;
             mat.impactFrame = win.base + win.hit;
             mat.localHit = win.hit;
+            mat.attack = c.attack;
             mat.parts = std::move(parts);
             mat.timbre = c.timbre;
+            mat.prepared = std::move(shot);
             mat.silent = false;
             pool.push_back(std::move(mat));
         }
     }
 
-    d2::rendering::MacroSettings macros;
     const auto res = d2::rendering::renderResynth(targetAnalysis, pool, fs, fidelity, macros);
     const fs::path outDir = utf8ToPath(outStr);
     fs::create_directories(outDir);
     const d2::core::Frame outFrames =
         (!res.pcm.empty()) ? static_cast<d2::core::Frame>(res.pcm[0].size()) : 0;
-    if (!res.pcm.empty() && !res.pcm[0].empty()) {
+    // FIX-05: do NOT write a 0-filled WAV as success when render failed.
+    if (res.ok && res.status == d2::core::ErrorCode::Ok && !res.pcm.empty() && !res.pcm[0].empty()) {
         d2::io::writeWavAtomic(outDir / "resynth.wav", res.pcm, fs, d2::io::WavFormat::Float32,
                                false);
     }
 
     std::ostringstream js;
     js << "{\n";
-    js << "  \"schemaVersion\": " << d2::core::kSchemaVersion << ",\n";
+    js << "  \"schemaVersion\": 2,\n";
     js << "  \"engineRevision\": " << d2::core::json::quote(d2::core::kEngineRevision) << ",\n";
+    js << "  \"mode\": \"RESYNTH\",\n";
     js << "  \"inputFingerprint\": " << d2::core::json::quote(inputFingerprints.front()) << ",\n";
     js << "  \"inputFingerprints\": [";
     for (std::size_t i = 0; i < inputFingerprints.size(); ++i) {
@@ -438,7 +720,8 @@ int cmdResynth(const std::vector<std::string>& args) {
     js << "  \"placements\": [\n";
     for (std::size_t i = 0; i < res.placements.size(); ++i) {
         const auto& pl = res.placements[i];
-        js << "    {\"onsetFrame\": " << pl.targetOnsetFrame
+        js << "    {\"targetOnsetFrame\": " << pl.targetOnsetFrame
+           << ", \"outputOnsetFrame\": " << pl.outputOnsetFrame
            << ", \"candidateId\": " << d2::core::json::quote(pl.chosenCandidateId)
            << ", \"matchError\": " << d2::core::json::number(pl.matchError)
            << ", \"strength\": " << d2::core::json::number(pl.appliedStrength) << "}"
@@ -450,11 +733,14 @@ int cmdResynth(const std::vector<std::string>& args) {
 }
 
 int runCli(const std::vector<std::string>& args) {
-    if (args.empty()) {
-        std::cerr << "Usage: drumulizer-lab <inspect|compare|bench|export-kit|resynth> ...\n";
-        return 2;
+    if (args.empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        printUsage();
+        return args.empty() ? 2 : 0;
     }
     const std::string& cmd = args[0];
+    if (cmd == "loop") return cmdLoop(args);
+    if (cmd == "render-session") return cmdRenderSession(args);
+    if (cmd == "flux-compare") return cmdFluxCompare(args);
     if (cmd == "inspect") return cmdInspect(args);
     if (cmd == "compare") return cmdCompare(args);
     if (cmd == "bench") return cmdBench(args);
@@ -476,7 +762,11 @@ int wmain(int argc, wchar_t** argv) try {
     return runCli(args);
 } catch (const d2::core::EngineError& e) {
     std::cerr << d2::core::errorCodeString(e.code()) << ": " << e.what() << "\n";
-    return 1;
+    return (e.code() == d2::core::ErrorCode::FidelityInvalid ||
+            e.code() == d2::core::ErrorCode::TimingInvalid ||
+            e.code() == d2::core::ErrorCode::InputInvalid)
+               ? 2
+               : 1;
 } catch (const std::exception& e) {
     std::cerr << "INPUT_INVALID: " << e.what() << "\n";
     return 1;
@@ -488,7 +778,11 @@ int main(int argc, char** argv) try {
     return runCli(args);
 } catch (const d2::core::EngineError& e) {
     std::cerr << d2::core::errorCodeString(e.code()) << ": " << e.what() << "\n";
-    return 1;
+    return (e.code() == d2::core::ErrorCode::FidelityInvalid ||
+            e.code() == d2::core::ErrorCode::TimingInvalid ||
+            e.code() == d2::core::ErrorCode::InputInvalid)
+               ? 2
+               : 1;
 } catch (const std::exception& e) {
     std::cerr << "INPUT_INVALID: " << e.what() << "\n";
     return 1;

@@ -387,7 +387,7 @@ void testP4Resynth() {
                           static_cast<d2::core::Frame>(fs * 2)) <= 2,
            "cross-rate resynth preserves exact wall-clock duration (44.1k->48k)");
     expect(!out44.placements.empty() &&
-               std::llabs(out44.placements[0].targetOnsetFrame - static_cast<d2::core::Frame>(fs)) <=
+               std::llabs(out44.placements[0].outputOnsetFrame - static_cast<d2::core::Frame>(fs)) <=
                    fs / 100,
            "cross-rate resynth preserves exact wall-clock onset timing");
 

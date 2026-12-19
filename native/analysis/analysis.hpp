@@ -93,7 +93,10 @@ struct TargetEvent {
     core::Frame onsetFrame = 0;
     double strength = 0.0; // normalized 0..1
     std::array<double, 4> bandEnergy{}; // energy-summed L/R, normalized sum=1
-    std::array<double, 4> bandDecayMs{}; // estimated decay time per band (ms)
+    std::array<double, 4> bandDecayMs{}; // T20: time from peak to 1% power (-20 dB) per band (ms) (FIX-04)
+    std::array<bool, 4> bandDecayMeasured{}; // false if observation window ended before reaching 1% power
+    std::vector<std::array<double, 4>> bandEnvNorm; // 5ms-hop normalized per-band amplitude envelope (RES-03)
+    double envHopMs = 5.0;
     double totalEnergy = 0.0;
     double attackRatio = 0.0; // early vs tail energy
 };

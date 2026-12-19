@@ -19,8 +19,16 @@ std::string_view errorCodeString(ErrorCode code) noexcept {
     case ErrorCode::PeakOverRange: return "PEAK_OVER_RANGE";
     case ErrorCode::Silent: return "SILENT";
     case ErrorCode::NoCandidate: return "NO_CANDIDATE";
+    case ErrorCode::LimitedMaterial: return "LIMITED_MATERIAL";
+    case ErrorCode::PartialResult: return "PARTIAL_RESULT";
     case ErrorCode::TargetMissing: return "TARGET_MISSING";
     case ErrorCode::TargetSilent: return "TARGET_SILENT";
+    case ErrorCode::TargetNoEvents: return "TARGET_NO_EVENTS";
+    case ErrorCode::CatalogMissing: return "CATALOG_MISSING";
+    case ErrorCode::CatalogInvalid: return "CATALOG_INVALID";
+    case ErrorCode::NoAlternative: return "NO_ALTERNATIVE";
+    case ErrorCode::FidelityInvalid: return "FIDELITY_INVALID";
+    case ErrorCode::TimingInvalid: return "TIMING_INVALID";
     case ErrorCode::DeviceLost: return "DEVICE_LOST";
     case ErrorCode::ExportIo: return "EXPORT_IO";
     case ErrorCode::DiskFull: return "DISK_FULL";

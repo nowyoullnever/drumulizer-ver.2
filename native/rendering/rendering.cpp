@@ -1,12 +1,15 @@
 #include "rendering.hpp"
 #include "json.hpp"
+#include "sha256.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <numbers>
+#include <sstream>
 
 namespace d2::rendering {
 namespace {
@@ -314,13 +317,14 @@ drum::Channels extractAlignedS(const std::vector<drum::Parts>& parts, int fs, in
     return s;
 }
 
-// Apply 4-band energy/decay shaping strictly to a SOURCE buffer for RESYNTH (RS-03..05).
-drum::Channels shapeByTargetEvent(const drum::Channels& src, int fs,
+// Apply 4-band energy/decay/temporal-envelope shaping strictly to a SOURCE buffer (RS-03, FIX-04).
+drum::Channels shapeByTargetEvent(const drum::Channels& src, int fs, int lead,
                                   const analysis::TargetEvent& ev, double fidelity) {
     const int len = static_cast<int>(src[0].size());
     drum::Channels out(src.size(), drum::Signal(static_cast<std::size_t>(len), 0.0));
-    // Crossover splits: <180, 180-800, 800-3500, >3500 Hz via cascaded OnePole LP.
     constexpr double fc[3] = {180.0, 800.0, 3500.0};
+    static const double kLn10 = std::log(10.0); // FIX-04: power(-20dB)=0.01 => amp=exp(-t/tau), tau=T20/ln(10)
+
     for (std::size_t c = 0; c < src.size(); ++c) {
         OnePoleLP lp[3];
         for (int b = 0; b < 3; ++b) lp[b].setCutoff(fc[b], fs);
@@ -330,16 +334,35 @@ drum::Channels shapeByTargetEvent(const drum::Channels& src, int fs,
             const double l1 = lp[1].process(x);
             const double l2 = lp[2].process(x);
             const std::array<double, 4> bands = {l0, l1 - l0, l2 - l1, x - l2};
-            const double tMs = (static_cast<double>(i) * 1000.0) / static_cast<double>(fs);
+            const double tMs =
+                (static_cast<double>(std::max(0, i - lead)) * 1000.0) / static_cast<double>(fs);
             double acc = 0.0;
             for (int b = 0; b < 4; ++b) {
-                const double tauMs = std::max(8.0, ev.bandDecayMs[static_cast<std::size_t>(b)]);
-                const double decayEnv = std::exp(-tMs / tauMs);
-                // Fidelity blends flat source (1.0) toward target band balance & decay envelope.
-                const double bandGain = std::clamp(std::sqrt(ev.bandEnergy[static_cast<std::size_t>(b)] * 4.0),
-                                                   0.08, 2.2);
-                const double shapedGain = (1.0 - fidelity) * 1.0 + fidelity * (bandGain * decayEnv);
-                acc += bands[static_cast<std::size_t>(b)] * shapedGain;
+                const auto ub = static_cast<std::size_t>(b);
+                const double t20Ms = std::max(8.0, ev.bandDecayMs[ub]);
+                const double tauMs = std::max(4.0, t20Ms / kLn10);
+                double envShape = std::exp(-tMs / tauMs);
+
+                // RES-03: blend with measured per-frame band envelope trajectory when available.
+                if (!ev.bandEnvNorm.empty() && ev.envHopMs > 0.0) {
+                    const double pos = tMs / ev.envHopMs;
+                    const std::size_t idx0 = static_cast<std::size_t>(std::max(0.0, std::floor(pos)));
+                    const double frac = pos - static_cast<double>(idx0);
+                    double traj = 0.0;
+                    if (idx0 + 1 < ev.bandEnvNorm.size()) {
+                        traj = (1.0 - frac) * ev.bandEnvNorm[idx0][ub] +
+                               frac * ev.bandEnvNorm[idx0 + 1][ub];
+                    } else if (idx0 < ev.bandEnvNorm.size()) {
+                        traj = ev.bandEnvNorm[idx0][ub];
+                    } else {
+                        traj = envShape;
+                    }
+                    envShape = 0.45 * envShape + 0.55 * traj;
+                }
+
+                const double bandGain = std::clamp(std::sqrt(ev.bandEnergy[ub] * 4.0), 0.08, 2.2);
+                const double shapedGain = (1.0 - fidelity) * 1.0 + fidelity * (bandGain * envShape);
+                acc += bands[ub] * shapedGain;
             }
             out[c][static_cast<std::size_t>(i)] = acc * ev.strength;
         }
@@ -476,17 +499,71 @@ drum::Channels renderSingleDirection(const analysis::CandidateWindow& w,
     return out;
 }
 
+std::string MacroSettings::hash() const {
+    std::ostringstream os;
+    os << std::setprecision(9) << identity << "|" << punch << "|" << decay << "|" << character
+       << "|" << dirt << "|" << materialX << "|" << materialY;
+    return core::Sha256::hashString(os.str());
+}
+
+double validateFidelity(double x) {
+    if (!std::isfinite(x) || x < 0.0 || x > 1.0) {
+        throw core::EngineError(core::ErrorCode::FidelityInvalid,
+                                "FIDELITY must be in [0.0, 1.0] (use 0.70, not 70)");
+    }
+    return x;
+}
+
+int shotLengthForDecay(int fs, double decay) noexcept {
+    const double d = std::clamp(std::isfinite(decay) ? decay : 0.4, 0.0, 1.0);
+    const double ms = (d <= 0.4) ? 200.0 : (200.0 + (d - 0.4) / 0.6 * 300.0);
+    return std::max(fs / 5, static_cast<int>(std::llround(ms * static_cast<double>(fs) / 1000.0)));
+}
+
+PreparedShot prepareShot(const std::string& candidateId, const std::string& sourceFingerprint,
+                         bool attack, const analysis::CandidateWindow& w,
+                         const std::vector<drum::Parts>& parts, int fs,
+                         const MacroSettings& settings, const analysis::TimbreFeatures& timbre,
+                         int lengthFrames) {
+    validateMacro(settings);
+    const int lead = fs / 500;
+    const int desiredLen = (lengthFrames > 0) ? lengthFrames : shotLengthForDecay(fs, settings.decay);
+    const int availAfterLead =
+        (!parts.empty() && !parts[0].s.empty())
+            ? (static_cast<int>(parts[0].s.size()) - w.hit + lead)
+            : desiredLen;
+    const int count = std::max(lead + fs / 500 + 1, std::min(desiredLen, availAfterLead));
+
+    PreparedShot shot;
+    shot.candidateId = candidateId;
+    shot.sourceFingerprint = sourceFingerprint;
+    shot.sampleRate = fs;
+    shot.channels = static_cast<int>(parts.size());
+    shot.impactFrame = w.base + w.hit;
+    shot.leadFrames = lead;
+    shot.lengthFrames = count;
+    shot.latencyFrames = 0;
+    shot.settingsHash = settings.hash();
+    shot.attack = attack;
+    shot.timbre = timbre;
+    shot.pcm = renderMaterial(w, parts, fs, settings, count);
+    shot.activeRms = activeRms100ms(shot.pcm, fs);
+    shot.peak = bufferPeak(shot.pcm);
+    return shot;
+}
+
 drum::Channels renderMaterial(const analysis::CandidateWindow& w,
                               const std::vector<drum::Parts>& parts, int fs,
                               const MacroSettings& settings, int lengthFrames) {
     validateMacro(settings);
-    const int count = (lengthFrames > 0) ? lengthFrames : (fs / 5);
+    const int count = (lengthFrames > 0) ? lengthFrames : shotLengthForDecay(fs, settings.decay);
     const auto cRef = core::ref::preview(parts, fs, w.hit, count, settings.toLabSettings());
     if (bufferPeak(cRef) == 0.0) return cRef; // silence stays exact silence (PR-04)
 
     const auto weights = core::materialWeights(settings.materialX, settings.materialY);
-    if (weights[0] >= 1.0 - 1e-12 && settings.dirt <= 0.0) {
-        return cRef; // exact Lab C passthrough at AUTO center with DIRT=0 (MX-04, MX-05)
+    const bool centerAuto = (weights[0] >= 1.0 - 1e-12 && settings.dirt <= 0.0);
+    if (centerAuto && std::abs(settings.character - 0.5) <= 1e-6) {
+        return cRef; // exact Lab C passthrough at default AUTO center with DIRT=0 (MX-04, MX-05)
     }
 
     const auto sAligned = extractAlignedS(parts, fs, w.hit, count);
@@ -501,13 +578,33 @@ drum::Channels renderMaterial(const analysis::CandidateWindow& w,
         }
     };
 
-    addWeighted(cRef, weights[0]);
-    if (weights[1] > 0.0) addWeighted(applyMechanical(sAligned, cRef, fs, settings.character), weights[1]);
-    if (weights[2] > 0.0) addWeighted(applyDigital(parts, fs, w.hit, cRef, settings.character, settings.decay), weights[2]);
-    if (weights[3] > 0.0) addWeighted(applyDegraded(cRef, fs, settings.character, settings.dirt), weights[3]);
-    if (weights[4] > 0.0) addWeighted(applyAlien(cRef, fs, settings.character), weights[4]);
+    if (centerAuto) {
+        const double charDelta = settings.character - 0.5;
+        if (charDelta < 0.0) {
+            const double tAmt = -charDelta * 2.0;
+            const int lead = fs / 500;
+            for (std::size_t c = 0; c < out.size(); ++c) {
+                for (int i = 0; i < count; ++i) {
+                    const double sec = double(std::max(0, i - lead)) / fs;
+                    const double damp = std::exp(-sec / (0.045 + (1.0 - tAmt) * 0.14));
+                    out[c][static_cast<std::size_t>(i)] =
+                        cRef[c][static_cast<std::size_t>(i)] * ((1.0 - tAmt * 0.55) + tAmt * 0.55 * damp);
+                }
+            }
+        } else {
+            const double eAmt = charDelta * 2.0;
+            const auto alienBuf = applyAlien(cRef, fs, 0.35 + 0.65 * eAmt);
+            addWeighted(cRef, 1.0 - eAmt * 0.6);
+            addWeighted(alienBuf, eAmt * 0.6);
+        }
+    } else {
+        addWeighted(cRef, weights[0]);
+        if (weights[1] > 0.0) addWeighted(applyMechanical(sAligned, cRef, fs, settings.character), weights[1]);
+        if (weights[2] > 0.0) addWeighted(applyDigital(parts, fs, w.hit, cRef, settings.character, settings.decay), weights[2]);
+        if (weights[3] > 0.0) addWeighted(applyDegraded(cRef, fs, settings.character, settings.dirt), weights[3]);
+        if (weights[4] > 0.0) addWeighted(applyAlien(cRef, fs, settings.character), weights[4]);
+    }
 
-    // If DIRT > 0 while centered in AUTO, still apply controlled degradation stage explicitly.
     if (weights[3] == 0.0 && settings.dirt > 0.0) {
         out = applyDegraded(out, fs, settings.character, settings.dirt);
     }
@@ -520,7 +617,7 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                             std::span<const SourceMaterial> sourcePool, int fs, double fidelity,
                             const MacroSettings& settings, core::CancelToken* cancel) {
     validateMacro(settings);
-    fidelity = std::clamp(std::isfinite(fidelity) ? fidelity : 0.7, 0.0, 1.0);
+    fidelity = validateFidelity(fidelity); // FIX-03: strict [0, 1]
 
     ResynthResult res;
     const int channels = std::clamp(target.channels, 1, 2);
@@ -535,16 +632,25 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
     res.pcm.assign(static_cast<std::size_t>(channels),
                    drum::Signal(static_cast<std::size_t>(totalFrames), 0.0));
 
-    if (target.silent || target.events.empty()) {
+    // FIX-05: distinguish TARGET_SILENT vs TARGET_NO_EVENTS.
+    if (target.silent) {
         res.ok = true;
         res.status = core::ErrorCode::TargetSilent;
         res.reason = "TARGET is silent; output remains exact silence";
         return res;
     }
+    if (target.events.empty()) {
+        res.ok = false;
+        res.status = core::ErrorCode::TargetNoEvents;
+        res.reason = "TARGET is non-silent but no percussive events were detected";
+        return res;
+    }
 
     std::vector<const SourceMaterial*> usable;
     for (const auto& item : sourcePool) {
-        if (!item.silent && !item.parts.empty()) usable.push_back(&item);
+        if (!item.silent && (!item.parts.empty() || (item.prepared && !item.prepared->pcm.empty()))) {
+            usable.push_back(&item);
+        }
     }
     if (usable.empty()) {
         res.ok = false;
@@ -553,14 +659,14 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
         return res;
     }
 
-    const int shotLen = fs / 5; // 200ms base shot
+    const int defaultShotLen = shotLengthForDecay(fs, settings.decay);
     const int lead = fs / 500;
-    const drum::Settings labParams = settings.toLabSettings();
 
-    // Pre-render clean base one-shots from SOURCE components only (never touches TARGET PCM).
+    // FIX-02: consume shared PreparedShot / renderMaterial including MATERIAL XY, CHARACTER, DIRT.
     struct RenderedShot {
         const SourceMaterial* item = nullptr;
         drum::Channels pcm;
+        int leadFrames = 0;
         double activeRms = 0.0;
         double peak = 0.0;
     };
@@ -568,19 +674,32 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
     rawShots.reserve(usable.size());
     double maxShotRms = 0.0;
     for (const auto* item : usable) {
-        const int maxAvail = static_cast<int>(item->parts[0].s.size()) - item->localHit + lead;
-        const int renderLen = std::max(lead + fs / 500 + 1, std::min(shotLen, maxAvail));
-        auto shot = core::ref::preview(item->parts, fs, item->localHit, renderLen, labParams);
-        const double shotRms = activeRms100ms(shot, fs);
-        const double shotPeak = bufferPeak(shot);
+        drum::Channels shot;
+        int shotLead = lead;
+        double shotRms = 0.0;
+        double shotPeak = 0.0;
+        if (item->prepared && item->prepared->sampleRate == fs &&
+            item->prepared->settingsHash == settings.hash() && !item->prepared->pcm.empty()) {
+            shot = item->prepared->pcm;
+            shotLead = item->prepared->leadFrames;
+            shotRms = item->prepared->activeRms;
+            shotPeak = item->prepared->peak;
+        } else {
+            analysis::CandidateWindow w;
+            w.hit = item->localHit;
+            const int maxAvail = static_cast<int>(item->parts[0].s.size()) - item->localHit + lead;
+            const int renderLen = std::max(lead + fs / 500 + 1, std::min(defaultShotLen, maxAvail));
+            shot = renderMaterial(w, item->parts, fs, settings, renderLen);
+            shotRms = activeRms100ms(shot, fs);
+            shotPeak = bufferPeak(shot);
+        }
         maxShotRms = std::max(maxShotRms, shotRms);
-        rawShots.push_back({item, std::move(shot), shotRms, shotPeak});
+        rawShots.push_back({item, std::move(shot), shotLead, shotRms, shotPeak});
     }
 
-    // Filter out near-silent / ultra-weak pre-transient shots when stronger SOURCE hits exist.
-    constexpr double kMinAbsRms = 1e-4;     // -80 dBFS absolute floor
-    constexpr double kMinRelRms = 0.03;     // -30 dB relative to strongest shot
-    constexpr double kNominalShotRms = 0.10; // -20 dBFS target active RMS before velocity scaling
+    constexpr double kMinAbsRms = 1e-4;
+    constexpr double kMinRelRms = 0.03;
+    constexpr double kNominalShotRms = 0.10;
     constexpr double kMaxShotPeak = 0.85;
 
     const double shotFloor = std::max(kMinAbsRms, maxShotRms * kMinRelRms);
@@ -605,10 +724,9 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
 
     for (const auto& ev : target.events) {
         if (cancel) cancel->throwIfCancelled();
-        const core::Frame placeStart = scaleFrame(ev.onsetFrame);
-        if (placeStart < 0 || placeStart >= totalFrames) continue;
+        const core::Frame anchorFrame = scaleFrame(ev.onsetFrame);
+        if (anchorFrame < 0 || anchorFrame >= totalFrames) continue;
 
-        // Deterministic best SOURCE match by normalized 4-band timbre distance.
         std::size_t bestIdx = 0;
         double bestErr = std::numeric_limits<double>::infinity();
         for (std::size_t i = 0; i < baseShots.size(); ++i) {
@@ -625,12 +743,17 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
             }
         }
 
-        const auto& srcShot = baseShots[bestIdx].pcm;
-        const auto shaped = shapeByTargetEvent(srcShot, fs, ev, fidelity);
+        const auto& chosen = baseShots[bestIdx];
+        const auto shaped = shapeByTargetEvent(chosen.pcm, fs, chosen.leadFrames, ev, fidelity);
         const int copyLen = static_cast<int>(shaped[0].size());
 
-        for (int i = 0; i < copyLen; ++i) {
-            const core::Frame dstIdx = placeStart + i;
+        // FIX-01: align impact (index == chosen.leadFrames) EXACTLY onto anchorFrame (lag = 0).
+        const core::Frame rawStart = anchorFrame - chosen.leadFrames;
+        const int srcOffset = (rawStart < 0) ? static_cast<int>(-rawStart) : 0;
+        const core::Frame dstStart = (rawStart < 0) ? 0 : rawStart;
+
+        for (int i = srcOffset; i < copyLen; ++i) {
+            const core::Frame dstIdx = dstStart + (i - srcOffset);
             if (dstIdx >= totalFrames) break;
             for (int c = 0; c < channels; ++c) {
                 const std::size_t srcCh =
@@ -640,8 +763,8 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
             }
         }
 
-        res.placements.push_back({placeStart, baseShots[bestIdx].item->candidateId, bestErr,
-                                  ev.strength, ev.bandDecayMs});
+        res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId, bestErr,
+                                  ev.strength, ev.bandDecayMs, ev.bandDecayMeasured});
     }
 
     applyStereoPeakCap(res.pcm, 0.95);
@@ -653,8 +776,21 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
 
 KitExportResult exportKit(const std::filesystem::path& outputDir,
                           std::span<const KitExportItem> items, io::WavFormat format,
-                          const std::string& sourceFingerprint, const MacroSettings& settings) {
+                          const std::string& sourceFingerprint, const MacroSettings& settings,
+                          bool avoidDirCollision) {
     KitExportResult result;
+    if (items.empty()) {
+        result.allVerified = false;
+        return result;
+    }
+
+    std::filesystem::path finalDir = outputDir;
+    if (avoidDirCollision && std::filesystem::exists(finalDir / "kit.json")) {
+        int n = 1;
+        while (std::filesystem::exists(outputDir.string() + "_" + std::to_string(n))) ++n;
+        finalDir = outputDir.string() + "_" + std::to_string(n);
+    }
+
     std::vector<const KitExportItem*> sorted;
     sorted.reserve(items.size());
     for (const auto& item : items) sorted.push_back(&item);
@@ -664,10 +800,16 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
     result.allVerified = true;
     for (std::size_t idx = 0; idx < sorted.size(); ++idx) {
         const auto* item = sorted[idx];
-        const std::string fileName =
-            std::to_string(idx + 1) + "_" + item->candidateId + ".wav";
+        std::string safeId = item->candidateId;
+        for (char& ch : safeId) {
+            if (ch == ':' || ch == '/' || ch == '\\' || ch == '*' || ch == '?' || ch == '"' ||
+                ch == '<' || ch == '>' || ch == '|') {
+                ch = '_';
+            }
+        }
+        const std::string fileName = std::to_string(idx + 1) + "_" + safeId + ".wav";
         const auto written =
-            io::writeWavAtomic(outputDir / fileName, item->pcm, item->sampleRate, format, true);
+            io::writeWavAtomic(finalDir / fileName, item->pcm, item->sampleRate, format, true);
         const auto verified = io::verifyWavFile(written.finalPath, item->sampleRate,
                                                 static_cast<int>(item->pcm.size()),
                                                 static_cast<core::Frame>(item->pcm[0].size()));
@@ -675,8 +817,7 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
         result.files.push_back(written);
     }
 
-    // Write sidecar JSON without any absolute source file path (EX-01).
-    result.sidecarJsonPath = outputDir / "kit.json";
+    result.sidecarJsonPath = finalDir / "kit.json";
     std::ofstream sidecar(result.sidecarJsonPath, std::ios::binary | std::ios::trunc);
     sidecar << "{\n";
     sidecar << "  \"schemaVersion\": " << core::kSchemaVersion << ",\n";

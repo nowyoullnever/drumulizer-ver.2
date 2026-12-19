@@ -6,6 +6,7 @@
 
 #include <array>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,7 +24,40 @@ struct MacroSettings {
     drum::Settings toLabSettings() const noexcept {
         return {identity, punch, decay};
     }
+
+    std::string hash() const;
 };
+
+// Strict fidelity validator (FIX-03): accepts strictly finite [0.0, 1.0]. Never guesses 70 -> 0.70.
+double validateFidelity(double x);
+
+// Recommended one-shot render length honoring decay (DSP-03, KIT-06: 200ms .. 500ms).
+int shotLengthForDecay(int fs, double decay) noexcept;
+
+// Canonical immutable one-shot consumed identically by DRUMULIZE, RESYNTH, and KIT export (FIX-02, KIT-08).
+struct PreparedShot {
+    std::string candidateId;
+    std::string sourceFingerprint;
+    int sampleRate = 48000;
+    int channels = 1;
+    core::Frame impactFrame = 0; // range-relative absolute source frame
+    int leadFrames = 0;
+    int lengthFrames = 0;
+    int latencyFrames = 0;
+    std::string settingsHash;
+    drum::Channels pcm;
+    double activeRms = 0.0;
+    double peak = 0.0;
+    bool attack = true;
+    analysis::TimbreFeatures timbre;
+};
+
+// Build a canonical PreparedShot from SOURCE window + immutable STN parts + MacroSettings.
+PreparedShot prepareShot(const std::string& candidateId, const std::string& sourceFingerprint,
+                         bool attack, const analysis::CandidateWindow& w,
+                         const std::vector<drum::Parts>& parts, int fs,
+                         const MacroSettings& settings, const analysis::TimbreFeatures& timbre,
+                         int lengthFrames = 0);
 
 struct VariantSet {
     std::array<drum::Channels, 4> buffers; // A=0, B=1, C=2, D=3
@@ -63,21 +97,27 @@ drum::Channels renderSingleDirection(const analysis::CandidateWindow& w,
 // ---------------- RESYNTH Boundary (RS-01..08, MX-06) ----------------
 struct SourceMaterial {
     std::string candidateId;
+    std::string sourceFingerprint;
     core::Frame impactFrame = 0;
     int localHit = 0;
+    bool attack = true;
     std::vector<drum::Parts> parts; // immutable STN decomposition from SOURCE only
     analysis::TimbreFeatures timbre;
     std::array<double, 24> descriptor24{};
     bool hasDescriptor24 = false;
     bool silent = false;
+    // Optional pre-built shared PreparedShot (FIX-02: exact parity with DRUMULIZE & KIT).
+    std::shared_ptr<const PreparedShot> prepared;
 };
 
 struct ResynthEventReport {
     core::Frame targetOnsetFrame = 0;
+    core::Frame outputOnsetFrame = 0;
     std::string chosenCandidateId;
     double matchError = 0.0;
     double appliedStrength = 0.0;
     std::array<double, 4> targetBandDecayMs{};
+    std::array<bool, 4> targetBandDecayMeasured{};
 };
 
 struct ResynthResult {
@@ -114,6 +154,7 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
                           std::span<const KitExportItem> items,
                           io::WavFormat format = io::WavFormat::Float32,
                           const std::string& sourceFingerprint = {},
-                          const MacroSettings& settings = {});
+                          const MacroSettings& settings = {},
+                          bool avoidDirCollision = false);
 
 } // namespace d2::rendering
