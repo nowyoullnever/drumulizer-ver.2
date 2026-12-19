@@ -373,6 +373,55 @@ void testP4Resynth() {
     d2::io::MemorySourceReader antiR(antiTgt, fs, d2::core::Role::Target);
     const auto taAnti = d2::analysis::analyzeTarget(antiR);
     expect(!taAnti.silent && !taAnti.events.empty(), "anti-phase stereo target preserves energy");
+
+    // Cross-sample-rate TARGET (44.1kHz -> 48kHz SOURCE) preserves exact wall-clock duration & onset
+    const int tgt44Hz = 44100;
+    drum::Channels tgt44 = {drum::Signal(tgt44Hz * 2, 0.0)};
+    auto hit44 = makeImpulseDecay(tgt44Hz, tgt44Hz / 5, 160.0, 90.0, 0.9)[0];
+    std::copy(hit44.begin(), hit44.end(), tgt44[0].begin() + tgt44Hz); // onset at exactly 1.000s
+    d2::io::MemorySourceReader tgt44R(tgt44, tgt44Hz, d2::core::Role::Target);
+    const auto ta44 = d2::analysis::analyzeTarget(tgt44R);
+    const auto out44 = d2::rendering::renderResynth(ta44, pool, fs, 0.7, macros);
+    expect(out44.ok &&
+               std::llabs(static_cast<d2::core::Frame>(out44.pcm[0].size()) -
+                          static_cast<d2::core::Frame>(fs * 2)) <= 2,
+           "cross-rate resynth preserves exact wall-clock duration (44.1k->48k)");
+    expect(!out44.placements.empty() &&
+               std::llabs(out44.placements[0].targetOnsetFrame - static_cast<d2::core::Frame>(fs)) <=
+                   fs / 100,
+           "cross-rate resynth preserves exact wall-clock onset timing");
+
+    // Global energy floor filters out noise-floor silent-intro candidates
+    drum::Signal noisyIntro(fs * 3, 0.0);
+    for (int i = 0; i < fs; ++i) noisyIntro[static_cast<std::size_t>(i)] = (i % 17 == 0) ? 5e-5 : 0.0;
+    std::copy(low.begin(), low.end(), noisyIntro.begin() + fs * 2);
+    d2::io::MemorySourceReader niR({noisyIntro}, fs, d2::core::Role::Source);
+    const auto niIdx = d2::analysis::scanSource(niR);
+    bool anySilentIntroCand = false;
+    for (const auto& c : niIdx.candidates) {
+        if (c.binStartFrame < fs) anySilentIntroCand = true;
+    }
+    expect(!anySilentIntroCand && !niIdx.candidates.empty(),
+           "global energy floor rejects -86dBFS silent-intro candidates");
+
+    // Per-shot normalization prevents ultra-quiet SOURCE candidate from crushing RESYNTH level
+    drum::Signal quietHit = makeImpulseDecay(fs, fs / 5, 220.0, 100.0, 0.02)[0];
+    d2::io::MemorySourceReader qR({quietHit}, fs, d2::core::Role::Source);
+    const auto qIdx = d2::analysis::scanSource(qR);
+    std::vector<d2::rendering::SourceMaterial> qPool;
+    for (const auto& c : qIdx.candidates) {
+        const auto w = d2::analysis::gatherWindow(qR, qIdx.probes[c.binIndex], c.attack);
+        d2::rendering::SourceMaterial sm;
+        sm.candidateId = c.id;
+        sm.impactFrame = w.base + w.hit;
+        sm.localHit = w.hit;
+        sm.parts = d2::core::ref::split(w.pcm, fs);
+        sm.timbre = c.timbre;
+        qPool.push_back(std::move(sm));
+    }
+    const auto outNorm = d2::rendering::renderResynth(taLong, qPool, fs, 0.7, macros);
+    expect(outNorm.ok && outNorm.peak >= 0.08,
+           "resynth per-shot normalization restores healthy level from quiet source");
 }
 
 void testDeviceBridge() {

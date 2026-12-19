@@ -81,7 +81,7 @@ struct ResynthEventReport {
 };
 
 struct ResynthResult {
-    drum::Channels pcm; // exact length == target.durationFrames
+    drum::Channels pcm; // exact wall-clock length scaled to engine fs
     bool ok = false;
     core::ErrorCode status = core::ErrorCode::Ok;
     std::string reason;

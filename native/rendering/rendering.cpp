@@ -524,7 +524,14 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
 
     ResynthResult res;
     const int channels = std::clamp(target.channels, 1, 2);
-    const core::Frame totalFrames = std::max<core::Frame>(1, target.durationFrames);
+    const int targetHz = (target.engineHz > 0) ? target.engineHz : fs;
+    const double rateRatio = static_cast<double>(fs) / static_cast<double>(targetHz);
+    const auto scaleFrame = [&](core::Frame f) -> core::Frame {
+        return (targetHz == fs)
+                   ? f
+                   : static_cast<core::Frame>(std::llround(static_cast<double>(f) * rateRatio));
+    };
+    const core::Frame totalFrames = std::max<core::Frame>(1, scaleFrame(target.durationFrames));
     res.pcm.assign(static_cast<std::size_t>(channels),
                    drum::Signal(static_cast<std::size_t>(totalFrames), 0.0));
 
@@ -551,27 +558,65 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
     const drum::Settings labParams = settings.toLabSettings();
 
     // Pre-render clean base one-shots from SOURCE components only (never touches TARGET PCM).
-    std::vector<drum::Channels> baseShots;
-    baseShots.reserve(usable.size());
+    struct RenderedShot {
+        const SourceMaterial* item = nullptr;
+        drum::Channels pcm;
+        double activeRms = 0.0;
+        double peak = 0.0;
+    };
+    std::vector<RenderedShot> rawShots;
+    rawShots.reserve(usable.size());
+    double maxShotRms = 0.0;
     for (const auto* item : usable) {
         const int maxAvail = static_cast<int>(item->parts[0].s.size()) - item->localHit + lead;
         const int renderLen = std::max(lead + fs / 500 + 1, std::min(shotLen, maxAvail));
-        baseShots.push_back(core::ref::preview(item->parts, fs, item->localHit, renderLen, labParams));
+        auto shot = core::ref::preview(item->parts, fs, item->localHit, renderLen, labParams);
+        const double shotRms = activeRms100ms(shot, fs);
+        const double shotPeak = bufferPeak(shot);
+        maxShotRms = std::max(maxShotRms, shotRms);
+        rawShots.push_back({item, std::move(shot), shotRms, shotPeak});
+    }
+
+    // Filter out near-silent / ultra-weak pre-transient shots when stronger SOURCE hits exist.
+    constexpr double kMinAbsRms = 1e-4;     // -80 dBFS absolute floor
+    constexpr double kMinRelRms = 0.03;     // -30 dB relative to strongest shot
+    constexpr double kNominalShotRms = 0.10; // -20 dBFS target active RMS before velocity scaling
+    constexpr double kMaxShotPeak = 0.85;
+
+    const double shotFloor = std::max(kMinAbsRms, maxShotRms * kMinRelRms);
+    std::vector<RenderedShot> baseShots;
+    baseShots.reserve(rawShots.size());
+    for (auto& s : rawShots) {
+        if (s.activeRms < shotFloor || s.peak <= 1e-9) continue;
+        const double gain = std::min(kNominalShotRms / s.activeRms, kMaxShotPeak / s.peak);
+        for (auto& ch : s.pcm) {
+            for (double& v : ch) v *= gain;
+        }
+        s.activeRms *= gain;
+        s.peak *= gain;
+        baseShots.push_back(std::move(s));
+    }
+    if (baseShots.empty()) {
+        res.ok = false;
+        res.status = core::ErrorCode::Silent;
+        res.reason = "All SOURCE candidates fell below usable energy floor; no synthetic fallback";
+        return res;
     }
 
     for (const auto& ev : target.events) {
         if (cancel) cancel->throwIfCancelled();
-        if (ev.onsetFrame < 0 || ev.onsetFrame >= totalFrames) continue;
+        const core::Frame placeStart = scaleFrame(ev.onsetFrame);
+        if (placeStart < 0 || placeStart >= totalFrames) continue;
 
         // Deterministic best SOURCE match by normalized 4-band timbre distance.
         std::size_t bestIdx = 0;
         double bestErr = std::numeric_limits<double>::infinity();
-        for (std::size_t i = 0; i < usable.size(); ++i) {
+        for (std::size_t i = 0; i < baseShots.size(); ++i) {
             double err = 0.0;
             for (int b = 0; b < 4; ++b) {
                 const double d =
                     ev.bandEnergy[static_cast<std::size_t>(b)] -
-                    usable[i]->timbre.bandEnergy[static_cast<std::size_t>(b)];
+                    baseShots[i].item->timbre.bandEnergy[static_cast<std::size_t>(b)];
                 err += d * d;
             }
             if (err < bestErr) {
@@ -580,9 +625,8 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
             }
         }
 
-        const auto& srcShot = baseShots[bestIdx];
+        const auto& srcShot = baseShots[bestIdx].pcm;
         const auto shaped = shapeByTargetEvent(srcShot, fs, ev, fidelity);
-        const core::Frame placeStart = ev.onsetFrame;
         const int copyLen = static_cast<int>(shaped[0].size());
 
         for (int i = 0; i < copyLen; ++i) {
@@ -596,8 +640,8 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
             }
         }
 
-        res.placements.push_back({ev.onsetFrame, usable[bestIdx]->candidateId, bestErr, ev.strength,
-                                  ev.bandDecayMs});
+        res.placements.push_back({placeStart, baseShots[bestIdx].item->candidateId, bestErr,
+                                  ev.strength, ev.bandDecayMs});
     }
 
     applyStereoPeakCap(res.pcm, 0.95);

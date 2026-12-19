@@ -58,6 +58,14 @@ std::string getOpt(const std::vector<std::string>& args, const std::string& flag
     return fallback;
 }
 
+std::vector<std::string> getOpts(const std::vector<std::string>& args, const std::string& flag) {
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == flag) out.push_back(args[i + 1]);
+    }
+    return out;
+}
+
 void writeTextFile(const fs::path& path, const std::string& text) {
     if (!path.parent_path().empty()) fs::create_directories(path.parent_path());
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -344,41 +352,59 @@ int cmdExportKit(const std::vector<std::string>& args) {
 }
 
 int cmdResynth(const std::vector<std::string>& args) {
-    const std::string srcStr = getOpt(args, "--source");
+    const auto srcList = getOpts(args, "--source");
     const std::string tgtStr = getOpt(args, "--target");
     const std::string outStr = getOpt(args, "--out");
     const double fidelity = std::stod(getOpt(args, "--fidelity", "0.7"));
-    if (srcStr.empty() || tgtStr.empty() || outStr.empty()) {
-        std::cerr << "Usage: drumulizer-lab resynth --source <wav> --target <wav> --out <dir> "
-                     "[--fidelity 0..1]\n";
+    if (srcList.empty() || tgtStr.empty() || outStr.empty()) {
+        std::cerr << "Usage: drumulizer-lab resynth --source <wav> [--source <wav> ...] "
+                     "--target <wav> --out <dir> [--fidelity 0..1]\n";
         return 2;
     }
 
-    const d2::io::WavSourceReader srcReader(utf8ToPath(srcStr), d2::core::Role::Source);
     const d2::io::WavSourceReader tgtReader(utf8ToPath(tgtStr), d2::core::Role::Target);
-    const auto srcIdx = d2::analysis::scanSource(srcReader);
     const auto targetAnalysis = d2::analysis::analyzeTarget(tgtReader);
 
-    const int fs = srcReader.info().engineHz;
+    const bool multiSource = (srcList.size() > 1);
+    int fs = 0;
+    int primarySourceHz = 0;
+    std::vector<std::string> inputFingerprints;
     std::vector<d2::rendering::SourceMaterial> pool;
-    for (const auto& c : srcIdx.candidates) {
-        const auto win = d2::analysis::gatherWindow(
-            srcReader, srcIdx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-        auto parts = d2::core::ref::split(win.pcm, fs);
-        d2::rendering::SourceMaterial mat;
-        mat.candidateId = c.id;
-        mat.impactFrame = win.base + win.hit;
-        mat.localHit = win.hit;
-        mat.parts = std::move(parts);
-        mat.timbre = c.timbre;
-        mat.silent = false;
-        pool.push_back(std::move(mat));
+
+    for (std::size_t sIdx = 0; sIdx < srcList.size(); ++sIdx) {
+        const d2::io::WavSourceReader srcReader(utf8ToPath(srcList[sIdx]), d2::core::Role::Source);
+        if (sIdx == 0) {
+            fs = srcReader.info().engineHz;
+            primarySourceHz = srcReader.info().sourceHz;
+        } else if (srcReader.info().engineHz != fs) {
+            throw d2::core::EngineError(
+                d2::core::ErrorCode::InvalidPcm,
+                "Multiple --source inputs must share the same internal engine sample rate");
+        }
+        inputFingerprints.push_back(srcReader.info().contentFingerprint);
+        const auto srcIdx = d2::analysis::scanSource(srcReader);
+        for (const auto& c : srcIdx.candidates) {
+            const auto win = d2::analysis::gatherWindow(
+                srcReader, srcIdx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
+            auto parts = d2::core::ref::split(win.pcm, fs);
+            d2::rendering::SourceMaterial mat;
+            mat.candidateId =
+                multiSource ? ("s" + std::to_string(sIdx + 1) + ":" + c.id) : c.id;
+            mat.impactFrame = win.base + win.hit;
+            mat.localHit = win.hit;
+            mat.parts = std::move(parts);
+            mat.timbre = c.timbre;
+            mat.silent = false;
+            pool.push_back(std::move(mat));
+        }
     }
 
     d2::rendering::MacroSettings macros;
     const auto res = d2::rendering::renderResynth(targetAnalysis, pool, fs, fidelity, macros);
     const fs::path outDir = utf8ToPath(outStr);
     fs::create_directories(outDir);
+    const d2::core::Frame outFrames =
+        (!res.pcm.empty()) ? static_cast<d2::core::Frame>(res.pcm[0].size()) : 0;
     if (!res.pcm.empty() && !res.pcm[0].empty()) {
         d2::io::writeWavAtomic(outDir / "resynth.wav", res.pcm, fs, d2::io::WavFormat::Float32,
                                false);
@@ -388,21 +414,37 @@ int cmdResynth(const std::vector<std::string>& args) {
     js << "{\n";
     js << "  \"schemaVersion\": " << d2::core::kSchemaVersion << ",\n";
     js << "  \"engineRevision\": " << d2::core::json::quote(d2::core::kEngineRevision) << ",\n";
-    js << "  \"inputFingerprint\": " << d2::core::json::quote(srcReader.info().contentFingerprint)
-       << ",\n";
+    js << "  \"inputFingerprint\": " << d2::core::json::quote(inputFingerprints.front()) << ",\n";
+    js << "  \"inputFingerprints\": [";
+    for (std::size_t i = 0; i < inputFingerprints.size(); ++i) {
+        js << d2::core::json::quote(inputFingerprints[i])
+           << (i + 1 < inputFingerprints.size() ? ", " : "");
+    }
+    js << "],\n";
     js << "  \"targetFingerprint\": " << d2::core::json::quote(targetAnalysis.contentFingerprint)
        << ",\n";
     js << "  \"role\": \"RESYNTH\",\n";
     js << "  \"firstFrame\": 0,\n";
-    js << "  \"endFrame\": " << targetAnalysis.durationFrames << ",\n";
-    js << "  \"sourceHz\": " << srcReader.info().sourceHz << ",\n";
+    js << "  \"endFrame\": " << outFrames << ",\n";
+    js << "  \"targetDurationFrames\": " << targetAnalysis.durationFrames << ",\n";
+    js << "  \"sourceHz\": " << primarySourceHz << ",\n";
+    js << "  \"targetHz\": " << targetAnalysis.engineHz << ",\n";
     js << "  \"engineHz\": " << fs << ",\n";
     js << "  \"channels\": " << res.pcm.size() << ",\n";
     js << "  \"fidelity\": " << d2::core::json::number(fidelity) << ",\n";
     js << "  \"eventCount\": " << res.placements.size() << ",\n";
     js << "  \"peak\": " << d2::core::json::number(res.peak) << ",\n";
-    js << "  \"status\": " << d2::core::json::quote(d2::core::errorCodeString(res.status)) << "\n";
-    js << "}\n";
+    js << "  \"status\": " << d2::core::json::quote(d2::core::errorCodeString(res.status)) << ",\n";
+    js << "  \"placements\": [\n";
+    for (std::size_t i = 0; i < res.placements.size(); ++i) {
+        const auto& pl = res.placements[i];
+        js << "    {\"onsetFrame\": " << pl.targetOnsetFrame
+           << ", \"candidateId\": " << d2::core::json::quote(pl.chosenCandidateId)
+           << ", \"matchError\": " << d2::core::json::number(pl.matchError)
+           << ", \"strength\": " << d2::core::json::number(pl.appliedStrength) << "}"
+           << (i + 1 < res.placements.size() ? "," : "") << "\n";
+    }
+    js << "  ]\n}\n";
     writeTextFile(outDir / "resynth.json", js.str());
     return res.ok ? 0 : 1;
 }

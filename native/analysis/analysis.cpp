@@ -231,6 +231,10 @@ std::vector<CandidateEntry> selectCandidates(const io::SourceReader& reader,
         }
     }
 
+    double globalMaxRms = 0.0;
+    for (const auto& p : probes) globalMaxRms = std::max(globalMaxRms, p.rms);
+    const double globalFloor = std::max(1e-5, globalMaxRms * 0.01);
+
     const int binLen = inf.engineHz / 100;
     std::vector<CandidateEntry> entries;
     entries.reserve(raw.size());
@@ -238,6 +242,8 @@ std::vector<CandidateEntry> selectCandidates(const io::SourceReader& reader,
         const int binIdx = cand.start / binLen;
         if (binIdx < 0 || binIdx >= static_cast<int>(probes.size())) continue;
         const auto& probe = probes[static_cast<std::size_t>(binIdx)];
+        // Reject noise-floor / silent-intro candidates chosen solely by local region floors.
+        if (probe.rms < globalFloor) continue;
         auto win = gatherWindow(reader, probe, cand.attack);
 
         CandidateEntry e;
