@@ -33,3 +33,5 @@ Desktop.ini
 
 # Node (if used later for optional shell/UI)
 node_modules/
+
+build-ui/

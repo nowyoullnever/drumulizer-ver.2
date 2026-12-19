@@ -3,28 +3,41 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
-#include <random>
 #include <sstream>
 
 namespace d2::ui {
 namespace {
 
-juce::String fromUtf8(const std::string& s) {
-    return juce::String::fromUTF8(s.data(), static_cast<int>(s.size()));
-}
-
-std::string toUtf8(const juce::String& s) {
-    return s.toStdString();
-}
-
 std::filesystem::path toFsPath(const juce::File& f) {
-    const auto u8 = f.getFullPathName().toStdString();
-    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(u8.data()), u8.size()));
+    const auto s = f.getFullPathName().toStdString();
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+juce::File fromFsPath(const std::filesystem::path& p) {
+    const auto s = p.u8string();
+    return juce::File(juce::String::fromUTF8(reinterpret_cast<const char*>(s.data()),
+                                             static_cast<int>(s.size())));
+}
+
+std::string fsToUtf8(const std::filesystem::path& p) {
+    const auto s = p.u8string();
+    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+}
+
+std::filesystem::path utf8ToFs(const std::string& s) {
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
 }
 
 std::filesystem::path exeDir() {
     return toFsPath(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory());
+}
+
+juce::File prefsFile() {
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("Drumulizer")
+        .getChildFile("preferences.txt");
 }
 
 juce::String formatTimeMs(double sec) {
@@ -36,99 +49,68 @@ juce::String formatTimeMs(double sec) {
     return juce::String::formatted("%02d:%02d.%03d", mins, secs, ms);
 }
 
-juce::Colour bgDark() { return juce::Colour(0xff1e222a); }
-juce::Colour panelBg() { return juce::Colour(0xff282d37); }
-juce::Colour accentBlue() { return juce::Colour(0xff3c78d8); }
-juce::Colour accentAmber() { return juce::Colour(0xffe09f3e); }
+v1::Key roleKey(rhythm::SlotRole r) noexcept {
+    switch (r) {
+    case rhythm::SlotRole::Kick: return v1::Key::Kick;
+    case rhythm::SlotRole::Snare: return v1::Key::Snare;
+    case rhythm::SlotRole::Hat: return v1::Key::Hat;
+    case rhythm::SlotRole::Texture: return v1::Key::Texture;
+    }
+    return v1::Key::Texture;
+}
 
 } // namespace
 
-// ---------------- MaterialPad ----------------
-void MaterialPad::paint(juce::Graphics& g) {
-    const auto b = getLocalBounds().toFloat();
-    g.setColour(juce::Colour(0xff171a20));
-    g.fillRoundedRectangle(b, 4.0f);
-    g.setColour(juce::Colour(0xff4a5262));
-    g.drawRoundedRectangle(b.reduced(0.5f), 4.0f, 1.0f);
-
-    // Crosshairs
-    g.setColour(juce::Colour(0xff343a46));
-    g.drawLine(b.getCentreX(), b.getY(), b.getCentreX(), b.getBottom(), 1.0f);
-    g.drawLine(b.getX(), b.getCentreY(), b.getRight(), b.getCentreY(), 1.0f);
-
-    // Corner labels
-    g.setColour(juce::Colour(0xff9aa5b5));
-    g.setFont(11.0f);
-    g.drawText("MECH", 6, 4, 60, 14, juce::Justification::left);
-    g.drawText("DIGITAL", static_cast<int>(b.getWidth()) - 66, 4, 60, 14, juce::Justification::right);
-    g.drawText("DEGRADED", 6, static_cast<int>(b.getHeight()) - 18, 70, 14, juce::Justification::left);
-    g.drawText("ALIEN", static_cast<int>(b.getWidth()) - 66, static_cast<int>(b.getHeight()) - 18, 60, 14,
-               juce::Justification::right);
-    g.drawText("AUTO", static_cast<int>(b.getCentreX()) - 25, static_cast<int>(b.getCentreY()) + 4, 50, 12,
-               juce::Justification::centred);
-
-    // Dot
-    const float px = b.getX() + static_cast<float>((x_ + 1.0) * 0.5) * b.getWidth();
-    const float py = b.getY() + static_cast<float>((y_ + 1.0) * 0.5) * b.getHeight();
-    g.setColour(accentAmber());
-    g.fillEllipse(px - 6.0f, py - 6.0f, 12.0f, 12.0f);
-    g.setColour(juce::Colours::white);
-    g.drawEllipse(px - 6.0f, py - 6.0f, 12.0f, 12.0f, 1.5f);
+// ---------------- DetailsContent ----------------
+void MainComponent::DetailsContent::paint(juce::Graphics& g) {
+    g.fillAll(col::paperLight());
+    // Clean horizontal dividers between Rhythm / Sound / Sensitivity sections
+    g.setColour(col::ink());
+    if (showRhythm && rhythmHdr.isVisible()) {
+        g.fillRect(10, soundHdr.getY() - 8, getWidth() - 20, 2);
+    }
+    g.fillRect(10, sensLbl.getY() - 10, getWidth() - 20, 2);
 }
 
-void MaterialPad::updateFromMouse(const juce::MouseEvent& e, bool isStart) {
-    const auto b = getLocalBounds().toFloat();
-    x_ = std::clamp((static_cast<double>(e.position.x - b.getX()) / std::max(1.0f, b.getWidth())) * 2.0 - 1.0,
-                    -1.0, 1.0);
-    y_ = std::clamp((static_cast<double>(e.position.y - b.getY()) / std::max(1.0f, b.getHeight())) * 2.0 - 1.0,
-                    -1.0, 1.0);
-    repaint();
-    if (onChange) onChange(x_, y_, isStart);
-}
+void MainComponent::DetailsContent::resized() {
+    const int w = getWidth();
+    const int pad = 12;
+    const int innerW = std::max(200, w - pad * 2);
+    int y = 10;
 
-void MaterialPad::mouseDown(const juce::MouseEvent& e) { updateFromMouse(e, true); }
-void MaterialPad::mouseDrag(const juce::MouseEvent& e) { updateFromMouse(e, false); }
-void MaterialPad::mouseDoubleClick(const juce::MouseEvent&) {
-    x_ = 0.0;
-    y_ = 0.0;
-    repaint();
-    if (onChange) onChange(0.0, 0.0, true);
-}
-
-// ---------------- WaveformStrip ----------------
-void WaveformStrip::paint(juce::Graphics& g) {
-    const auto b = getLocalBounds().toFloat();
-    g.setColour(juce::Colour(0xff14171c));
-    g.fillRoundedRectangle(b, 3.0f);
-    g.setColour(juce::Colour(0xff3c4352));
-    g.drawRoundedRectangle(b.reduced(0.5f), 3.0f, 1.0f);
-
-    if (!peaks_.empty()) {
-        const float mid = b.getCentreY();
-        const float halfH = b.getHeight() * 0.44f;
-        const float step = b.getWidth() / static_cast<float>(peaks_.size());
-        g.setColour(juce::Colour(0xff5b9bd5));
-        for (std::size_t i = 0; i < peaks_.size(); ++i) {
-            const float h = std::max(1.0f, peaks_[i] * halfH);
-            const float x = b.getX() + static_cast<float>(i) * step;
-            g.drawVerticalLine(static_cast<int>(x), mid - h, mid + h);
-        }
-    } else {
-        g.setColour(juce::Colour(0xff778090));
-        g.setFont(12.0f);
-        g.drawText("오디오 파일을 드래그하거나 선택하면 자동 분석 및 루프가 준비됩니다.", getLocalBounds(),
-                   juce::Justification::centred);
+    if (showRhythm) {
+        rhythmHdr.setBounds(pad, y, innerW, 24); y += 28;
+        patternNameLbl.setBounds(pad, y, innerW, 22); y += 26;
+        seedLbl.setBounds(pad, y, 64, 30);
+        seedEdit.setBounds(pad + 68, y, innerW - 68, 30); y += 36;
+        importRhythmBtn.setBounds(pad, y, innerW, 36); y += 50;
     }
 
-    const float px = b.getX() + static_cast<float>(progress_) * b.getWidth();
-    g.setColour(accentAmber());
-    g.drawLine(px, b.getY(), px, b.getBottom(), 2.0f);
+    soundHdr.setBounds(pad, y, innerW, 24); y += 28;
+    auto placeRow = [&](juce::Label& l, juce::Slider& s) {
+        l.setBounds(pad, y, 92, 26);
+        s.setBounds(pad + 94, y, innerW - 94, 26);
+        y += 32;
+    };
+    placeRow(charLbl, charSld);
+    placeRow(punchLbl, punchSld);
+    placeRow(decayLbl, decaySld);
+    placeRow(dirtLbl, dirtSld);
+
+    matLbl.setBounds(pad, y, innerW, 22); y += 24;
+    const int padH = std::clamp(innerW - 24, 150, 220);
+    materialPad.setBounds(pad, y, innerW, padH); y += padH + 20;
+
+    sensLbl.setBounds(pad, y, 96, 26);
+    sensSld.setBounds(pad + 98, y, innerW - 98, 26); y += 30;
+    sensHintLbl.setBounds(pad, y, innerW, 36); y += 44;
+
+    setSize(w, y);
 }
 
 // ---------------- MainComponent ----------------
-MainComponent::MainComponent() {
-    // Use Windows Korean-capable default font so Korean UI stays crisp.
-    juce::LookAndFeel::getDefaultLookAndFeel().setDefaultSansSerifTypefaceName("Malgun Gothic");
+MainComponent::MainComponent(const LaunchOptions& opts) : launchOpts_(opts) {
+    setLookAndFeel(&look_);
 
     tempDragDir_ = toFsPath(juce::File::getSpecialLocation(juce::File::tempDirectory)
                                 .getChildFile("drumulizer_v2_drag"));
@@ -136,146 +118,302 @@ MainComponent::MainComponent() {
     std::filesystem::create_directories(tempDragDir_, ec);
     lastExportDir_ = toFsPath(juce::File::getSpecialLocation(juce::File::userDesktopDirectory));
 
+    // Read saved locale BEFORE initial catalog/status messages! (START_HERE.md 6)
+    loadLocalePreference(opts.langOverride);
+
+    if (opts.modeOverride.equalsIgnoreCase("resynth")) mode_ = core::Mode::Resynth;
+    else mode_ = core::Mode::Drumulize;
+
+    setupControls();
     loadCatalog();
-    setupUi();
-    initAudioDevice();
-    bindShortcuts();
+    initAudioDevice(opts.noAudioDevice);
+
+    if (!look_.hasDenki()) {
+        setMessage(v1::Key::FontError, StatusBadge::Error, "Embedded DenkiChip.otf failed to load");
+    }
+
+    refreshLanguage();
+    updateLayoutAndVisibility();
+
+    addKeyListener(this);
+    setWantsKeyboardFocus(true);
+
+    const int initW = opts.initWidth > 0 ? opts.initWidth : 1160;
+    const int initH = opts.initHeight > 0 ? opts.initHeight : 800;
+    setSize(initW, initH);
     startTimerHz(25);
-    setSize(1160, 800);
+
+    // Optional automated launch arguments for real QA testing & screenshot capture (no mock states!)
+    if (opts.simulateErrorCode.equalsIgnoreCase("catalog")) {
+        catalogLoaded_ = false;
+        setMessage(v1::Key::CatalogMissing, StatusBadge::Error, "Catalog file missing (QA check)",
+                   core::ErrorCode::CatalogMissing);
+    }
+    if (opts.initialTarget.isNotEmpty()) {
+        requestLoadTarget(toFsPath(juce::File(opts.initialTarget)), 0, -1, false);
+    }
+    if (opts.initialSource.isNotEmpty()) {
+        requestLoadSource(toFsPath(juce::File(opts.initialSource)), 0, -1, false);
+    }
+    if (opts.openDetails) {
+        detailsOpen_ = true;
+        updateLayoutAndVisibility();
+    }
+    if (opts.capturePngPath.isNotEmpty()) {
+        captureScheduled_ = true;
+        captureCountdown_ = 12;
+    }
 }
 
 MainComponent::~MainComponent() {
     shuttingDown_.store(true, std::memory_order_release);
     stopTimer();
     removeKeyListener(this);
-
     {
         std::lock_guard<std::mutex> lock(cancelMutex_);
-        if (activeCancel_) activeCancel_->cancel();
+        if (sourceCancel_) sourceCancel_->cancel();
+        if (targetCancel_) targetCancel_->cancel();
+        if (renderCancel_) renderCancel_->cancel();
     }
     deviceManager_.removeAudioCallback(this);
     deviceManager_.closeAudioDevice();
 
-    // Wait briefly for any running background worker before destroying state.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (activeWorkers_.load(std::memory_order_acquire) > 0 &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+
+    // Must detach LookAndFeel before destroying children (START_HERE.md 4).
+    setLookAndFeel(nullptr);
 }
 
-void MainComponent::loadCatalog() {
-    catalogPath_ = rhythm::RhythmCatalog::findDefaultBankPath(exeDir());
-    if (catalogPath_.empty()) {
-        catalogLoaded_ = false;
-        setStatus("경고: rhythm_bank.json 누락 (CATALOG_MISSING). KIT/RESYNTH만 사용 가능.", true);
-        return;
+juce::String MainComponent::textFor(v1::Key key) const {
+    return u8(v1::tr(locale_, key));
+}
+
+void MainComponent::loadLocalePreference(const juce::String& overrideStr) {
+    std::string saved;
+    if (overrideStr.isNotEmpty()) {
+        saved = overrideStr.toLowerCase().toStdString();
+    } else {
+        const auto pf = prefsFile();
+        if (pf.existsAsFile()) {
+            juce::StringArray lines;
+            pf.readLines(lines);
+            for (const auto& line : lines) {
+                if (line.startsWith("drumulizer.preference.locale=")) {
+                    saved = line.fromFirstOccurrenceOf("=", false, false).trim().toLowerCase().toStdString();
+                }
+            }
+        }
     }
-    try {
-        catalog_ = rhythm::RhythmCatalog::loadFromFile(catalogPath_);
-        catalogLoaded_ = true;
-        // Initialize deterministic default rhythm pattern (independent of SOURCE).
-        const auto& pat = catalog_.selectDeterministic(rhythmSeed_, rhythmRev_, bars_);
-        rhythmId_ = pat.id;
-        rhythmInfoLabel_.setText("리듬: " + fromUtf8(pat.name) + " (" + fromUtf8(pat.id) + ") | " +
-                                     fromUtf8(catalog_.version()),
-                                 juce::dontSendNotification);
-        setStatus("준비 완료 — SOURCE 음원을 드래그하거나 선택하세요. (오프라인)");
-    } catch (const std::exception& e) {
-        catalogLoaded_ = false;
-        setStatus(juce::String("리듬 뱅크 오류 (CATALOG_INVALID): ") + e.what(), true);
+    const auto sysLower = juce::SystemStats::getDisplayLanguage().toLowerCase().toStdString();
+    locale_ = v1::resolve(saved, sysLower);
+}
+
+void MainComponent::saveLocalePreference() {
+    const auto pf = prefsFile();
+    pf.getParentDirectory().createDirectory();
+    const juce::String content =
+        juce::String("drumulizer.preference.locale=") + (locale_ == v1::Locale::En ? "en\n" : "ko\n");
+    pf.replaceWithText(content, false, false, "\n");
+}
+
+void MainComponent::setLocale(v1::Locale lang, bool persist) {
+    if (locale_ == lang) return;
+    juce::PopupMenu::dismissAllActiveMenus();
+    locale_ = lang;
+    if (persist) saveLocalePreference();
+    // Zero reanalysis, zero Undo entry, zero device restart (START_HERE.md 6)!
+    refreshLanguage();
+}
+
+void MainComponent::setMessage(v1::Key key, StatusBadge badge, const std::string& techDetail,
+                               core::ErrorCode code) {
+    statusKey_ = key;
+    badge_ = badge;
+    lastErrorCode_ = code;
+    lastTechDetail_ = techDetail;
+    hasCustomStatus_ = false;
+    statusLineLbl_.setText(textFor(key), juce::dontSendNotification);
+    statusLineLbl_.setColour(juce::Label::textColourId,
+                             badge == StatusBadge::Error ? col::danger() : col::ink());
+
+    const bool showAction = (badge == StatusBadge::Error) &&
+                            (!techDetail.empty() || code == core::ErrorCode::DeviceLost);
+    const bool visChanged = (statusDetailBtn_.isVisible() != showAction);
+    statusDetailBtn_.setVisible(showAction);
+    statusDetailBtn_.setButtonText(
+        textFor(code == core::ErrorCode::DeviceLost ? v1::Key::AudioOutput : v1::Key::DetailsError));
+    if (visChanged) resized();
+    repaint(headerArea_);
+}
+
+void MainComponent::setStatusRaw(const juce::String& line, StatusBadge badge) {
+    badge_ = badge;
+    hasCustomStatus_ = true;
+    statusLineLbl_.setText(line, juce::dontSendNotification);
+    statusLineLbl_.setColour(juce::Label::textColourId,
+                             badge == StatusBadge::Error ? col::danger() : col::ink());
+    statusDetailBtn_.setVisible(false);
+    repaint(headerArea_);
+}
+
+bool MainComponent::hasReadyResult() const {
+    if (mode_ == core::Mode::Drumulize) {
+        return lastLoop_ != nullptr && lastLoop_->ok && !lastLoop_->loopPcm.empty();
+    }
+    return lastResynth_ != nullptr && lastResynth_->ok &&
+           lastResynth_->status == core::ErrorCode::Ok && !lastResynth_->pcm.empty();
+}
+
+v1::State MainComponent::currentActionState() const {
+    const bool allLocked = std::all_of(slotLocks_.begin(), slotLocks_.end(), [](bool b) { return b; });
+    return {mode_ == core::Mode::Resynth, hasReadyResult(), isBusy(), catalogLoaded_,
+            rhythmLocked_, kitLocked_, allLocked};
+}
+
+void MainComponent::applyVariationUi(v1::State s) {
+    const auto op = v1::variation(s);
+    const bool show = !s.resynth && s.catalog && (s.ready || s.busy);
+    varyBtn_.setVisible(show);
+    varyMenuBtn_.setVisible(show);
+    varyBtn_.setEnabled(op.enabled());
+    varyMenuBtn_.setEnabled(s.ready && !s.busy);
+    if (show) {
+        varyBtn_.setButtonText(textFor(s.busy ? v1::Key::Working : op.label()));
     }
 }
 
-void MainComponent::setupUi() {
-    auto addBtn = [&](juce::Button& b) {
-        addAndMakeVisible(b);
-        return &b;
-    };
-    auto addLbl = [&](juce::Label& l, const juce::String& text = {}, float size = 13.0f) {
-        if (text.isNotEmpty()) l.setText(text, juce::dontSendNotification);
-        l.setFont(size);
-        l.setColour(juce::Label::textColourId, juce::Colour(0xffe6eaf2));
+void MainComponent::setupControls() {
+    auto styleLbl = [&](juce::Label& l, float sz = 16.0f, juce::Colour c = col::ink()) {
+        l.setFont(look_.font(sz));
+        l.setColour(juce::Label::textColourId, c);
         addAndMakeVisible(l);
     };
 
-    // Mode toggle
-    addBtn(modeDrumBtn_);
-    addBtn(modeResynthBtn_);
-    modeDrumBtn_.setColour(juce::TextButton::buttonColourId, accentBlue());
+    // Header
+    styleLbl(statusLineLbl_, 15.0f, col::inkSoft());
+    statusLineLbl_.setJustificationType(juce::Justification::centredLeft);
+    addChildComponent(statusDetailBtn_);
+    statusDetailBtn_.onClick = [this] {
+        if (lastErrorCode_ == core::ErrorCode::DeviceLost) openOverlay(OverlayKind::AudioOutput);
+        else openOverlay(OverlayKind::ErrorDetails);
+    };
+
+    langKoBtn_.setButtonText(textFor(v1::Key::Ko));
+    langKoBtn_.getProperties().set(props::role, "lang");
+    addAndMakeVisible(langKoBtn_);
+    langKoBtn_.onClick = [this] { setLocale(v1::Locale::Ko, true); };
+
+    langEnBtn_.setButtonText(textFor(v1::Key::En));
+    langEnBtn_.getProperties().set(props::role, "lang");
+    addAndMakeVisible(langEnBtn_);
+    langEnBtn_.onClick = [this] { setLocale(v1::Locale::En, true); };
+
+    menuBtn_.getProperties().set(props::role, "menu");
+    addAndMakeVisible(menuBtn_);
+    menuBtn_.onClick = [this] { showMainMenu(); };
+
+    // Mode bar
+    modeDrumBtn_.getProperties().set(props::role, "tab");
+    addAndMakeVisible(modeDrumBtn_);
     modeDrumBtn_.onClick = [this] {
         if (mode_ == core::Mode::Drumulize) return;
-        pushUndo(captureUndo());
         mode_ = core::Mode::Drumulize;
-        modeDrumBtn_.setColour(juce::TextButton::buttonColourId, accentBlue());
-        modeResynthBtn_.setColour(juce::TextButton::buttonColourId, panelBg());
-        fidelitySld_.setEnabled(false);
-        renderCurrentAsync(true);
+        refreshLanguage();
+        updateLayoutAndVisibility();
+        if (sourceReader_ && sourceIndex_ && !lastLoop_) requestRender(false);
+        else if (lastLoop_ && lastLoop_->ok) {
+            submitBufferToPlayer(lastLoop_->loopPcm, lastLoop_->sampleRate, resultVersion_, true);
+            waveformView_.setPeaks(buildWaveformPeaks(lastLoop_->loopPcm), false);
+            setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
+        } else if (sourceReader_) {
+            setMessage(catalogLoaded_ ? v1::Key::Rendering : v1::Key::ReadyKit,
+                       catalogLoaded_ ? StatusBadge::Working : StatusBadge::Error);
+        } else {
+            setMessage(v1::Key::NeedSource, StatusBadge::Ready);
+        }
     };
+
+    modeResynthBtn_.getProperties().set(props::role, "tab");
+    addAndMakeVisible(modeResynthBtn_);
     modeResynthBtn_.onClick = [this] {
         if (mode_ == core::Mode::Resynth) return;
-        pushUndo(captureUndo());
         mode_ = core::Mode::Resynth;
-        modeResynthBtn_.setColour(juce::TextButton::buttonColourId, accentBlue());
-        modeDrumBtn_.setColour(juce::TextButton::buttonColourId, panelBg());
-        fidelitySld_.setEnabled(true);
-        renderCurrentAsync(true);
+        refreshLanguage();
+        updateLayoutAndVisibility();
+        if (lastResynth_ && lastResynth_->ok && lastResynth_->status == core::ErrorCode::Ok) {
+            submitBufferToPlayer(lastResynth_->pcm, lastResynthHz_, resultVersion_, true);
+            waveformView_.setPeaks(buildWaveformPeaks(lastResynth_->pcm), true);
+            setMessage(v1::Key::ReadyResynth, StatusBadge::Ready);
+        } else if (sourceReader_ && targetAnalysis_) {
+            requestRender(false);
+        } else if (!sourceReader_) {
+            setMessage(v1::Key::NeedSource, StatusBadge::Ready);
+        } else {
+            setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
+            waveformView_.setPeaks({}, true);
+        }
     };
 
-    addBtn(openSessionBtn_);
-    openSessionBtn_.onClick = [this] { openSessionDialog(); };
-    addBtn(saveSessionBtn_);
-    saveSessionBtn_.onClick = [this] { saveSessionDialog(); };
-    addBtn(undoBtn_);
-    undoBtn_.onClick = [this] { performUndo(); };
-    addBtn(redoBtn_);
-    redoBtn_.onClick = [this] { performRedo(); };
-    addLbl(statusLabel_, "초기화 중...", 12.5f);
-    statusLabel_.setJustificationType(juce::Justification::centredLeft);
+    addAndMakeVisible(exportBtn_);
+    exportBtn_.onClick = [this] { showExportMenu(); };
 
-    // Inputs
-    addLbl(sourceLabel_, "SOURCE: 미선택 (여기에 WAV / MP3 / FLAC 드래그, 최대 600초)", 13.0f);
-    addBtn(sourceOpenBtn_);
-    sourceOpenBtn_.onClick = [this] {
+    // Drop surfaces & slim rows
+    addAndMakeVisible(sourceDrop_);
+    sourceDrop_.onClick = [this] {
         fileChooser_ = std::make_unique<juce::FileChooser>(
-            "SOURCE 오디오 선택 (WAV/MP3/FLAC)", juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
+            textFor(v1::Key::OpenSource), juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
         fileChooser_->launchAsync(juce::FileBrowserComponent::openMode |
                                       juce::FileBrowserComponent::canSelectFiles,
                                   [this](const juce::FileChooser& fc) {
                                       const auto f = fc.getResult();
-                                      if (f.existsAsFile()) loadSourceAsync(toFsPath(f));
+                                      if (f.existsAsFile()) requestLoadSource(toFsPath(f));
                                   });
     };
-    addBtn(sourcePreviewBtn_);
-    sourcePreviewBtn_.onClick = [this] { previewRawAudio(true); };
 
-    addLbl(targetLabel_, "TARGET (RESYNTH 전용): 미선택 (외부 드럼 루프, 최대 30초)", 13.0f);
-    addBtn(targetOpenBtn_);
-    targetOpenBtn_.onClick = [this] {
+    addAndMakeVisible(targetDrop_);
+    targetDrop_.onClick = [this] {
         fileChooser_ = std::make_unique<juce::FileChooser>(
-            "TARGET 드럼 루프 선택 (WAV/MP3/FLAC)", juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
+            textFor(v1::Key::OpenTarget), juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
         fileChooser_->launchAsync(juce::FileBrowserComponent::openMode |
                                       juce::FileBrowserComponent::canSelectFiles,
                                   [this](const juce::FileChooser& fc) {
                                       const auto f = fc.getResult();
-                                      if (f.existsAsFile()) loadTargetAsync(toFsPath(f));
+                                      if (f.existsAsFile()) requestLoadTarget(toFsPath(f));
                                   });
     };
-    addBtn(targetPreviewBtn_);
-    targetPreviewBtn_.onClick = [this] { previewRawAudio(false); };
 
-    // Transport
-    addBtn(playBtn_);
-    playBtn_.onClick = [this] { player_.setPlaying(true); };
-    addBtn(pauseBtn_);
-    pauseBtn_.onClick = [this] { player_.setPlaying(false); };
-    addBtn(stopBtn_);
-    stopBtn_.onClick = [this] { player_.requestStop(); };
-    addAndMakeVisible(loopToggle_);
+    addChildComponent(sourceRow_);
+    sourceRow_.onReplace = sourceDrop_.onClick;
+    sourceRow_.onPreview = [this] { previewRawAudio(true); };
+
+    addChildComponent(targetRow_);
+    targetRow_.onReplace = targetDrop_.onClick;
+    targetRow_.onPreview = [this] { previewRawAudio(false); };
+
+    // Waveform view
+    addChildComponent(waveformView_);
+    waveformView_.dragFileProvider = [this] { return getPreparedDragFile(-1); };
+
+    // Transport bar
+    addChildComponent(playBtn_);
+    playBtn_.onClick = [this] { togglePlayPause(); };
+    addChildComponent(stopBtn_);
+    stopBtn_.onClick = [this] {
+        player_.requestStop();
+        refreshLanguage();
+    };
+    addChildComponent(loopToggle_);
     loopToggle_.setToggleState(true, juce::dontSendNotification);
     loopToggle_.onClick = [this] { player_.setLooping(loopToggle_.getToggleState()); };
 
-    addLbl(volumeLabel_, "볼륨", 12.0f);
+    volumeLbl_.setFont(look_.font(15.0f));
+    volumeLbl_.setColour(juce::Label::textColourId, col::ink());
+    addChildComponent(volumeLbl_);
+
     volumeSlider_.setRange(0.0, 1.25, 0.01);
     volumeSlider_.setValue(0.85, juce::dontSendNotification);
     volumeSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
@@ -283,105 +421,151 @@ void MainComponent::setupUi() {
     volumeSlider_.onValueChange = [this] {
         player_.setMasterGain(static_cast<float>(volumeSlider_.getValue()));
     };
-    addAndMakeVisible(volumeSlider_);
+    addChildComponent(volumeSlider_);
 
-    addLbl(timeReadout_, "00:00.000 / 00:00.000", 12.5f);
-    timeReadout_.setJustificationType(juce::Justification::centred);
+    timeReadout_.setFont(look_.font(15.0f));
+    timeReadout_.setColour(juce::Label::textColourId, col::ink());
+    timeReadout_.setJustificationType(juce::Justification::centredRight);
+    timeReadout_.setText("00:00.000 / 00:00.000", juce::dontSendNotification);
+    addChildComponent(timeReadout_);
 
-    addAndMakeVisible(deviceCombo_);
-    deviceCombo_.onChange = [this] {
-        const auto name = deviceCombo_.getText();
-        if (name.isEmpty()) return;
-        juce::AudioDeviceManager::AudioDeviceSetup setup;
-        deviceManager_.getAudioDeviceSetup(setup);
-        setup.outputDeviceName = name;
-        const auto err = deviceManager_.setAudioDeviceSetup(setup, true);
-        if (err.isNotEmpty()) setStatus("오디오 장치 전환 실패: " + err, true);
-        else setStatus("출력 장치 연결: " + name);
+    // Primary control row
+    varyBtn_.getProperties().set(props::role, "primary");
+    addChildComponent(varyBtn_);
+    varyBtn_.onClick = [this] {
+        const auto op = v1::variation(currentActionState());
+        if (op.enabled()) requestVariation(op.rhythm, op.kit);
     };
-    addBtn(reconnectBtn_);
-    reconnectBtn_.onClick = [this] {
-        deviceManager_.closeAudioDevice();
-        initAudioDevice();
-        populateDeviceCombo();
-    };
-    addAndMakeVisible(waveform_);
+    varyMenuBtn_.onClick = [this] { showVariationMenu(); };
+    addChildComponent(varyMenuBtn_);
 
-    // DRUMULIZE panel
-    addBtn(genBtn_);
-    genBtn_.onClick = [this] { renderCurrentAsync(false); };
-    addBtn(newRhythmBtn_);
-    newRhythmBtn_.onClick = [this] { replaceKitOrRhythmAsync(true, false); };
-    addBtn(newKitBtn_);
-    newKitBtn_.onClick = [this] { replaceKitOrRhythmAsync(false, true); };
-    addBtn(newBothBtn_);
-    newBothBtn_.onClick = [this] { replaceKitOrRhythmAsync(true, true); };
-
-    addAndMakeVisible(rhythmLockBtn_);
-    rhythmLockBtn_.onClick = [this] {
-        if (suppressControlCallbacks_) return;
-        pushUndo(captureUndo());
-        rhythmLocked_ = rhythmLockBtn_.getToggleState();
-    };
-    addAndMakeVisible(kitLockBtn_);
-    kitLockBtn_.onClick = [this] {
-        if (suppressControlCallbacks_) return;
-        pushUndo(captureUndo());
-        kitLocked_ = kitLockBtn_.getToggleState();
-    };
-
-    addLbl(bpmLabel_, "BPM", 12.0f);
+    bpmLbl_.setFont(look_.font(15.0f));
+    addChildComponent(bpmLbl_);
     bpmSlider_.setRange(60.0, 240.0, 0.1);
     bpmSlider_.setValue(120.0, juce::dontSendNotification);
+    bpmSlider_.setDoubleClickReturnValue(true, 120.0);
     bpmSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
-    bpmSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 58, 22);
+    bpmSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 62, 28);
     bpmSlider_.onDragStart = [this] { pushUndo(captureUndo()); };
     bpmSlider_.onValueChange = [this] {
-        if (suppressControlCallbacks_) return;
+        if (suppressCallbacks_) return;
         bpmMilli_ = static_cast<int>(std::llround(bpmSlider_.getValue() * 1000.0));
     };
     bpmSlider_.onDragEnd = [this] {
-        if (mode_ == core::Mode::Drumulize) renderCurrentAsync(true);
+        if (mode_ == core::Mode::Drumulize && sourceReader_) requestRender(true);
     };
-    addAndMakeVisible(bpmSlider_);
+    addChildComponent(bpmSlider_);
 
-    addLbl(barsLabel_, "마디", 12.0f);
-    barsCombo_.addItem("1 마디", 1);
-    barsCombo_.addItem("2 마디", 2);
-    barsCombo_.addItem("4 마디", 4);
-    barsCombo_.addItem("8 마디", 8);
-    barsCombo_.setSelectedId(2, juce::dontSendNotification);
+    barsLbl_.setFont(look_.font(15.0f));
+    addChildComponent(barsLbl_);
     barsCombo_.onChange = [this] {
-        if (suppressControlCallbacks_) return;
+        if (suppressCallbacks_) return;
+        const int nextBars = barsCombo_.getSelectedId();
+        if (nextBars <= 0 || nextBars == bars_) return;
         pushUndo(captureUndo());
-        bars_ = barsCombo_.getSelectedId();
-        if (mode_ == core::Mode::Drumulize) renderCurrentAsync(true);
+        bars_ = nextBars;
+        if (mode_ == core::Mode::Drumulize && sourceReader_) requestRender(true);
     };
-    addAndMakeVisible(barsCombo_);
+    addChildComponent(barsCombo_);
 
-    addLbl(seedLabel_, "Seed", 12.0f);
-    seedEdit_.setText("42", false);
-    seedEdit_.setInputRestrictions(20, "0123456789");
-    seedEdit_.onReturnKey = [this] {
-        const auto txt = seedEdit_.getText().toStdString();
-        if (!txt.empty()) {
+    identityLbl_.setFont(look_.font(14.0f));
+    identityLbl_.setJustificationType(juce::Justification::centred);
+    addChildComponent(identityLbl_);
+    identityKnob_.setRange(0.0, 100.0, 1.0);
+    identityKnob_.setValue(55.0, juce::dontSendNotification);
+    identityKnob_.setDoubleClickReturnValue(true, 55.0);
+    identityKnob_.setSliderStyle(juce::Slider::RotaryVerticalDrag);
+    identityKnob_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 48, 18);
+    identityKnob_.onDragStart = [this] { pushUndo(captureUndo()); };
+    identityKnob_.onValueChange = [this] {
+        if (suppressCallbacks_) return;
+        macros_.identity = identityKnob_.getValue() / 100.0;
+    };
+    identityKnob_.onDragEnd = [this] { requestRender(true); };
+    addChildComponent(identityKnob_);
+
+    fidelityLbl_.setFont(look_.font(14.0f));
+    fidelityLbl_.setJustificationType(juce::Justification::centred);
+    addChildComponent(fidelityLbl_);
+    fidelityKnob_.setRange(0.0, 100.0, 1.0);
+    fidelityKnob_.setValue(70.0, juce::dontSendNotification);
+    fidelityKnob_.setDoubleClickReturnValue(true, 70.0);
+    fidelityKnob_.setSliderStyle(juce::Slider::RotaryVerticalDrag);
+    fidelityKnob_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 48, 18);
+    fidelityKnob_.onDragStart = [this] { pushUndo(captureUndo()); };
+    fidelityKnob_.onValueChange = [this] {
+        if (suppressCallbacks_) return;
+        fidelity_ = fidelityKnob_.getValue() / 100.0;
+    };
+    fidelityKnob_.onDragEnd = [this] { requestRender(true); };
+    addChildComponent(fidelityKnob_);
+
+    addChildComponent(detailsToggleBtn_);
+    detailsToggleBtn_.onClick = [this] {
+        detailsOpener_ = &detailsToggleBtn_;
+        detailsOpen_ = !detailsOpen_;
+        updateLayoutAndVisibility();
+    };
+
+    // 4 Kit Role Pads
+    for (int i = 0; i < app::kKitSlotCount; ++i) {
+        kitPads_[static_cast<std::size_t>(i)] = std::make_unique<KitPad>(i);
+        auto* pad = kitPads_[static_cast<std::size_t>(i)].get();
+        pad->onPreview = [this, i] { previewKitSlot(i); };
+        pad->onOpenMenu = [this, i] { showKitSlotMenu(i); };
+        pad->dragFileProvider = [this, i] { return getPreparedDragFile(i); };
+        addChildComponent(pad);
+    }
+
+    // Details drawer
+    detailsHeaderLbl_.setFont(look_.font(18.0f));
+    addChildComponent(detailsHeaderLbl_);
+    addChildComponent(detailsCloseBtn_);
+    detailsCloseBtn_.onClick = [this] {
+        detailsOpen_ = false;
+        updateLayoutAndVisibility();
+        if (detailsOpener_) detailsOpener_->grabKeyboardFocus();
+    };
+    detailsViewport_.setViewedComponent(&detailsContent_, false);
+    detailsViewport_.setScrollBarsShown(true, false);
+    addChildComponent(detailsViewport_);
+
+    auto addDLabel = [&](juce::Label& l, float sz = 15.0f, juce::Colour c = col::ink()) {
+        l.setFont(look_.font(sz));
+        l.setColour(juce::Label::textColourId, c);
+        detailsContent_.addAndMakeVisible(l);
+    };
+    addDLabel(detailsContent_.rhythmHdr, 17.0f, col::cobalt());
+    addDLabel(detailsContent_.patternNameLbl, 14.0f, col::inkSoft());
+    addDLabel(detailsContent_.seedLbl, 15.0f);
+    detailsContent_.seedEdit.setColour(juce::TextEditor::textColourId, col::ink());
+    detailsContent_.seedEdit.setColour(juce::TextEditor::backgroundColourId, col::paperLight());
+    detailsContent_.seedEdit.setColour(juce::TextEditor::outlineColourId, col::ink());
+    detailsContent_.seedEdit.setFont(look_.font(15.0f));
+    detailsContent_.seedEdit.setText("42", false);
+    detailsContent_.seedEdit.applyColourToAllText(col::ink(), true);
+    detailsContent_.seedEdit.setInputRestrictions(20, "0123456789");
+    detailsContent_.seedEdit.onReturnKey = [this] {
+        const auto txt = detailsContent_.seedEdit.getText().trim().toStdString();
+        if (txt.empty()) return;
+        try {
+            const auto nextSeed = std::stoull(txt);
             pushUndo(captureUndo());
-            try {
-                rhythmSeed_ = std::stoull(txt);
-                kitSeed_ = rhythmSeed_;
-                if (catalogLoaded_) {
-                    const auto& pat = catalog_.selectDeterministic(rhythmSeed_, rhythmRev_, bars_);
-                    rhythmId_ = pat.id;
-                }
-                renderCurrentAsync(true);
-            } catch (...) {}
+            rhythmSeed_ = nextSeed;
+            kitSeed_ = nextSeed;
+            if (catalogLoaded_) {
+                rhythmId_ = catalog_.selectDeterministic(rhythmSeed_, rhythmRev_, bars_).id;
+            }
+            requestRender(true);
+        } catch (...) {
+            setMessage(v1::Key::SeedInvalid, StatusBadge::Error);
         }
     };
-    addAndMakeVisible(seedEdit_);
-
-    addBtn(customRhythmBtn_);
-    customRhythmBtn_.onClick = [this] {
-        fileChooser_ = std::make_unique<juce::FileChooser>("커스텀 리듬 JSON 선택", juce::File{}, "*.json");
+    detailsContent_.addAndMakeVisible(detailsContent_.seedEdit);
+    detailsContent_.addAndMakeVisible(detailsContent_.importRhythmBtn);
+    detailsContent_.importRhythmBtn.onClick = [this] {
+        fileChooser_ = std::make_unique<juce::FileChooser>(
+            textFor(v1::Key::ImportRhythm), juce::File{}, "*.json");
         fileChooser_->launchAsync(juce::FileBrowserComponent::openMode |
                                       juce::FileBrowserComponent::canSelectFiles,
                                   [this](const juce::FileChooser& fc) {
@@ -390,139 +574,164 @@ void MainComponent::setupUi() {
                                       try {
                                           catalog_.addUserPatternFromFile(toFsPath(f));
                                           catalogLoaded_ = true;
-                                          setStatus("커스텀 리듬 패턴이 라이브러리에 추가되었습니다.");
+                                          setMessage(v1::Key::Imported, StatusBadge::Ready);
+                                          applyVariationUi(currentActionState());
                                       } catch (const std::exception& e) {
-                                          setStatus(juce::String("리듬 추가 실패: ") + e.what(), true);
+                                          setMessage(v1::Key::CatalogInvalid, StatusBadge::Error,
+                                                     e.what(), core::ErrorCode::CatalogInvalid);
                                       }
                                   });
     };
-    addLbl(rhythmInfoLabel_, "리듬: 대기 중", 11.5f);
 
-    // Active KIT 4 rows
-    static constexpr std::array<const char*, app::kKitSlotCount> kNames = {"KICK", "SNARE", "HAT", "TEXTURE"};
-    for (int i = 0; i < app::kKitSlotCount; ++i) {
-        auto& r = slotRows_[static_cast<std::size_t>(i)];
-        addLbl(r.roleLabel, kNames[static_cast<std::size_t>(i)], 12.0f);
-        r.roleLabel.setColour(juce::Label::textColourId, accentAmber());
-        addLbl(r.idLabel, "(비어 있음)", 11.5f);
-        addBtn(r.previewBtn);
-        r.previewBtn.onClick = [this, i] { previewKitSlot(i); };
-        addBtn(r.replaceBtn);
-        r.replaceBtn.onClick = [this, i] { replaceKitOrRhythmAsync(false, false, i); };
-        addAndMakeVisible(r.lockBtn);
-        r.lockBtn.onClick = [this, i] {
-            if (suppressControlCallbacks_) return;
-            pushUndo(captureUndo());
-            slotLocks_[static_cast<std::size_t>(i)] =
-                slotRows_[static_cast<std::size_t>(i)].lockBtn.getToggleState();
+    addDLabel(detailsContent_.soundHdr, 17.0f, col::tomato());
+    auto setupDSlider = [&](juce::Label& l, juce::Slider& s, double init, std::function<void(double)> setter) {
+        addDLabel(l, 15.0f);
+        s.setRange(0.0, 100.0, 1.0);
+        s.setValue(init, juce::dontSendNotification);
+        s.setDoubleClickReturnValue(true, init);
+        s.setSliderStyle(juce::Slider::LinearHorizontal);
+        s.setTextBoxStyle(juce::Slider::TextBoxRight, false, 48, 22);
+        s.onDragStart = [this] { pushUndo(captureUndo()); };
+        s.onValueChange = [this, setter, &s] {
+            if (suppressCallbacks_) return;
+            setter(s.getValue());
         };
-        addAndMakeVisible(r.dragBtn);
-        r.dragBtn.fileProvider = [this, i] { return materializeDragFile(i); };
-    }
+        s.onDragEnd = [this] { requestRender(true); };
+        detailsContent_.addAndMakeVisible(s);
+    };
+    setupDSlider(detailsContent_.charLbl, detailsContent_.charSld, 50.0,
+                 [this](double v) { macros_.character = v / 100.0; });
+    setupDSlider(detailsContent_.punchLbl, detailsContent_.punchSld, 60.0,
+                 [this](double v) { macros_.punch = v / 100.0; });
+    setupDSlider(detailsContent_.decayLbl, detailsContent_.decaySld, 40.0,
+                 [this](double v) { macros_.decay = v / 100.0; });
+    setupDSlider(detailsContent_.dirtLbl, detailsContent_.dirtSld, 0.0,
+                 [this](double v) { macros_.dirt = v / 100.0; });
 
-    // Sound Design macro sliders (single drag = 1 Undo entry)
-    auto setupMacroSlider = [&](juce::Label& lbl, juce::Slider& sld, const juce::String& name,
-                                double initVal, std::function<void(double)> setter) {
-        addLbl(lbl, name, 11.5f);
-        sld.setRange(0.0, 100.0, 1.0);
-        sld.setValue(initVal, juce::dontSendNotification);
-        sld.setSliderStyle(juce::Slider::LinearHorizontal);
-        sld.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 20);
-        sld.onDragStart = [this] { pushUndo(captureUndo()); };
-        sld.onValueChange = [this, setter, &sld] {
-            if (suppressControlCallbacks_) return;
-            setter(sld.getValue() / 100.0);
-        };
-        sld.onDragEnd = [this] { renderCurrentAsync(true); };
-        addAndMakeVisible(sld);
+    addDLabel(detailsContent_.matLbl, 15.0f);
+    detailsContent_.addAndMakeVisible(detailsContent_.materialPad);
+    detailsContent_.materialPad.onChange = [this](double x, double y, bool commit) {
+        if (commit) {
+            if (std::abs(macros_.materialX - x) > 1e-4 || std::abs(macros_.materialY - y) > 1e-4) {
+                pushUndo(captureUndo());
+                macros_.materialX = x;
+                macros_.materialY = y;
+                requestRender(true);
+            }
+        }
     };
 
-    setupMacroSlider(identityLbl_, identitySld_, "IDENTITY", 55.0,
-                     [this](double v) { macros_.identity = v; });
-    setupMacroSlider(charLbl_, charSld_, "CHARACTER", 50.0,
-                     [this](double v) { macros_.character = v; });
-    setupMacroSlider(punchLbl_, punchSld_, "PUNCH", 60.0,
-                     [this](double v) { macros_.punch = v; });
-    setupMacroSlider(decayLbl_, decaySld_, "DECAY", 40.0,
-                     [this](double v) { macros_.decay = v; });
-    setupMacroSlider(dirtLbl_, dirtSld_, "DIRT", 0.0,
-                     [this](double v) { macros_.dirt = v; });
-    setupMacroSlider(sensLbl_, sensSld_, "SENSITIVITY", 50.0,
-                     [this](double v) { sensitivity_ = v * 100.0; });
-    setupMacroSlider(fidelityLbl_, fidelitySld_, "FIDELITY (RESYNTH)", 70.0,
-                     [this](double v) { fidelity_ = v; });
-    fidelitySld_.setEnabled(false);
-
-    // Sensitivity re-scan on drag end
-    sensSld_.onDragEnd = [this] {
+    setupDSlider(detailsContent_.sensLbl, detailsContent_.sensSld, 50.0,
+                 [this](double v) { sensitivity_ = v; });
+    detailsContent_.sensSld.onDragEnd = [this] {
         std::string sp;
+        core::Frame f0 = 0, f1 = -1;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             sp = sourcePath_;
+            f0 = sourceFirst_;
+            f1 = sourceEnd_;
         }
-        if (!sp.empty()) loadSourceAsync(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(sp.data()), sp.size())));
+        if (!sp.empty()) requestLoadSource(utf8ToFs(sp), f0, f1, false);
     };
+    addDLabel(detailsContent_.sensHintLbl, 14.0f, col::inkSoft());
+    detailsContent_.sensHintLbl.setJustificationType(juce::Justification::topLeft);
 
-    addAndMakeVisible(materialPad_);
-    materialPad_.onChange = [this](double x, double y, bool isStart) {
-        if (isStart && !macroDragGestureOpen_) {
-            pushUndo(captureUndo());
-            macroDragGestureOpen_ = true;
+    // Inline modal overlay controls
+    overlayTitleLbl_.setFont(look_.font(20.0f));
+    addChildComponent(overlayTitleLbl_);
+    addChildComponent(overlayCloseBtn_);
+    overlayCloseBtn_.onClick = [this] { closeOverlay(); };
+    overlayActionBtn_.getProperties().set(props::role, "primary");
+    addChildComponent(overlayActionBtn_);
+    addChildComponent(deviceCombo_);
+    deviceCombo_.onChange = [this] {
+        if (suppressCallbacks_) return;
+        const auto name = deviceCombo_.getText();
+        if (name.isEmpty()) return;
+        juce::AudioDeviceManager::AudioDeviceSetup setup;
+        deviceManager_.getAudioDeviceSetup(setup);
+        setup.outputDeviceName = name;
+        const auto err = deviceManager_.setAudioDeviceSetup(setup, true);
+        if (err.isNotEmpty()) {
+            audioDeviceOk_ = false;
+            setMessage(v1::Key::DeviceLost, StatusBadge::Error, err.toStdString(),
+                       core::ErrorCode::DeviceLost);
+        } else {
+            audioDeviceOk_ = true;
+            setMessage(hasReadyResult()
+                           ? (mode_ == core::Mode::Resynth ? v1::Key::ReadyResynth : v1::Key::ReadyLoop)
+                           : v1::Key::NeedSource,
+                       StatusBadge::Ready);
         }
-        macros_.materialX = x;
-        macros_.materialY = y;
-        if (!isStart) renderCurrentAsync(true);
     };
-    materialPad_.addMouseListener(this, false);
+    overlayText_.setMultiLine(true);
+    overlayText_.setReadOnly(true);
+    overlayText_.setScrollbarsShown(true);
+    overlayText_.setFont(look_.font(15.0f));
+    addChildComponent(overlayText_);
 
-    // Export panel
-    formatCombo_.addItem("WAV Float32", 1);
-    formatCombo_.addItem("WAV PCM24", 2);
-    formatCombo_.setSelectedId(1, juce::dontSendNotification);
-    formatCombo_.onChange = [this] { exportPcm24_ = (formatCombo_.getSelectedId() == 2); };
-    addAndMakeVisible(formatCombo_);
-
-    auto makeExp = [&](juce::TextButton& b, bool lp, bool kt, bool st, bool md) {
-        addBtn(b);
-        b.onClick = [this, lp, kt, st, md] {
-            app::BundleExportOptions o;
-            o.exportLoop = lp;
-            o.exportKit = kt;
-            o.exportStems = st;
-            o.exportMidi = md;
-            o.exportManifest = true;
-            o.format = exportPcm24_ ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
-            exportBundleAsync(o);
-        };
-    };
-    makeExp(expLoopBtn_, true, false, false, false);
-    makeExp(expKitBtn_, false, true, false, false);
-    makeExp(expStemsBtn_, false, false, true, false);
-    makeExp(expMidiBtn_, false, false, false, true);
-    makeExp(expAllBtn_, true, true, true, true);
-
-    addAndMakeVisible(dragLoopBtn_);
-    dragLoopBtn_.fileProvider = [this] { return materializeDragFile(-1); };
+    rangeStartLbl_.setFont(look_.font(15.0f));
+    rangeEndLbl_.setFont(look_.font(15.0f));
+    rangeHintLbl_.setFont(look_.font(14.0f));
+    rangeHintLbl_.setColour(juce::Label::textColourId, col::inkSoft());
+    rangeStartEdit_.setFont(look_.font(15.0f));
+    rangeEndEdit_.setFont(look_.font(15.0f));
+    rangeStartEdit_.setInputRestrictions(12, "0123456789.");
+    rangeEndEdit_.setInputRestrictions(12, "0123456789.");
+    addChildComponent(rangeStartLbl_);
+    addChildComponent(rangeEndLbl_);
+    addChildComponent(rangeHintLbl_);
+    addChildComponent(rangeStartEdit_);
+    addChildComponent(rangeEndEdit_);
 }
 
-void MainComponent::initAudioDevice() {
+void MainComponent::loadCatalog() {
+    const auto bank = rhythm::RhythmCatalog::findDefaultBankPath(exeDir());
+    if (bank.empty()) {
+        catalogLoaded_ = false;
+        setMessage(v1::Key::CatalogMissing, StatusBadge::Error, "resources/rhythm_bank.json not found",
+                   core::ErrorCode::CatalogMissing);
+        return;
+    }
+    try {
+        catalog_ = rhythm::RhythmCatalog::loadFromFile(bank);
+        catalogLoaded_ = true;
+        rhythmId_ = catalog_.selectDeterministic(rhythmSeed_, rhythmRev_, bars_).id;
+        setMessage(v1::Key::NeedSource, StatusBadge::Ready);
+    } catch (const std::exception& e) {
+        catalogLoaded_ = false;
+        setMessage(v1::Key::CatalogInvalid, StatusBadge::Error, e.what(),
+                   core::ErrorCode::CatalogInvalid);
+    }
+}
+
+void MainComponent::initAudioDevice(bool skipOpen) {
+    if (skipOpen) {
+        audioDeviceOk_ = false;
+        return;
+    }
     const auto err = deviceManager_.initialise(0, 2, nullptr, true);
     if (err.isNotEmpty()) {
-        setStatus("오디오 장치 초기화 실패 (DEVICE_LOST): " + err + " (오프라인 저장은 가능)", true);
+        audioDeviceOk_ = false;
+        setMessage(v1::Key::DeviceLost, StatusBadge::Error, err.toStdString(),
+                   core::ErrorCode::DeviceLost);
+    } else {
+        audioDeviceOk_ = true;
     }
     deviceManager_.addAudioCallback(this);
     populateDeviceCombo();
 }
 
 void MainComponent::populateDeviceCombo() {
+    juce::ScopedValueSetter<bool> guard(suppressCallbacks_, true);
     deviceCombo_.clear(juce::dontSendNotification);
-    int id = 1;
     juce::String activeName;
     if (auto* dev = deviceManager_.getCurrentAudioDevice()) {
         activeName = dev->getName();
         currentDeviceRate_ = static_cast<int>(dev->getCurrentSampleRate());
     }
-    int activeId = 0;
+    int id = 1, activeId = 0;
     if (auto* type = deviceManager_.getCurrentDeviceTypeObject()) {
         for (const auto& name : type->getDeviceNames(false)) {
             deviceCombo_.addItem(name, id);
@@ -533,200 +742,759 @@ void MainComponent::populateDeviceCombo() {
     if (activeId > 0) deviceCombo_.setSelectedId(activeId, juce::dontSendNotification);
 }
 
-void MainComponent::bindShortcuts() {
-    addKeyListener(this);
-    setWantsKeyboardFocus(true);
-}
+void MainComponent::refreshLanguage() {
+    juce::ScopedValueSetter<bool> guard(suppressCallbacks_, true);
+    using K = v1::Key;
 
-bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component*) {
-    if (key == juce::KeyPress::spaceKey) {
-        player_.setPlaying(!player_.isPlaying());
-        return true;
+    langKoBtn_.setButtonText(textFor(K::Ko));
+    langEnBtn_.setButtonText(textFor(K::En));
+    langKoBtn_.getProperties().set(props::selected, locale_ == v1::Locale::Ko);
+    langEnBtn_.getProperties().set(props::selected, locale_ == v1::Locale::En);
+    menuBtn_.setButtonText(textFor(K::Menu));
+
+    modeDrumBtn_.setButtonText(textFor(K::Drumulize));
+    modeResynthBtn_.setButtonText(textFor(K::Resynth));
+    modeDrumBtn_.getProperties().set(props::selected, mode_ == core::Mode::Drumulize);
+    modeResynthBtn_.getProperties().set(props::selected, mode_ == core::Mode::Resynth);
+    exportBtn_.setButtonText(textFor(K::Export));
+
+    // Inputs
+    sourceDrop_.setContent(textFor(K::DropSource), textFor(K::Source),
+                           u8("WAV / MP3 / FLAC  \xc2\xb7  max 600s"), false);
+    targetDrop_.setContent(textFor(K::DropTarget), textFor(K::Target),
+                           u8("WAV / MP3 / FLAC  \xc2\xb7  max 30s"), true);
+    if (!sourceDisplayName_.empty()) {
+        sourceRow_.setData(textFor(K::Source), u8(sourceDisplayName_), u8(sourcePath_),
+                           textFor(K::Change), textFor(K::Listen), false);
     }
-    if (key.getModifiers().isCommandDown() && key.getKeyCode() == 'Z') {
-        if (key.getModifiers().isShiftDown()) performRedo();
-        else performUndo();
-        return true;
+    if (!targetDisplayName_.empty()) {
+        targetRow_.setData(textFor(K::Target), u8(targetDisplayName_), u8(targetPath_),
+                           textFor(K::Change), textFor(K::Listen), true);
     }
-    return false;
+
+    // Waveform & Transport
+    waveformView_.setHeaderText(textFor(K::Result), textFor(K::DragWav), textFor(K::DragHint));
+    playBtn_.setButtonText(textFor(player_.isPlaying() ? K::Pause : K::Play));
+    stopBtn_.setButtonText(textFor(K::Stop));
+    loopToggle_.setButtonText(textFor(K::Loop));
+    volumeLbl_.setText(textFor(K::Volume), juce::dontSendNotification);
+
+    // Primary row
+    bpmLbl_.setText(textFor(K::Bpm), juce::dontSendNotification);
+    barsLbl_.setText(textFor(K::Bars), juce::dontSendNotification);
+    barsCombo_.clear(juce::dontSendNotification);
+    for (int n : {1, 2, 4, 8}) {
+        auto lbl = textFor(n == 1 ? K::OneBar : K::BarCount);
+        barsCombo_.addItem(lbl.replace("{n}", juce::String(n)), n);
+    }
+    barsCombo_.setSelectedId(bars_, juce::dontSendNotification);
+
+    identityLbl_.setText(textFor(K::Identity), juce::dontSendNotification);
+    identityKnob_.setTooltip(textFor(K::IdentityHint));
+    fidelityLbl_.setText(textFor(K::Fidelity), juce::dontSendNotification);
+    fidelityKnob_.setTooltip(textFor(K::FidelityHint));
+    detailsToggleBtn_.setButtonText(textFor(K::Detail));
+    detailsHeaderLbl_.setText(textFor(K::Detail), juce::dontSendNotification);
+    detailsCloseBtn_.setButtonText(textFor(K::Close));
+
+    // Details drawer
+    detailsContent_.rhythmHdr.setText(textFor(K::Rhythm), juce::dontSendNotification);
+    if (const auto* pat = catalogLoaded_ ? catalog_.findById(rhythmId_) : nullptr) {
+        detailsContent_.patternNameLbl.setText(u8(pat->name), juce::dontSendNotification);
+    } else {
+        detailsContent_.patternNameLbl.setText("-", juce::dontSendNotification);
+    }
+    detailsContent_.seedLbl.setText(textFor(K::Seed), juce::dontSendNotification);
+    detailsContent_.importRhythmBtn.setButtonText(textFor(K::ImportRhythm));
+    detailsContent_.soundHdr.setText(textFor(K::Sound), juce::dontSendNotification);
+    detailsContent_.charLbl.setText(textFor(K::Character), juce::dontSendNotification);
+    detailsContent_.punchLbl.setText(textFor(K::Punch), juce::dontSendNotification);
+    detailsContent_.decayLbl.setText(textFor(K::Decay), juce::dontSendNotification);
+    detailsContent_.dirtLbl.setText(textFor(K::Dirt), juce::dontSendNotification);
+    detailsContent_.matLbl.setText(textFor(K::Material), juce::dontSendNotification);
+    detailsContent_.materialPad.setLabels(textFor(K::Mechanical), textFor(K::Digital),
+                                          textFor(K::Degraded), textFor(K::Alien),
+                                          textFor(K::Auto));
+    detailsContent_.sensLbl.setText(textFor(K::Sensitivity), juce::dontSendNotification);
+    detailsContent_.sensHintLbl.setText(textFor(K::RescanHint), juce::dontSendNotification);
+
+    // Kit pads
+    for (int i = 0; i < app::kKitSlotCount; ++i) {
+        const auto& sl = activeKit_.slots[static_cast<std::size_t>(i)];
+        const bool dragReady = sl.filled && !cachedDragSlotPaths_[static_cast<std::size_t>(i)].empty();
+        kitPads_[static_cast<std::size_t>(i)]->setData(
+            textFor(roleKey(static_cast<rhythm::SlotRole>(i))), sl.filled,
+            kitLocked_ || slotLocks_[static_cast<std::size_t>(i)], dragReady, textFor(K::More));
+    }
+
+    // Status message refresh (unless custom raw string)
+    if (!hasCustomStatus_) {
+        statusLineLbl_.setText(textFor(statusKey_), juce::dontSendNotification);
+        statusDetailBtn_.setButtonText(
+            textFor(lastErrorCode_ == core::ErrorCode::DeviceLost ? K::AudioOutput : K::DetailsError));
+    }
+
+    // Overlay labels
+    overlayCloseBtn_.setButtonText(textFor(K::Close));
+    rangeStartLbl_.setText(textFor(K::Start), juce::dontSendNotification);
+    rangeEndLbl_.setText(textFor(K::End), juce::dontSendNotification);
+
+    applyVariationUi(currentActionState());
+    exportBtn_.setEnabled(mode_ == core::Mode::Resynth
+                              ? v1::accepts(currentActionState(), v1::Output::Resynth)
+                              : v1::accepts(currentActionState(), v1::Output::Loop));
+    waveformView_.setDragEnabled(hasReadyResult() && !cachedDragLoopPath_.empty());
+    repaint();
 }
 
-void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* device) {
-    if (device) currentDeviceRate_ = static_cast<int>(device->getCurrentSampleRate());
+void MainComponent::updateLayoutAndVisibility() {
+    const bool isResynth = (mode_ == core::Mode::Resynth);
+    const bool hasSrc = (sourceReader_ != nullptr);
+    const bool hasTgt = (targetReader_ != nullptr);
+    const bool ready = hasReadyResult();
+    const bool showResultArea = isResynth ? (hasSrc && hasTgt && ready) : (hasSrc && (ready || isBusy()));
+
+    sourceDrop_.setVisible(!hasSrc);
+    sourceRow_.setVisible(hasSrc);
+    targetDrop_.setVisible(isResynth && !hasTgt);
+    targetRow_.setVisible(isResynth && hasTgt);
+
+    waveformView_.setVisible(showResultArea);
+    playBtn_.setVisible(showResultArea);
+    stopBtn_.setVisible(showResultArea);
+    loopToggle_.setVisible(showResultArea);
+    volumeLbl_.setVisible(showResultArea);
+    volumeSlider_.setVisible(showResultArea);
+    timeReadout_.setVisible(showResultArea);
+    playBtn_.setEnabled(ready);
+    stopBtn_.setEnabled(ready);
+    waveformView_.setDragEnabled(ready && !cachedDragLoopPath_.empty());
+
+    const bool showPrimary = showResultArea || (isResynth && hasSrc && hasTgt);
+    bpmLbl_.setVisible(!isResynth && showPrimary);
+    bpmSlider_.setVisible(!isResynth && showPrimary);
+    barsLbl_.setVisible(!isResynth && showPrimary);
+    barsCombo_.setVisible(!isResynth && showPrimary);
+    identityLbl_.setVisible(showPrimary);
+    identityKnob_.setVisible(showPrimary);
+    fidelityLbl_.setVisible(isResynth && showPrimary);
+    fidelityKnob_.setVisible(isResynth && showPrimary);
+    detailsToggleBtn_.setVisible(hasSrc);
+    detailsToggleBtn_.getProperties().set(props::selected, detailsOpen_);
+
+    applyVariationUi(currentActionState());
+    exportBtn_.setEnabled(isResynth ? v1::accepts(currentActionState(), v1::Output::Resynth)
+                                    : v1::accepts(currentActionState(), v1::Output::Loop));
+
+    const bool showKitPads = (!isResynth && hasSrc && (ready || activeKit_.filledCount > 0));
+    for (int i = 0; i < app::kKitSlotCount; ++i) {
+        kitPads_[static_cast<std::size_t>(i)]->setVisible(showKitPads &&
+                                                          !(detailsOpen_ && getWidth() < 1080));
+    }
+
+    detailsHeaderLbl_.setVisible(detailsOpen_);
+    detailsCloseBtn_.setVisible(detailsOpen_);
+    detailsViewport_.setVisible(detailsOpen_);
+    detailsContent_.showRhythm = !isResynth;
+    detailsContent_.rhythmHdr.setVisible(!isResynth);
+    detailsContent_.patternNameLbl.setVisible(!isResynth);
+    detailsContent_.seedLbl.setVisible(!isResynth);
+    detailsContent_.seedEdit.setVisible(!isResynth);
+    detailsContent_.importRhythmBtn.setVisible(!isResynth);
+
+    const bool hasOv = (overlayKind_ != OverlayKind::None);
+    overlayTitleLbl_.setVisible(hasOv);
+    overlayCloseBtn_.setVisible(hasOv);
+    overlayActionBtn_.setVisible(hasOv && (overlayKind_ == OverlayKind::AudioOutput ||
+                                           overlayKind_ == OverlayKind::RangeTrim));
+    deviceCombo_.setVisible(overlayKind_ == OverlayKind::AudioOutput);
+    overlayText_.setVisible(overlayKind_ == OverlayKind::About ||
+                            overlayKind_ == OverlayKind::ErrorDetails);
+    const bool isRng = (overlayKind_ == OverlayKind::RangeTrim);
+    rangeStartLbl_.setVisible(isRng);
+    rangeEndLbl_.setVisible(isRng);
+    rangeHintLbl_.setVisible(isRng);
+    rangeStartEdit_.setVisible(isRng);
+    rangeEndEdit_.setVisible(isRng);
+
+    resized();
+    repaint();
 }
 
-void MainComponent::audioDeviceStopped() {}
+void MainComponent::paint(juce::Graphics& g) {
+    g.fillAll(col::paper());
 
-// Real-time audio callback: strictly ZERO alloc, lock, IO, log, UI, throw! (SES-06)
-void MainComponent::audioDeviceIOCallbackWithContext(const float* const*, int,
-                                                     float* const* outputChannelData,
-                                                     int numOutputChannels, int numSamples,
-                                                     const juce::AudioIODeviceCallbackContext&) {
-    if (numOutputChannels <= 0 || numSamples <= 0 || !outputChannelData[0]) return;
-    float* outL = outputChannelData[0];
-    float* outR = (numOutputChannels >= 2 && outputChannelData[1]) ? outputChannelData[1] : outL;
-    player_.processBlock(outL, outR, static_cast<std::size_t>(numSamples));
-    for (int ch = 2; ch < numOutputChannels; ++ch) {
-        if (outputChannelData[ch]) {
-            std::fill_n(outputChannelData[ch], numSamples, 0.0f);
+    // Header identity strip (surfaceRaised + tomato checker left mark + 4px ink divider)
+    g.setColour(col::surfaceRaised());
+    g.fillRect(headerArea_);
+    patterns::drawChecker(g, checkerArea_, col::tomato(), col::ink().withAlpha(0.18f), 8);
+    g.setColour(col::ink());
+    g.fillRect(checkerArea_.getRight(), headerArea_.getY(), v1::inkset::emphasis, headerArea_.getHeight());
+    g.fillRect(headerArea_.getX(), headerArea_.getBottom() - v1::inkset::border,
+               headerArea_.getWidth(), v1::inkset::border);
+
+    // Title
+    const bool compact = (getWidth() < 1080 || getHeight() < 740);
+    g.setFont(look_.font(compact ? 26.0f : 34.0f));
+    g.setColour(col::ink());
+    g.drawText(juce::String("DRUMULIZER / v") + JUCE_APPLICATION_VERSION_STRING,
+               checkerArea_.getRight() + 16, headerArea_.getY() + (compact ? 6 : 12),
+               480, compact ? 32 : 40, juce::Justification::centredLeft, false);
+
+    // Non-interactive status badge
+    juce::Colour bCol = col::success();
+    v1::Key bKey = v1::Key::Ready;
+    if (badge_ == StatusBadge::Working) { bCol = col::cobalt(); bKey = v1::Key::Working; }
+    else if (badge_ == StatusBadge::Error) { bCol = col::danger(); bKey = v1::Key::Error; }
+    g.setColour(bCol);
+    g.fillRect(statusBadgeArea_);
+    g.setColour(col::ink());
+    g.drawRect(statusBadgeArea_, 2);
+    g.setFont(look_.font(15.0f));
+    g.setColour(col::paperLight());
+    g.drawText(textFor(bKey), statusBadgeArea_, juce::Justification::centred, false);
+
+    // Mode bar divider
+    g.setColour(col::ink());
+    g.fillRect(modeBarArea_.getX(), modeBarArea_.getBottom() - 2, modeBarArea_.getWidth(), 2);
+
+    // Transport strip box (when visible)
+    if (playBtn_.isVisible() && !transportArea_.isEmpty()) {
+        patterns::drawPanelBox(g, transportArea_.withTrimmedRight(3).withTrimmedBottom(3),
+                               col::surfaceRaised(), false);
+    }
+
+    // Primary control row box (when visible)
+    if (identityKnob_.isVisible() && !primaryRowArea_.isEmpty()) {
+        patterns::drawPanelBox(g, primaryRowArea_.withTrimmedRight(3).withTrimmedBottom(3),
+                               col::paperLight(), false);
+    }
+
+    // Details drawer frame
+    if (detailsOpen_ && !detailsArea_.isEmpty()) {
+        patterns::drawPanelBox(g, detailsArea_.withTrimmedRight(4).withTrimmedBottom(4),
+                               col::paperLight(), true);
+        g.setColour(col::ink());
+        g.fillRect(detailsArea_.getX(), detailsArea_.getY() + 38,
+                   detailsArea_.getWidth() - 4, 2);
+    }
+
+    // Inline overlay modal dim + panel
+    if (overlayKind_ != OverlayKind::None && !overlayCardArea_.isEmpty()) {
+        g.setColour(col::ink().withAlpha(0.55f));
+        g.fillRect(getLocalBounds());
+        patterns::drawPanelBox(g, overlayCardArea_, col::paperLight(), true);
+        g.setColour(col::ink());
+        g.fillRect(overlayCardArea_.getX(), overlayCardArea_.getY() + 42,
+                   overlayCardArea_.getWidth(), 2);
+    }
+}
+
+void MainComponent::resized() {
+    auto area = getLocalBounds();
+    const bool compact = (area.getWidth() < 1080 || area.getHeight() < 740);
+    const int margin = compact ? 12 : 16;
+    const int gap = compact ? 8 : 12;
+    const int hdrH = compact ? 72 : 92;
+    const int markW = compact ? 72 : 96;
+    const int modeH = compact ? 36 : 40;
+    const int rowH = compact ? 48 : 56;
+    const int transH = compact ? 40 : 44;
+
+    // 1. Header strip
+    headerArea_ = area.removeFromTop(hdrH);
+    checkerArea_ = headerArea_.withWidth(markW);
+    auto hdrRight = headerArea_.withTrimmedLeft(markW + 16 + 4).reduced(12, 8);
+    menuBtn_.setBounds(hdrRight.removeFromRight(84).withSizeKeepingCentre(84, 36));
+    hdrRight.removeFromRight(8);
+    langEnBtn_.setBounds(hdrRight.removeFromRight(92).withSizeKeepingCentre(92, 36));
+    hdrRight.removeFromRight(4);
+    langKoBtn_.setBounds(hdrRight.removeFromRight(92).withSizeKeepingCentre(92, 36));
+    hdrRight.removeFromRight(10);
+    statusBadgeArea_ = hdrRight.removeFromRight(92).withSizeKeepingCentre(92, 32);
+
+    // Status line sits directly under title
+    const int statusY = headerArea_.getY() + (compact ? 42 : 54);
+    const int statusW = std::max(120, hdrRight.getRight() - (checkerArea_.getRight() + 16) - 10);
+    int btnW = statusDetailBtn_.isVisible() ? 110 : 0;
+    statusLineLbl_.setBounds(checkerArea_.getRight() + 16, statusY,
+                             std::max(80, statusW - btnW - (btnW > 0 ? 8 : 0)), 26);
+    if (btnW > 0) {
+        statusDetailBtn_.setBounds(statusLineLbl_.getRight() + 8, statusY - 2, btnW, 30);
+    }
+
+    // 2. Mode bar
+    modeBarArea_ = area.removeFromTop(modeH + 10).reduced(margin, 5);
+    modeDrumBtn_.setBounds(modeBarArea_.getX(), modeBarArea_.getY(), 126, modeH - 2);
+    modeResynthBtn_.setBounds(modeDrumBtn_.getRight() + 6, modeBarArea_.getY(), 126, modeH - 2);
+    exportBtn_.setBounds(modeBarArea_.getRight() - 134, modeBarArea_.getY(), 134, modeH - 2);
+
+    // 3. Body with optional Details drawer
+    auto body = area.reduced(margin, gap / 2);
+    body.removeFromBottom(margin / 2);
+
+    detailsArea_ = {};
+    if (detailsOpen_ && body.getWidth() - 320 - gap >= 680) {
+        detailsArea_ = body.removeFromRight(320);
+        body.removeFromRight(gap);
+        detailsHeaderLbl_.setBounds(detailsArea_.getX() + 12, detailsArea_.getY() + 6, 200, 28);
+        detailsCloseBtn_.setBounds(detailsArea_.getRight() - 84, detailsArea_.getY() + 6, 72, 26);
+        detailsViewport_.setBounds(detailsArea_.withTrimmedTop(42).reduced(2, 2).withTrimmedRight(4).withTrimmedBottom(4));
+        detailsContent_.setSize(detailsViewport_.getWidth() - 16, detailsContent_.getHeight());
+        detailsContent_.resized();
+    }
+
+    const bool isResynth = (mode_ == core::Mode::Resynth);
+    const bool hasSrc = (sourceReader_ != nullptr);
+    const bool hasTgt = (targetReader_ != nullptr);
+    const bool showResult = waveformView_.isVisible();
+
+    // 4. Empty state fills entire body with large DropSurface(s)
+    if (!showResult && !(isResynth && hasSrc && hasTgt)) {
+        if (!isResynth) {
+            sourceArea_ = body;
+            targetArea_ = {};
+            sourceDrop_.setBounds(sourceArea_);
+        } else {
+            const int halfW = (body.getWidth() - gap) / 2;
+            sourceArea_ = body.withWidth(halfW);
+            targetArea_ = body.withTrimmedLeft(halfW + gap);
+            if (!hasSrc) sourceDrop_.setBounds(sourceArea_);
+            else sourceRow_.setBounds(sourceArea_.withHeight(rowH));
+            if (!hasTgt) targetDrop_.setBounds(targetArea_);
+            else targetRow_.setBounds(targetArea_.withHeight(rowH));
         }
-    }
-}
-
-bool MainComponent::isInterestedInFileDrag(const juce::StringArray& files) {
-    for (const auto& f : files) {
-        const auto ext = juce::File(f).getFileExtension().toLowerCase();
-        if (ext == ".wav" || ext == ".wave" || ext == ".mp3" || ext == ".flac" || ext == ".json") {
-            return true;
-        }
-    }
-    return false;
-}
-
-void MainComponent::filesDropped(const juce::StringArray& files, int, int y) {
-    if (files.isEmpty()) return;
-    const juce::File f(files[0]);
-    const auto ext = f.getFileExtension().toLowerCase();
-    if (ext == ".json") {
-        try {
-            catalog_.addUserPatternFromFile(toFsPath(f));
-            setStatus("커스텀 리듬 JSON을 추가했습니다.");
-        } catch (const std::exception& e) {
-            setStatus(juce::String("JSON 로드 실패: ") + e.what(), true);
-        }
+        transportArea_ = {};
+        primaryRowArea_ = {};
+        kitRowArea_ = {};
         return;
     }
-    // Upper drop zone = SOURCE; lower target zone when in RESYNTH = TARGET
-    const bool dropTarget = (mode_ == core::Mode::Resynth && y >= 115 && y <= 165);
-    if (dropTarget) loadTargetAsync(toFsPath(f));
-    else loadSourceAsync(toFsPath(f));
-}
 
-void MainComponent::timerCallback() {
-    player_.reclaim();
-    const std::size_t cur = player_.playheadFrame();
-    const std::size_t tot = player_.totalFrames();
-    const double sr = static_cast<double>(std::max(1, currentDeviceRate_));
-    const double curSec = static_cast<double>(cur) / sr;
-    const double totSec = static_cast<double>(tot) / sr;
-    timeReadout_.setText(formatTimeMs(curSec) + " / " + formatTimeMs(totSec), juce::dontSendNotification);
-    waveform_.setProgress(tot > 0 ? static_cast<double>(cur) / static_cast<double>(tot) : 0.0);
-
-    // Reset material drag gesture flag when mouse released
-    if (macroDragGestureOpen_ && !juce::ModifierKeys::getCurrentModifiers().isLeftButtonDown()) {
-        macroDragGestureOpen_ = false;
+    // 5. Loaded state: slim input row(s) at top
+    if (!isResynth) {
+        sourceArea_ = body.removeFromTop(rowH);
+        targetArea_ = {};
+        sourceRow_.setBounds(sourceArea_);
+    } else {
+        auto inRow = body.removeFromTop(rowH);
+        const int halfW = (inRow.getWidth() - gap) / 2;
+        sourceArea_ = inRow.withWidth(halfW);
+        targetArea_ = inRow.withTrimmedLeft(halfW + gap);
+        sourceRow_.setBounds(sourceArea_);
+        targetRow_.setBounds(targetArea_);
     }
-}
+    body.removeFromTop(gap);
 
-void MainComponent::setStatus(const juce::String& text, bool isError) {
-    statusLabel_.setText(text, juce::dontSendNotification);
-    statusLabel_.setColour(juce::Label::textColourId,
-                           isError ? juce::Colour(0xffff8a80) : juce::Colour(0xffc9e4ca));
-}
+    // Bottom section: either Kit pads OR compact Details drawer
+    if (detailsOpen_ && detailsArea_.isEmpty()) {
+        const int drawH = std::clamp(body.getHeight() - 104 - transH - 84 - gap * 4, 180, 236);
+        detailsArea_ = body.removeFromBottom(drawH);
+        body.removeFromBottom(gap);
+        detailsHeaderLbl_.setBounds(detailsArea_.getX() + 12, detailsArea_.getY() + 6, 200, 28);
+        detailsCloseBtn_.setBounds(detailsArea_.getRight() - 84, detailsArea_.getY() + 6, 72, 26);
+        detailsViewport_.setBounds(detailsArea_.withTrimmedTop(42).reduced(2, 2).withTrimmedRight(4).withTrimmedBottom(4));
+        detailsContent_.setSize(detailsViewport_.getWidth() - 16, detailsContent_.getHeight());
+        detailsContent_.resized();
+        kitRowArea_ = {};
+    } else if (!isResynth && kitPads_[0]->isVisible()) {
+        const int padH = compact ? 64 : 78;
+        kitRowArea_ = body.removeFromBottom(padH);
+        body.removeFromBottom(gap);
+        const int pw = (kitRowArea_.getWidth() - gap * 3) / 4;
+        for (int i = 0; i < app::kKitSlotCount; ++i) {
+            kitPads_[static_cast<std::size_t>(i)]->setBounds(
+                kitRowArea_.getX() + i * (pw + gap), kitRowArea_.getY(), pw, padH);
+        }
+    } else {
+        kitRowArea_ = {};
+    }
 
-void MainComponent::runAsync(
-    std::function<void(std::shared_ptr<core::CancelToken>, std::uint64_t)> task) {
-    if (shuttingDown_.load(std::memory_order_acquire)) return;
-    auto cancel = std::make_shared<core::CancelToken>();
-    const std::uint64_t serial = nextSerial();
+    // Primary control row
+    const int priH = compact ? 84 : 96;
+    primaryRowArea_ = body.removeFromBottom(priH);
+    body.removeFromBottom(gap);
     {
-        std::lock_guard<std::mutex> lock(cancelMutex_);
-        if (activeCancel_) activeCancel_->cancel();
-        activeCancel_ = cancel;
+        auto pIn = primaryRowArea_.reduced(10, 8).withTrimmedRight(3).withTrimmedBottom(3);
+        detailsToggleBtn_.setBounds(pIn.removeFromRight(116).withSizeKeepingCentre(116, 40));
+        pIn.removeFromRight(10);
+
+        if (isResynth) {
+            auto fidCol = pIn.removeFromRight(92);
+            fidelityLbl_.setBounds(fidCol.removeFromTop(18));
+            fidelityKnob_.setBounds(fidCol);
+            pIn.removeFromRight(14);
+        }
+        auto idCol = pIn.removeFromRight(92);
+        identityLbl_.setBounds(idCol.removeFromTop(18));
+        identityKnob_.setBounds(idCol);
+        pIn.removeFromRight(14);
+
+        if (!isResynth) {
+            const int varyW = compact ? 132 : 148;
+            auto vBtnRect = pIn.removeFromLeft(varyW).withSizeKeepingCentre(varyW, 44);
+            varyBtn_.setBounds(vBtnRect);
+            varyMenuBtn_.setBounds(pIn.removeFromLeft(34).withSizeKeepingCentre(34, 44));
+            pIn.removeFromLeft(14);
+
+            auto bpmRow = pIn.removeFromTop(pIn.getHeight() / 2);
+            bpmLbl_.setBounds(bpmRow.removeFromLeft(46).withSizeKeepingCentre(46, 26));
+            bpmSlider_.setBounds(bpmRow.withSizeKeepingCentre(std::max(120, bpmRow.getWidth() - 4), 30));
+
+            auto barRow = pIn;
+            barsLbl_.setBounds(barRow.removeFromLeft(46).withSizeKeepingCentre(46, 26));
+            barsCombo_.setBounds(barRow.removeFromLeft(126).withSizeKeepingCentre(126, 32));
+        }
     }
+
+    // Transport bar
+    transportArea_ = body.removeFromBottom(transH);
+    body.removeFromBottom(gap);
+    {
+        auto tIn = transportArea_.reduced(8, 4).withTrimmedRight(3).withTrimmedBottom(3);
+        playBtn_.setBounds(tIn.removeFromLeft(96)); tIn.removeFromLeft(6);
+        stopBtn_.setBounds(tIn.removeFromLeft(78)); tIn.removeFromLeft(10);
+        loopToggle_.setBounds(tIn.removeFromLeft(88)); tIn.removeFromLeft(8);
+        volumeLbl_.setBounds(tIn.removeFromLeft(48));
+        volumeSlider_.setBounds(tIn.removeFromLeft(116));
+        timeReadout_.setBounds(tIn);
+    }
+
+    // Result Waveform gets all remaining height!
+    waveformView_.setBounds(body);
+
+    // Inline overlay modal positioning
+    if (overlayKind_ != OverlayKind::None) {
+        const int cw = std::min(560, getWidth() - 40);
+        const int ch = (overlayKind_ == OverlayKind::About || overlayKind_ == OverlayKind::ErrorDetails) ? 340 : 220;
+        overlayCardArea_ = getLocalBounds().withSizeKeepingCentre(cw, ch);
+        overlayTitleLbl_.setBounds(overlayCardArea_.getX() + 14, overlayCardArea_.getY() + 8, cw - 110, 28);
+        overlayCloseBtn_.setBounds(overlayCardArea_.getRight() - 88, overlayCardArea_.getY() + 7, 74, 28);
+        auto inner = overlayCardArea_.withTrimmedTop(54).reduced(16, 10);
+        if (overlayKind_ == OverlayKind::AudioOutput) {
+            deviceCombo_.setBounds(inner.removeFromTop(38));
+            inner.removeFromTop(14);
+            overlayActionBtn_.setBounds(inner.removeFromTop(38).withWidth(160));
+        } else if (overlayKind_ == OverlayKind::About || overlayKind_ == OverlayKind::ErrorDetails) {
+            overlayText_.setBounds(inner);
+        } else if (overlayKind_ == OverlayKind::RangeTrim) {
+            rangeHintLbl_.setBounds(inner.removeFromTop(26));
+            inner.removeFromTop(8);
+            auto r1 = inner.removeFromTop(34);
+            rangeStartLbl_.setBounds(r1.removeFromLeft(72));
+            rangeStartEdit_.setBounds(r1.removeFromLeft(120));
+            r1.removeFromLeft(20);
+            rangeEndLbl_.setBounds(r1.removeFromLeft(72));
+            rangeEndEdit_.setBounds(r1.removeFromLeft(120));
+            inner.removeFromTop(16);
+            overlayActionBtn_.setBounds(inner.removeFromTop(38).withWidth(140));
+        }
+    } else {
+        overlayCardArea_ = {};
+    }
+}
+
+void MainComponent::showMainMenu() {
+    juce::PopupMenu m;
+    m.setLookAndFeel(&look_);
+    m.addItem(1, textFor(v1::Key::OpenSession));
+    m.addItem(2, textFor(v1::Key::SaveSession));
+    m.addSeparator();
+    m.addItem(3, textFor(v1::Key::Undo), !undoStack_.empty());
+    m.addItem(4, textFor(v1::Key::Redo), !redoStack_.empty());
+    m.addSeparator();
+    m.addItem(5, textFor(v1::Key::AudioOutput));
+    m.addItem(6, textFor(v1::Key::About));
+
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuBtn_),
+                    [this](int res) {
+                        switch (res) {
+                        case 1: openSessionDialog(); break;
+                        case 2: saveSessionDialog(); break;
+                        case 3: performUndo(); break;
+                        case 4: performRedo(); break;
+                        case 5: openOverlay(OverlayKind::AudioOutput); break;
+                        case 6: openOverlay(OverlayKind::About); break;
+                        default: break;
+                        }
+                    });
+}
+
+void MainComponent::showExportMenu() {
+    const auto s = currentActionState();
+    juce::PopupMenu m;
+    m.setLookAndFeel(&look_);
+    if (mode_ == core::Mode::Resynth) {
+        m.addItem(10, textFor(v1::Key::ExportResynth), v1::accepts(s, v1::Output::Resynth));
+    } else {
+        m.addItem(1, textFor(v1::Key::ExportLoop), v1::accepts(s, v1::Output::Loop));
+        m.addItem(2, textFor(v1::Key::ExportKit), v1::accepts(s, v1::Output::Kit));
+        m.addItem(3, textFor(v1::Key::ExportStems), v1::accepts(s, v1::Output::Stems));
+        m.addItem(4, textFor(v1::Key::Midi), v1::accepts(s, v1::Output::Midi));
+        m.addItem(5, textFor(v1::Key::ExportAll), v1::accepts(s, v1::Output::All));
+    }
+    m.addSeparator();
+    m.addItem(20, "WAV Float32", true, exportFormat_ == io::WavFormat::Float32);
+    m.addItem(21, "WAV PCM24", true, exportFormat_ == io::WavFormat::Pcm24);
+
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&exportBtn_),
+                    [this](int res) {
+                        if (res == 20) { exportFormat_ = io::WavFormat::Float32; prepareDragCacheAsync(); return; }
+                        if (res == 21) { exportFormat_ = io::WavFormat::Pcm24; prepareDragCacheAsync(); return; }
+                        if (res == 10) { exportResynthAsync(exportFormat_); return; }
+                        app::BundleExportOptions o;
+                        o.exportLoop = false;
+                        o.exportKit = false;
+                        o.exportStems = false;
+                        o.exportMidi = false;
+                        o.exportManifest = true;
+                        o.format = exportFormat_;
+                        if (res == 1) o.exportLoop = true;
+                        else if (res == 2) o.exportKit = true;
+                        else if (res == 3) o.exportStems = true;
+                        else if (res == 4) o.exportMidi = true;
+                        else if (res == 5) {
+                            o.exportLoop = o.exportKit = o.exportStems = o.exportMidi = true;
+                        } else return;
+                        exportBundleAsync(o);
+                    });
+}
+
+void MainComponent::showVariationMenu() {
+    const auto s = currentActionState();
+    const auto op = v1::variation(s);
+    juce::PopupMenu m;
+    m.setLookAndFeel(&look_);
+    // Hide exact duplicate of primary button when both unlocked
+    if (!(op.rhythm && op.kit)) {
+        m.addItem(1, textFor(v1::Key::NewLoop), s.ready && !s.busy && !rhythmLocked_ && !kitLocked_);
+    }
+    if (!(op.rhythm && !op.kit)) {
+        m.addItem(2, textFor(v1::Key::NewRhythm), s.ready && !s.busy && !rhythmLocked_);
+    }
+    if (!(!op.rhythm && op.kit)) {
+        m.addItem(3, textFor(v1::Key::NewKit),
+                  s.ready && !s.busy && !kitLocked_ &&
+                      !std::all_of(slotLocks_.begin(), slotLocks_.end(), [](bool b) { return b; }));
+    }
+    m.addSeparator();
+    m.addItem(10, textFor(v1::Key::LockRhythm), true, rhythmLocked_);
+    m.addItem(11, textFor(v1::Key::LockKit), true, kitLocked_);
+
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&varyMenuBtn_),
+                    [this](int res) {
+                        if (res == 1) requestVariation(true, true);
+                        else if (res == 2) requestVariation(true, false);
+                        else if (res == 3) requestVariation(false, true);
+                        else if (res == 10) {
+                            pushUndo(captureUndo());
+                            rhythmLocked_ = !rhythmLocked_;
+                            applyVariationUi(currentActionState());
+                        } else if (res == 11) {
+                            pushUndo(captureUndo());
+                            kitLocked_ = !kitLocked_;
+                            applyVariationUi(currentActionState());
+                            refreshLanguage();
+                        }
+                    });
+}
+
+void MainComponent::showKitSlotMenu(int slotIdx) {
+    const bool locked = slotLocks_[static_cast<std::size_t>(slotIdx)];
+    juce::PopupMenu m;
+    m.setLookAndFeel(&look_);
+    m.addItem(1, textFor(v1::Key::Replace), !kitLocked_ && !locked && !isBusy());
+    m.addItem(2, textFor(locked ? v1::Key::Unlock : v1::Key::Lock));
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(kitPads_[static_cast<std::size_t>(slotIdx)].get()),
+                    [this, slotIdx, locked](int res) {
+                        if (res == 1) requestVariation(false, false, slotIdx);
+                        else if (res == 2) {
+                            pushUndo(captureUndo());
+                            slotLocks_[static_cast<std::size_t>(slotIdx)] = !locked;
+                            refreshLanguage();
+                        }
+                    });
+}
+
+void MainComponent::openOverlay(OverlayKind kind) {
+    overlayKind_ = kind;
+    if (kind == OverlayKind::AudioOutput) {
+        overlayTitleLbl_.setText(textFor(v1::Key::AudioOutput), juce::dontSendNotification);
+        overlayActionBtn_.setButtonText(textFor(v1::Key::Reconnect));
+        overlayActionBtn_.onClick = [this] {
+            deviceManager_.closeAudioDevice();
+            initAudioDevice(false);
+        };
+        populateDeviceCombo();
+    } else if (kind == OverlayKind::About) {
+        overlayTitleLbl_.setText(textFor(v1::Key::About), juce::dontSendNotification);
+        const juce::String fontInfo =
+            look_.hasDenki() ? "Font: x10y12pxDenkiChipHangul (embedded OTF, SIL OFL 1.1)"
+                             : "Font: FALLBACK (DenkiChip.otf failed)";
+        overlayText_.setText(
+            "DRUMULIZER v" JUCE_APPLICATION_VERSION_STRING "\n"
+            "Offline C++20 / JUCE 8 Standalone Windows x64\n\n" +
+            fontInfo + "\n"
+            "Audio Engine: Preserved Fuzzy STN baseline + Native WASAPI\n"
+            "Network / Cloud / Telemetry: NONE (100% offline)\n\n"
+            "Third-Party Licenses:\n"
+            "- JUCE 8.0.9 (AGPLv3 / Commercial)\n"
+            "- x10y12pxDenkiChipHangul (SIL OFL 1.1)\n"
+            "See licenses/ folder alongside executable.",
+            false);
+    } else if (kind == OverlayKind::ErrorDetails) {
+        overlayTitleLbl_.setText(textFor(v1::Key::DetailsError), juce::dontSendNotification);
+        const juce::String detail =
+            "Code: " + u8(core::errorCodeString(lastErrorCode_)) + "\n" +
+            "Message: " + textFor(statusKey_) + "\n" +
+            (lastTechDetail_.empty() ? "" : ("\nDiagnostic:\n" + u8(lastTechDetail_)));
+        overlayText_.setText(detail, false);
+    }
+    updateLayoutAndVisibility();
+    overlayCloseBtn_.grabKeyboardFocus();
+}
+
+void MainComponent::closeOverlay() {
+    overlayKind_ = OverlayKind::None;
+    updateLayoutAndVisibility();
+}
+
+void MainComponent::showRangeTrimOverlay(const std::filesystem::path& path, core::Role role,
+                                         int hz, core::Frame totalFrames) {
+    pendingRangePath_ = path;
+    pendingRangeRole_ = role;
+    pendingRangeHz_ = hz;
+    pendingRangeTotal_ = totalFrames;
+    const double totalSec = static_cast<double>(totalFrames) / std::max(1, hz);
+    const double maxSec = (role == core::Role::Source) ? 600.0 : 30.0;
+
+    overlayKind_ = OverlayKind::RangeTrim;
+    overlayTitleLbl_.setText(textFor(v1::Key::Range), juce::dontSendNotification);
+    rangeHintLbl_.setText(textFor(role == core::Role::Source ? v1::Key::SourceRange : v1::Key::TargetRange),
+                          juce::dontSendNotification);
+    rangeStartEdit_.setText("0.00", false);
+    rangeEndEdit_.setText(juce::String(std::min(totalSec, maxSec), 2), false);
+    overlayActionBtn_.setButtonText(textFor(v1::Key::Apply));
+    overlayActionBtn_.onClick = [this] {
+        const double sSec = rangeStartEdit_.getText().getDoubleValue();
+        const double eSec = rangeEndEdit_.getText().getDoubleValue();
+        const core::Frame f0 = static_cast<core::Frame>(std::llround(sSec * pendingRangeHz_));
+        const core::Frame f1 = static_cast<core::Frame>(std::llround(eSec * pendingRangeHz_));
+        const auto dec = core::decideRange(pendingRangeRole_, pendingRangeHz_, pendingRangeTotal_, f0, f1);
+        if (dec != core::RangeDecision::Ready) {
+            setMessage(dec == core::RangeDecision::TooShort ? v1::Key::TooShort : v1::Key::RangeRequired,
+                       StatusBadge::Error);
+            return;
+        }
+        const auto p = pendingRangePath_;
+        const auto r = pendingRangeRole_;
+        closeOverlay();
+        if (r == core::Role::Source) requestLoadSource(p, f0, f1, false);
+        else requestLoadTarget(p, f0, f1, false);
+    };
+    updateLayoutAndVisibility();
+    rangeStartEdit_.grabKeyboardFocus();
+}
+
+bool MainComponent::validateAudioPath(const std::filesystem::path& p, std::string& outErr) {
+    int hz = 0, ch = 0;
+    core::Frame tot = 0;
+    std::string fmt;
+    return inspectAudioMetadata(p, hz, ch, tot, fmt, outErr);
+}
+
+void MainComponent::runWorker(std::shared_ptr<core::CancelToken> cancel,
+                              std::function<void(std::shared_ptr<core::CancelToken>)> fn) {
+    if (shuttingDown_.load(std::memory_order_acquire)) return;
     activeWorkers_.fetch_add(1, std::memory_order_acq_rel);
-    std::thread([this, cancel, serial, fn = std::move(task)] {
+    repaint(headerArea_);
+    std::thread([this, cancel, fn = std::move(fn)] {
         try {
-            fn(cancel, serial);
+            fn(cancel);
         } catch (const core::EngineError& e) {
             if (e.code() != core::ErrorCode::Cancelled && !shuttingDown_.load()) {
-                const juce::String msg =
-                    fromUtf8(std::string(core::errorCodeString(e.code())) + ": " + e.what());
-                juce::MessageManager::callAsync([this, msg] { setStatus(msg, true); });
+                const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
+                const std::string detail = e.what();
+                const auto code = e.code();
+                juce::MessageManager::callAsync([this, key, detail, code] {
+                    setMessage(key, StatusBadge::Error, detail, code);
+                    updateLayoutAndVisibility();
+                });
             }
         } catch (const std::exception& e) {
             if (!shuttingDown_.load()) {
-                const juce::String msg = juce::String("오류: ") + e.what();
-                juce::MessageManager::callAsync([this, msg] { setStatus(msg, true); });
+                const std::string detail = e.what();
+                juce::MessageManager::callAsync([this, detail] {
+                    setMessage(v1::Key::Unknown, StatusBadge::Error, detail, core::ErrorCode::InputInvalid);
+                    updateLayoutAndVisibility();
+                });
             }
         }
         activeWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+        if (!shuttingDown_.load()) {
+            juce::MessageManager::callAsync([this] {
+                applyVariationUi(currentActionState());
+                repaint(headerArea_);
+            });
+        }
     }).detach();
 }
 
-std::vector<float> MainComponent::buildWaveformPeaks(const drum::Channels& pcm, int bins) {
-    std::vector<float> peaks(static_cast<std::size_t>(bins), 0.0f);
-    if (pcm.empty() || pcm[0].empty()) return peaks;
-    const std::size_t n = pcm[0].size();
-    for (int b = 0; b < bins; ++b) {
-        const std::size_t s0 = static_cast<std::size_t>(b) * n / static_cast<std::size_t>(bins);
-        const std::size_t s1 = std::min(n, static_cast<std::size_t>(b + 1) * n / static_cast<std::size_t>(bins));
-        double p = 0.0;
-        for (const auto& ch : pcm) {
-            for (std::size_t i = s0; i < s1; ++i) p = std::max(p, std::abs(ch[i]));
+void MainComponent::requestLoadSource(const std::filesystem::path& path, core::Frame f0,
+                                      core::Frame f1, bool checkRange) {
+    if (checkRange) {
+        int hz = 0, ch = 0;
+        core::Frame tot = 0;
+        std::string fmt, err;
+        if (!inspectAudioMetadata(path, hz, ch, tot, fmt, err)) {
+            setMessage(v1::Key::UnsupportedFormat, StatusBadge::Error, err,
+                       core::ErrorCode::UnsupportedFormat);
+            return;
         }
-        peaks[static_cast<std::size_t>(b)] = static_cast<float>(std::min(1.0, p));
+        if (f1 < 0 && tot > static_cast<core::Frame>(hz) * 600) {
+            showRangeTrimOverlay(path, core::Role::Source, hz, tot);
+            return;
+        }
     }
-    return peaks;
-}
 
-void MainComponent::submitBufferToPlayer(const drum::Channels& pcm, int fs, std::uint64_t rev,
-                                         bool swapAtBoundary) {
-    if (pcm.empty() || pcm[0].empty()) return;
-    const std::size_t n = std::min(pcm[0].size(), device::LoopPlaybackEngine::kMaxLoopFrames);
-    std::vector<float> l(n), r(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        l[i] = static_cast<float>(pcm[0][i]);
-        r[i] = static_cast<float>((pcm.size() > 1) ? pcm[1][i] : pcm[0][i]);
+    auto cancel = std::make_shared<core::CancelToken>();
+    const auto mySerial = ++sourceSerial_;
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (sourceCancel_) sourceCancel_->cancel();
+        sourceCancel_ = cancel;
     }
-    player_.submitLoop(l.data(), r.data(), n, fs, rev, swapAtBoundary);
-}
 
-void MainComponent::loadSourceAsync(const std::filesystem::path& path, core::Frame f0, core::Frame f1) {
-    setStatus("SOURCE 분석 중... (취소/교체 가능)");
     const auto sens = sensitivity_;
     const auto macros = macros_;
-    const auto seed = kitSeed_;
-    const auto rev = kitRev_;
-    const auto bars = bars_;
-    const auto bpmMilli = bpmMilli_;
+    const auto kSeed = kitSeed_;
+    const auto kRev = kitRev_;
     const auto rSeed = rhythmSeed_;
     const auto rRev = rhythmRev_;
+    const auto bars = bars_;
+    const auto bpmMilli = bpmMilli_;
     const auto rId = rhythmId_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
     const auto mode = mode_;
 
-    runAsync([this, path, f0, f1, sens, macros, seed, rev, bars, bpmMilli, rSeed, rRev, rId,
-              catCopy, catOk, mode](std::shared_ptr<core::CancelToken> cancel, std::uint64_t serial) {
-        // Check metadata first so >600s files prompt clean trim range.
-        int mHz = 0, mCh = 0;
-        core::Frame mTot = 0;
-        std::string mFmt, mErr;
-        if (!inspectAudioMetadata(path, mHz, mCh, mTot, mFmt, mErr)) {
-            throw core::EngineError(core::ErrorCode::UnsupportedFormat, mErr);
-        }
-        core::Frame useEnd = f1;
-        if (useEnd < 0 && mTot > static_cast<core::Frame>(mHz) * 600) {
-            useEnd = static_cast<core::Frame>(mHz) * 600; // Trim safely to first 600s
-        }
-        auto loaded = loadAudioFile(path, core::Role::Source, f0, useEnd, cancel.get());
-        cancel->throwIfCancelled();
+    sourceDrop_.setBusyText(u8(fsToUtf8(path.filename())), textFor(v1::Key::LoadingSource));
+    setMessage(v1::Key::LoadingSource, StatusBadge::Working);
+
+    runWorker(cancel, [this, path, f0, f1, mySerial, sens, macros, kSeed, kRev, rSeed, rRev,
+                       bars, bpmMilli, rId, catCopy, catOk, mode](auto tok) {
+        auto loaded = loadAudioFile(path, core::Role::Source, f0, f1, tok.get());
+        tok->throwIfCancelled();
 
         auto idx = std::make_shared<analysis::SourceIndex>(
-            analysis::scanSource(*loaded.reader, {12, sens}, cancel.get()));
-        cancel->throwIfCancelled();
+            analysis::scanSource(*loaded.reader, {12, sens}, tok.get()));
+        tok->throwIfCancelled();
+        if (idx->silent) throw core::EngineError(core::ErrorCode::Silent, "Source is silent");
+        if (idx->candidates.empty()) throw core::EngineError(core::ErrorCode::NoCandidate, "No candidates");
 
-        if (idx->silent) {
-            throw core::EngineError(core::ErrorCode::Silent, "SOURCE가 무음입니다. 루프를 생성하지 않았습니다.");
-        }
-        if (idx->candidates.empty()) {
-            throw core::EngineError(core::ErrorCode::NoCandidate, "유효한 음향 후보를 찾지 못했습니다.");
-        }
-
-        auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, seed, rev, nullptr, false, {}, {},
-                                       cancel.get());
-        cancel->throwIfCancelled();
+        auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, kSeed, kRev, nullptr, false, {}, {},
+                                       tok.get());
+        tok->throwIfCancelled();
+        if (mySerial != sourceSerial_.load(std::memory_order_acquire)) return;
 
         std::shared_ptr<app::LoopRenderResult> loopRes;
         std::vector<float> peaks;
@@ -734,102 +1502,124 @@ void MainComponent::loadSourceAsync(const std::filesystem::path& path, core::Fra
             const auto* pat = catCopy.findById(rId);
             if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
             loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
-                kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, rev, macros, cancel.get()));
+                kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, tok.get()));
             if (loopRes->ok) peaks = buildWaveformPeaks(loopRes->loopPcm);
         }
 
-        cancel->throwIfCancelled();
-        if (serial != serialCounter_.load(std::memory_order_acquire)) return;
+        tok->throwIfCancelled();
+        if (mySerial != sourceSerial_.load(std::memory_order_acquire)) return;
 
-        const auto pathStr = path.u8string();
-        const std::string utf8Path(reinterpret_cast<const char*>(pathStr.data()), pathStr.size());
+        bool hasTargetReady = false;
+        std::uint64_t newVer = 0;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             sourceReader_ = loaded.reader;
             sourceIndex_ = idx;
-            sourcePath_ = utf8Path;
+            sourcePath_ = fsToUtf8(path);
+            sourceDisplayName_ = loaded.displayName;
+            sourceFirst_ = loaded.reader->info().firstSourceFrame;
+            sourceEnd_ = loaded.reader->info().endSourceFrame;
             activeKit_ = kit;
-            if (loopRes) lastLoop_ = loopRes;
+            lastLoop_ = loopRes;
+            lastResynth_.reset(); // invalidate old resynth for new source
+            newVer = ++resultVersion_;
+            hasTargetReady = (targetAnalysis_ != nullptr);
         }
 
         if (loopRes && loopRes->ok) {
-            submitBufferToPlayer(loopRes->loopPcm, loopRes->sampleRate, serial, false);
+            submitBufferToPlayer(loopRes->loopPcm, loopRes->sampleRate, newVer, false);
+            prepareDragCacheAsync();
         }
 
-        const bool trimmed = (useEnd >= 0 && useEnd < mTot);
-        const juce::String info =
-            "SOURCE: " + fromUtf8(loaded.displayName) + " [" + fromUtf8(loaded.formatLabel) + " " +
-            juce::String(loaded.sourceHz) + "Hz " + juce::String(loaded.channels) + "ch, 후보 " +
-            juce::String(idx->candidates.size()) + "개" + (trimmed ? ", 600초 구간 선택됨" : "") + "]";
-
-        juce::MessageManager::callAsync([this, info, peaks, kit, loopRes, catOk] {
-            sourceLabel_.setText(info, juce::dontSendNotification);
-            if (!peaks.empty()) waveform_.setPeaks(peaks);
-            for (int i = 0; i < app::kKitSlotCount; ++i) {
-                const auto& sl = kit.slots[static_cast<std::size_t>(i)];
-                slotRows_[static_cast<std::size_t>(i)].idLabel.setText(
-                    sl.filled ? fromUtf8(sl.candidateId) : "(비어 있음)", juce::dontSendNotification);
-            }
-            if (loopRes && loopRes->ok) {
-                rhythmInfoLabel_.setText("리듬: " + fromUtf8(loopRes->pattern.name) + " (" +
-                                             fromUtf8(loopRes->pattern.id) + ") | " +
-                                             fromUtf8(loopRes->catalogVersion),
-                                         juce::dontSendNotification);
-                setStatus("LoopReady — PLAY로 재생하거나 Export LOOP으로 저장하세요.");
+        juce::MessageManager::callAsync([this, peaks, loopRes, catOk, hasTargetReady, mySerial] {
+            if (mySerial != sourceSerial_.load(std::memory_order_acquire)) return;
+            sourceDrop_.setBusyText({}, {});
+            if (!peaks.empty()) waveformView_.setPeaks(peaks, false);
+            if (mode_ == core::Mode::Resynth) {
+                if (hasTargetReady) requestRender(false);
+                else setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
+            } else if (loopRes && loopRes->ok) {
+                setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
             } else if (!catOk) {
-                setStatus("KitReady (리듬 뱅크 없음: 개별 원샷/RESYNTH 사용 가능)", true);
-            } else {
-                setStatus("SOURCE 분석 완료. RESYNTH 모드에서 TARGET을 선택하세요.");
+                setMessage(v1::Key::ReadyKit, StatusBadge::Error, {}, core::ErrorCode::CatalogMissing);
             }
+            refreshLanguage();
+            updateLayoutAndVisibility();
         });
     });
 }
 
-void MainComponent::loadTargetAsync(const std::filesystem::path& path, core::Frame f0, core::Frame f1) {
-    setStatus("TARGET 분석 중...");
-    const auto macros = macros_;
-    const auto fid = fidelity_;
-    runAsync([this, path, f0, f1, macros, fid](std::shared_ptr<core::CancelToken> cancel,
-                                                std::uint64_t serial) {
-        int mHz = 0, mCh = 0;
-        core::Frame mTot = 0;
-        std::string mFmt, mErr;
-        if (!inspectAudioMetadata(path, mHz, mCh, mTot, mFmt, mErr)) {
-            throw core::EngineError(core::ErrorCode::UnsupportedFormat, mErr);
+void MainComponent::requestLoadTarget(const std::filesystem::path& path, core::Frame f0,
+                                      core::Frame f1, bool checkRange) {
+    if (checkRange) {
+        int hz = 0, ch = 0;
+        core::Frame tot = 0;
+        std::string fmt, err;
+        if (!inspectAudioMetadata(path, hz, ch, tot, fmt, err)) {
+            setMessage(v1::Key::UnsupportedFormat, StatusBadge::Error, err,
+                       core::ErrorCode::UnsupportedFormat);
+            return;
         }
-        core::Frame useEnd = f1;
-        if (useEnd < 0 && mTot > static_cast<core::Frame>(mHz) * 30) {
-            useEnd = static_cast<core::Frame>(mHz) * 30;
+        if (f1 < 0 && tot > static_cast<core::Frame>(hz) * 30) {
+            showRangeTrimOverlay(path, core::Role::Target, hz, tot);
+            return;
         }
-        auto loaded = loadAudioFile(path, core::Role::Target, f0, useEnd, cancel.get());
-        auto ta = std::make_shared<analysis::TargetAnalysis>(
-            analysis::analyzeTarget(*loaded.reader, cancel.get()));
-        cancel->throwIfCancelled();
+    }
 
-        const auto pathStr = path.u8string();
-        const std::string utf8Path(reinterpret_cast<const char*>(pathStr.data()), pathStr.size());
+    auto cancel = std::make_shared<core::CancelToken>();
+    const auto mySerial = ++targetSerial_;
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (targetCancel_) targetCancel_->cancel();
+        targetCancel_ = cancel;
+    }
+
+    targetDrop_.setBusyText(u8(fsToUtf8(path.filename())), textFor(v1::Key::LoadingTarget));
+    setMessage(v1::Key::LoadingTarget, StatusBadge::Working);
+
+    runWorker(cancel, [this, path, f0, f1, mySerial](auto tok) {
+        auto loaded = loadAudioFile(path, core::Role::Target, f0, f1, tok.get());
+        auto ta = std::make_shared<analysis::TargetAnalysis>(
+            analysis::analyzeTarget(*loaded.reader, tok.get()));
+        tok->throwIfCancelled();
+        if (mySerial != targetSerial_.load(std::memory_order_acquire)) return;
+
+        bool hasSrc = false;
         {
             std::lock_guard<std::mutex> lock(stateMutex_);
             targetReader_ = loaded.reader;
             targetAnalysis_ = ta;
-            targetPath_ = utf8Path;
+            targetPath_ = fsToUtf8(path);
+            targetDisplayName_ = loaded.displayName;
+            targetFirst_ = loaded.reader->info().firstSourceFrame;
+            targetEnd_ = loaded.reader->info().endSourceFrame;
+            lastResynth_.reset();
+            hasSrc = (sourceReader_ != nullptr && sourceIndex_ != nullptr);
         }
 
-        const juce::String info =
-            "TARGET: " + fromUtf8(loaded.displayName) + " [" + fromUtf8(loaded.formatLabel) + " " +
-            juce::String(loaded.sourceHz) + "Hz, 이벤트 " + juce::String(ta->events.size()) + "개]";
-        juce::MessageManager::callAsync([this, info, serial] {
-            targetLabel_.setText(info, juce::dontSendNotification);
-            if (serial == serialCounter_.load(std::memory_order_acquire) && mode_ == core::Mode::Resynth) {
-                renderCurrentAsync(true);
-            } else {
-                setStatus("TARGET 분석 완료 (SOURCE 및 KIT 유지됨).");
+        juce::MessageManager::callAsync([this, hasSrc, mySerial] {
+            if (mySerial != targetSerial_.load(std::memory_order_acquire)) return;
+            targetDrop_.setBusyText({}, {});
+            refreshLanguage();
+            updateLayoutAndVisibility();
+            if (hasSrc && mode_ == core::Mode::Resynth) {
+                requestRender(false);
+            } else if (!hasSrc) {
+                setMessage(v1::Key::NeedSource, StatusBadge::Ready);
             }
         });
     });
 }
 
-void MainComponent::renderCurrentAsync(bool swapAtBoundary) {
+void MainComponent::requestRender(bool swapAtBoundary) {
+    auto cancel = std::make_shared<core::CancelToken>();
+    const auto mySerial = ++renderSerial_;
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (renderCancel_) renderCancel_->cancel();
+        renderCancel_ = cancel;
+    }
+
     const auto mode = mode_;
     const auto macros = macros_;
     const auto fid = fidelity_;
@@ -843,8 +1633,10 @@ void MainComponent::renderCurrentAsync(bool swapAtBoundary) {
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
 
-    runAsync([this, swapAtBoundary, mode, macros, fid, bpmMilli, bars, rSeed, rRev, kSeed, kRev,
-              rId, catCopy, catOk](std::shared_ptr<core::CancelToken> cancel, std::uint64_t serial) {
+    setMessage(v1::Key::Rendering, StatusBadge::Working);
+
+    runWorker(cancel, [this, swapAtBoundary, mySerial, mode, macros, fid, bpmMilli, bars,
+                       rSeed, rRev, kSeed, kRev, rId, catCopy, catOk](auto tok) {
         std::shared_ptr<io::SourceReader> sr;
         std::shared_ptr<analysis::SourceIndex> si;
         std::shared_ptr<analysis::TargetAnalysis> ta;
@@ -860,61 +1652,56 @@ void MainComponent::renderCurrentAsync(bool swapAtBoundary) {
 
         if (mode == core::Mode::Drumulize) {
             if (!catOk) {
-                throw core::EngineError(core::ErrorCode::CatalogMissing, "리듬 뱅크가 없습니다.");
+                throw core::EngineError(core::ErrorCode::CatalogMissing, "Rhythm catalog missing");
             }
             const auto* pat = catCopy.findById(rId);
             if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
-
-            // Re-prepare shots only if macro settings changed (cached PreparedShot stays untouched otherwise).
             std::vector<std::string> forcedIds;
-            for (const auto& s : prevKit.slots) forcedIds.push_back(s.candidateId);
+            for (const auto& sl : prevKit.slots) forcedIds.push_back(sl.candidateId);
             auto kit = app::buildActiveKit(*sr, *si, macros, kSeed, kRev, &prevKit, true, {},
-                                           forcedIds, cancel.get());
-            auto loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
-                kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, cancel.get()));
-            cancel->throwIfCancelled();
-            if (serial != serialCounter_.load(std::memory_order_acquire)) return;
+                                           forcedIds, tok.get());
+            auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
+                kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, tok.get()));
+            tok->throwIfCancelled();
+            if (mySerial != renderSerial_.load(std::memory_order_acquire) || mode_ != mode) return;
 
+            std::uint64_t ver = 0;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 activeKit_ = kit;
-                lastLoop_ = loopRes;
+                lastLoop_ = lp;
+                ver = ++resultVersion_;
             }
-            if (loopRes->ok) {
-                submitBufferToPlayer(loopRes->loopPcm, loopRes->sampleRate, serial, swapAtBoundary);
-                auto peaks = buildWaveformPeaks(loopRes->loopPcm);
-                juce::MessageManager::callAsync([this, peaks, loopRes, kit] {
-                    waveform_.setPeaks(peaks);
-                    rhythmInfoLabel_.setText("리듬: " + fromUtf8(loopRes->pattern.name) + " (" +
-                                                 fromUtf8(loopRes->pattern.id) + ")",
-                                             juce::dontSendNotification);
-                    for (int i = 0; i < app::kKitSlotCount; ++i) {
-                        const auto& sl = kit.slots[static_cast<std::size_t>(i)];
-                        slotRows_[static_cast<std::size_t>(i)].idLabel.setText(
-                            sl.filled ? fromUtf8(sl.candidateId) : "(비어 있음)",
-                            juce::dontSendNotification);
-                    }
-                    setStatus("LoopReady — " + juce::String(loopRes->bpmMilli / 1000.0, 1) + " BPM / " +
-                              juce::String(loopRes->bars) + "마디 (Peak " +
-                              juce::String(loopRes->peak, 3) + ")");
+            if (lp->ok) {
+                submitBufferToPlayer(lp->loopPcm, lp->sampleRate, ver, swapAtBoundary);
+                auto peaks = buildWaveformPeaks(lp->loopPcm);
+                prepareDragCacheAsync();
+                juce::MessageManager::callAsync([this, peaks, mySerial] {
+                    if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
+                    waveformView_.setPeaks(peaks, false);
+                    setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
+                    refreshLanguage();
+                    updateLayoutAndVisibility();
                 });
             }
         } else {
             if (!ta) {
-                juce::MessageManager::callAsync(
-                    [this] { setStatus("RESYNTH: TARGET 드럼 루프를 선택하세요."); });
+                juce::MessageManager::callAsync([this] {
+                    setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
+                    updateLayoutAndVisibility();
+                });
                 return;
             }
-            std::vector<rendering::SourceMaterial> pool;
             const int fs = sr->info().engineHz;
+            std::vector<rendering::SourceMaterial> pool;
             for (const auto& c : si->candidates) {
-                cancel->throwIfCancelled();
+                tok->throwIfCancelled();
                 const auto win = analysis::gatherWindow(
                     *sr, si->probes[static_cast<std::size_t>(c.binIndex)], c.attack);
                 auto parts = core::ref::split(win.pcm, fs);
                 auto shot = std::make_shared<const rendering::PreparedShot>(
-                    rendering::prepareShot(c.id, sr->info().contentFingerprint, c.attack, win, parts,
-                                           fs, macros, c.timbre));
+                    rendering::prepareShot(c.id, sr->info().contentFingerprint, c.attack, win,
+                                           parts, fs, macros, c.timbre));
                 rendering::SourceMaterial sm;
                 sm.candidateId = c.id;
                 sm.sourceFingerprint = sr->info().contentFingerprint;
@@ -926,59 +1713,71 @@ void MainComponent::renderCurrentAsync(bool swapAtBoundary) {
                 sm.prepared = std::move(shot);
                 pool.push_back(std::move(sm));
             }
-            auto rRes = std::make_shared<rendering::ResynthResult>(
-                rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get()));
-            cancel->throwIfCancelled();
-            if (serial != serialCounter_.load(std::memory_order_acquire)) return;
+            auto rs = std::make_shared<rendering::ResynthResult>(
+                rendering::renderResynth(*ta, pool, fs, fid, macros, tok.get()));
+            tok->throwIfCancelled();
+            if (mySerial != renderSerial_.load(std::memory_order_acquire) || mode_ != mode) return;
 
+            if (!rs->ok || rs->status != core::ErrorCode::Ok) {
+                throw core::EngineError(rs->status, rs->reason);
+            }
+            std::uint64_t ver = 0;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                lastResynth_ = rRes;
+                lastResynth_ = rs;
                 lastResynthHz_ = fs;
+                ver = ++resultVersion_;
             }
-            if (rRes->ok && rRes->status == core::ErrorCode::Ok) {
-                submitBufferToPlayer(rRes->pcm, fs, serial, swapAtBoundary);
-                auto peaks = buildWaveformPeaks(rRes->pcm);
-                juce::MessageManager::callAsync([this, peaks, rRes] {
-                    waveform_.setPeaks(peaks);
-                    setStatus("RESYNTH 완료 — 이벤트 " + juce::String(rRes->placements.size()) +
-                              "개 (Peak " + juce::String(rRes->peak, 3) + ")");
-                });
-            } else {
-                const juce::String msg = fromUtf8(
-                    std::string(core::errorCodeString(rRes->status)) + ": " + rRes->reason);
-                juce::MessageManager::callAsync([this, msg] { setStatus(msg, true); });
-            }
+            submitBufferToPlayer(rs->pcm, fs, ver, swapAtBoundary);
+            auto peaks = buildWaveformPeaks(rs->pcm);
+            prepareDragCacheAsync();
+            juce::MessageManager::callAsync([this, peaks, mySerial] {
+                if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
+                waveformView_.setPeaks(peaks, true);
+                setMessage(v1::Key::ReadyResynth, StatusBadge::Ready);
+                refreshLanguage();
+                updateLayoutAndVisibility();
+            });
         }
     });
 }
 
-void MainComponent::replaceKitOrRhythmAsync(bool newRhythm, bool newKit, int singleSlot) {
-    if (!sourceReader_ || !sourceIndex_) {
-        setStatus("먼저 SOURCE 음원을 불러오세요.", true);
-        return;
-    }
-
+void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot) {
+    if (!sourceReader_ || !sourceIndex_) return;
     const bool doRhythm = newRhythm && !rhythmLocked_ && catalogLoaded_;
     const bool doKit = newKit && !kitLocked_;
-    const bool doSlot = (singleSlot >= 0) && !slotLocks_[static_cast<std::size_t>(singleSlot)];
-
+    const bool doSlot = (singleSlot >= 0) && !kitLocked_ && !slotLocks_[static_cast<std::size_t>(singleSlot)];
     if (!doRhythm && !doKit && !doSlot) {
-        setStatus("NO_ALTERNATIVE — 모든 변경 대상이 잠겨 있어 현재 결과를 유지합니다.", true);
+        setMessage(v1::Key::NoAlternative, StatusBadge::Error, {}, core::ErrorCode::NoAlternative);
         return;
     }
 
-    pushUndo(captureUndo());
-    if (doRhythm) {
-        const auto prevPat = catalog_.findById(rhythmId_);
-        const std::string prevHash = prevPat ? prevPat->timingHash : "";
-        ++rhythmRev_;
-        const auto& next = catalog_.selectDeterministic(rhythmSeed_, rhythmRev_, bars_, prevHash);
-        rhythmId_ = next.id;
+    auto undoSnap = captureUndo();
+    auto cancel = std::make_shared<core::CancelToken>();
+    const auto mySerial = ++renderSerial_;
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (renderCancel_) renderCancel_->cancel();
+        renderCancel_ = cancel;
     }
 
-    if (doKit || doSlot) {
-        ++kitRev_;
+    const auto prevRhythmId = rhythmId_;
+    const auto rSeed = rhythmSeed_;
+    const auto nextRRev = doRhythm ? (rhythmRev_ + 1) : rhythmRev_;
+    const auto kSeed = kitSeed_;
+    const auto nextKRev = (doKit || doSlot) ? (kitRev_ + 1) : kitRev_;
+    const auto bars = bars_;
+    const auto bpmMilli = bpmMilli_;
+    const auto macros = macros_;
+    const auto slotLocks = slotLocks_;
+    const auto catCopy = catalog_;
+
+    setMessage(v1::Key::Rendering, StatusBadge::Working);
+
+    // Move heavy buildActiveKit / replaceSingleKitSlot off UI thread (START_HERE.md 5.2)!
+    runWorker(cancel, [this, undoSnap, mySerial, doRhythm, doKit, doSlot, singleSlot, prevRhythmId,
+                       rSeed, nextRRev, kSeed, nextKRev, bars, bpmMilli, macros, slotLocks,
+                       catCopy](auto tok) {
         std::shared_ptr<io::SourceReader> sr;
         std::shared_ptr<analysis::SourceIndex> si;
         app::ActiveKit prevKit;
@@ -988,23 +1787,201 @@ void MainComponent::replaceKitOrRhythmAsync(bool newRhythm, bool newKit, int sin
             si = sourceIndex_;
             prevKit = activeKit_;
         }
+        if (!sr || !si) return;
+
+        std::string nextRhythmId = prevRhythmId;
+        if (doRhythm) {
+            const auto* prevPat = catCopy.findById(prevRhythmId);
+            const std::string prevHash = prevPat ? prevPat->timingHash : "";
+            const auto& nextPat = catCopy.selectDeterministic(rSeed, nextRRev, bars, prevHash);
+            if (nextPat.timingHash == prevHash && !doKit && !doSlot) {
+                throw core::EngineError(core::ErrorCode::NoAlternative, "No alternative rhythm pattern");
+            }
+            nextRhythmId = nextPat.id;
+        }
+
+        app::ActiveKit nextKit = prevKit;
         if (doSlot) {
             core::ErrorCode code = core::ErrorCode::Ok;
             std::string reason;
-            if (!app::replaceSingleKitSlot(*sr, *si, macros_, kitSeed_, kitRev_,
-                                           static_cast<rhythm::SlotRole>(singleSlot), prevKit, code,
-                                           reason)) {
-                setStatus(fromUtf8(std::string(core::errorCodeString(code)) + ": " + reason), true);
+            if (!app::replaceSingleKitSlot(*sr, *si, macros, kSeed, nextKRev,
+                                           static_cast<rhythm::SlotRole>(singleSlot), nextKit,
+                                           code, reason)) {
+                throw core::EngineError(code, reason);
+            }
+        } else if (doKit) {
+            nextKit = app::buildActiveKit(*sr, *si, macros, kSeed, nextKRev, &prevKit, false,
+                                          slotLocks, {}, tok.get());
+        }
+
+        const auto* pat = catCopy.findById(nextRhythmId);
+        if (!pat) throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
+        auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
+            nextKit, *pat, catCopy.version(), bpmMilli, bars, rSeed, nextRRev, nextKRev, macros,
+            tok.get()));
+        tok->throwIfCancelled();
+        if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
+
+        std::uint64_t ver = 0;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            activeKit_ = nextKit;
+            lastLoop_ = lp;
+            ver = ++resultVersion_;
+        }
+        submitBufferToPlayer(lp->loopPcm, lp->sampleRate, ver, true);
+        auto peaks = buildWaveformPeaks(lp->loopPcm);
+        prepareDragCacheAsync();
+
+        juce::MessageManager::callAsync([this, undoSnap, nextRhythmId, nextRRev, nextKRev, peaks,
+                                         mySerial] {
+            if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
+            pushUndo(undoSnap);
+            rhythmId_ = nextRhythmId;
+            rhythmRev_ = nextRRev;
+            kitRev_ = nextKRev;
+            waveformView_.setPeaks(peaks, false);
+            setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
+            refreshLanguage();
+            updateLayoutAndVisibility();
+        });
+    });
+}
+
+void MainComponent::prepareDragCacheAsync() {
+    const auto fmt = exportFormat_;
+    const auto mode = mode_;
+    std::shared_ptr<app::LoopRenderResult> lp;
+    std::shared_ptr<rendering::ResynthResult> rs;
+    app::ActiveKit kit;
+    std::uint64_t ver = 0;
+    int rHz = 48000;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lp = lastLoop_;
+        rs = lastResynth_;
+        kit = activeKit_;
+        ver = resultVersion_;
+        rHz = lastResynthHz_;
+    }
+
+    auto dir = tempDragDir_ / ("v" + std::to_string(ver));
+    std::thread([this, dir, fmt, mode, lp, rs, kit, ver, rHz] {
+        try {
+            std::filesystem::create_directories(dir);
+            std::string loopPath;
+            std::array<std::string, app::kKitSlotCount> slotPaths{};
+            if (mode == core::Mode::Drumulize && lp && lp->ok) {
+                const auto w = io::writeWavAtomic(dir / "drumulizer_loop.wav", lp->loopPcm,
+                                                  lp->sampleRate, fmt, false);
+                loopPath = fsToUtf8(w.finalPath);
+            } else if (mode == core::Mode::Resynth && rs && rs->ok) {
+                const auto w = io::writeWavAtomic(dir / "drumulizer_resynth.wav", rs->pcm, rHz, fmt, false);
+                loopPath = fsToUtf8(w.finalPath);
+            }
+            for (int i = 0; i < app::kKitSlotCount; ++i) {
+                const auto& sl = kit.slots[static_cast<std::size_t>(i)];
+                if (sl.filled && sl.shot && !sl.shot->pcm.empty()) {
+                    const auto fname = app::sanitizeWindowsFileName(
+                        std::string(rhythm::slotRoleName(sl.role)) + "_" + sl.candidateId) + ".wav";
+                    const auto w = io::writeWavAtomic(dir / fname, sl.shot->pcm,
+                                                      sl.shot->sampleRate, fmt, false);
+                    slotPaths[static_cast<std::size_t>(i)] = fsToUtf8(w.finalPath);
+                }
+            }
+            if (!shuttingDown_.load()) {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                if (ver == resultVersion_) {
+                    cachedDragLoopPath_ = loopPath;
+                    cachedDragSlotPaths_ = slotPaths;
+                    cachedDragVersion_ = ver;
+                }
+                juce::MessageManager::callAsync([this] {
+                    waveformView_.setDragEnabled(hasReadyResult() && !cachedDragLoopPath_.empty());
+                    refreshLanguage();
+                });
+            }
+        } catch (...) {}
+    }).detach();
+}
+
+juce::File MainComponent::getPreparedDragFile(int slotIdx) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (slotIdx < 0) {
+        return cachedDragLoopPath_.empty() ? juce::File{} : fromFsPath(utf8ToFs(cachedDragLoopPath_));
+    }
+    const auto& s = cachedDragSlotPaths_[static_cast<std::size_t>(slotIdx)];
+    return s.empty() ? juce::File{} : fromFsPath(utf8ToFs(s));
+}
+
+void MainComponent::exportBundleAsync(app::BundleExportOptions opts) {
+    const auto snapVer = resultVersion_;
+    std::shared_ptr<app::LoopRenderResult> lp;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lp = lastLoop_;
+    }
+    if (mode_ != core::Mode::Drumulize || !lp || !lp->ok) return;
+
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        textFor(v1::Key::ExportFolder), fromFsPath(lastExportDir_));
+    fileChooser_->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [this, opts, lp, snapVer](const juce::FileChooser& fc) {
+            const auto dir = fc.getResult();
+            if (!dir.isDirectory()) return;
+            if (snapVer != resultVersion_) {
+                setMessage(v1::Key::StaleResult, StatusBadge::Error);
                 return;
             }
-        } else {
-            prevKit = app::buildActiveKit(*sr, *si, macros_, kitSeed_, kitRev_, &prevKit, false,
-                                          slotLocks_);
-        }
+            lastExportDir_ = toFsPath(dir);
+            const auto outBase = lastExportDir_ / "Drumulizer_Export";
+            const auto macros = macros_;
+            setMessage(v1::Key::Exporting, StatusBadge::Working);
+            auto cancel = std::make_shared<core::CancelToken>();
+            runWorker(cancel, [this, outBase, lp, macros, opts](auto) {
+                const auto res = app::exportLoopBundle(outBase, *lp, macros, opts);
+                if (!res.ok) throw core::EngineError(core::ErrorCode::ExportIo, res.errorMessage);
+                juce::MessageManager::callAsync([this] {
+                    setMessage(v1::Key::Saved, StatusBadge::Ready);
+                });
+            });
+        });
+}
+
+void MainComponent::exportResynthAsync(io::WavFormat fmt) {
+    const auto snapVer = resultVersion_;
+    std::shared_ptr<rendering::ResynthResult> rs;
+    int rHz = 48000;
+    {
         std::lock_guard<std::mutex> lock(stateMutex_);
-        activeKit_ = prevKit;
+        rs = lastResynth_;
+        rHz = lastResynthHz_;
     }
-    renderCurrentAsync(true);
+    if (mode_ != core::Mode::Resynth || !rs || !rs->ok || rs->status != core::ErrorCode::Ok) return;
+
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        textFor(v1::Key::ExportFolder), fromFsPath(lastExportDir_));
+    fileChooser_->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [this, fmt, rs, rHz, snapVer](const juce::FileChooser& fc) {
+            const auto dir = fc.getResult();
+            if (!dir.isDirectory()) return;
+            if (snapVer != resultVersion_) {
+                setMessage(v1::Key::StaleResult, StatusBadge::Error);
+                return;
+            }
+            lastExportDir_ = toFsPath(dir);
+            const auto outPath = lastExportDir_ / "drumulizer_resynth.wav";
+            setMessage(v1::Key::Exporting, StatusBadge::Working);
+            auto cancel = std::make_shared<core::CancelToken>();
+            runWorker(cancel, [this, outPath, rs, rHz, fmt](auto) {
+                io::writeWavAtomic(outPath, rs->pcm, rHz, fmt, true);
+                juce::MessageManager::callAsync([this] {
+                    setMessage(v1::Key::Saved, StatusBadge::Ready);
+                });
+            });
+        });
 }
 
 MainComponent::UndoEntry MainComponent::captureUndo() const {
@@ -1051,7 +2028,6 @@ void MainComponent::applyUndo(const UndoEntry& e) {
     macros_ = e.macros;
     fidelity_ = e.fidelity;
     sensitivity_ = e.sensitivity;
-
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         for (int i = 0; i < app::kKitSlotCount; ++i) {
@@ -1060,7 +2036,9 @@ void MainComponent::applyUndo(const UndoEntry& e) {
         }
     }
     syncControlsFromState();
-    renderCurrentAsync(true);
+    refreshLanguage();
+    updateLayoutAndVisibility();
+    requestRender(true);
 }
 
 void MainComponent::performUndo() {
@@ -1080,30 +2058,24 @@ void MainComponent::performRedo() {
 }
 
 void MainComponent::syncControlsFromState() {
-    suppressControlCallbacks_ = true;
-    modeDrumBtn_.setColour(juce::TextButton::buttonColourId,
-                           mode_ == core::Mode::Drumulize ? accentBlue() : panelBg());
-    modeResynthBtn_.setColour(juce::TextButton::buttonColourId,
-                              mode_ == core::Mode::Resynth ? accentBlue() : panelBg());
-    fidelitySld_.setEnabled(mode_ == core::Mode::Resynth);
+    juce::ScopedValueSetter<bool> guard(suppressCallbacks_, true);
     bpmSlider_.setValue(bpmMilli_ / 1000.0, juce::dontSendNotification);
     barsCombo_.setSelectedId(bars_, juce::dontSendNotification);
-    seedEdit_.setText(std::to_string(rhythmSeed_), false);
-    rhythmLockBtn_.setToggleState(rhythmLocked_, juce::dontSendNotification);
-    kitLockBtn_.setToggleState(kitLocked_, juce::dontSendNotification);
-    for (int i = 0; i < app::kKitSlotCount; ++i) {
-        slotRows_[static_cast<std::size_t>(i)].lockBtn.setToggleState(
-            slotLocks_[static_cast<std::size_t>(i)], juce::dontSendNotification);
-    }
-    identitySld_.setValue(macros_.identity * 100.0, juce::dontSendNotification);
-    charSld_.setValue(macros_.character * 100.0, juce::dontSendNotification);
-    punchSld_.setValue(macros_.punch * 100.0, juce::dontSendNotification);
-    decaySld_.setValue(macros_.decay * 100.0, juce::dontSendNotification);
-    dirtSld_.setValue(macros_.dirt * 100.0, juce::dontSendNotification);
-    sensSld_.setValue(sensitivity_, juce::dontSendNotification);
-    fidelitySld_.setValue(fidelity_ * 100.0, juce::dontSendNotification);
-    materialPad_.setXY(macros_.materialX, macros_.materialY);
-    suppressControlCallbacks_ = false;
+    identityKnob_.setValue(macros_.identity * 100.0, juce::dontSendNotification);
+    fidelityKnob_.setValue(fidelity_ * 100.0, juce::dontSendNotification);
+    detailsContent_.seedEdit.setText(std::to_string(rhythmSeed_), false);
+    detailsContent_.charSld.setValue(macros_.character * 100.0, juce::dontSendNotification);
+    detailsContent_.punchSld.setValue(macros_.punch * 100.0, juce::dontSendNotification);
+    detailsContent_.decaySld.setValue(macros_.decay * 100.0, juce::dontSendNotification);
+    detailsContent_.dirtSld.setValue(macros_.dirt * 100.0, juce::dontSendNotification);
+    detailsContent_.sensSld.setValue(sensitivity_, juce::dontSendNotification);
+    detailsContent_.materialPad.setXY(macros_.materialX, macros_.materialY);
+}
+
+void MainComponent::togglePlayPause() {
+    if (!hasReadyResult()) return;
+    player_.setPlaying(!player_.isPlaying());
+    playBtn_.setButtonText(textFor(player_.isPlaying() ? v1::Key::Pause : v1::Key::Play));
 }
 
 void MainComponent::previewRawAudio(bool isSource) {
@@ -1112,10 +2084,7 @@ void MainComponent::previewRawAudio(bool isSource) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         r = isSource ? sourceReader_ : targetReader_;
     }
-    if (!r) {
-        setStatus(isSource ? "SOURCE가 없습니다." : "TARGET이 없습니다.", true);
-        return;
-    }
+    if (!r) return;
     const auto& inf = r->info();
     const core::Frame take = std::min<core::Frame>(inf.engineFrames,
                                                    static_cast<core::Frame>(inf.engineHz) * 4);
@@ -1125,8 +2094,8 @@ void MainComponent::previewRawAudio(bool isSource) {
     std::vector<float> l(static_cast<std::size_t>(take)), rCh(static_cast<std::size_t>(take));
     for (core::Frame i = 0; i < take; ++i) {
         l[static_cast<std::size_t>(i)] = static_cast<float>(buf[0][static_cast<std::size_t>(i)]);
-        rCh[static_cast<std::size_t>(i)] =
-            static_cast<float>((buf.size() > 1) ? buf[1][static_cast<std::size_t>(i)] : buf[0][static_cast<std::size_t>(i)]);
+        rCh[static_cast<std::size_t>(i)] = static_cast<float>(
+            (buf.size() > 1) ? buf[1][static_cast<std::size_t>(i)] : buf[0][static_cast<std::size_t>(i)]);
     }
     player_.triggerPreview(l.data(), rCh.data(), static_cast<std::size_t>(take));
 }
@@ -1135,14 +2104,9 @@ void MainComponent::previewKitSlot(int slotIdx) {
     std::shared_ptr<const rendering::PreparedShot> shot;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
-        if (slotIdx >= 0 && slotIdx < app::kKitSlotCount) {
-            shot = activeKit_.slots[static_cast<std::size_t>(slotIdx)].shot;
-        }
+        shot = activeKit_.slots[static_cast<std::size_t>(slotIdx)].shot;
     }
-    if (!shot || shot->pcm.empty() || shot->pcm[0].empty()) {
-        setStatus("미리 들을 원샷이 없습니다.", true);
-        return;
-    }
+    if (!shot || shot->pcm.empty() || shot->pcm[0].empty()) return;
     const std::size_t n = shot->pcm[0].size();
     std::vector<float> l(n), r(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -1152,113 +2116,37 @@ void MainComponent::previewKitSlot(int slotIdx) {
     player_.triggerPreview(l.data(), r.data(), n);
 }
 
-juce::File MainComponent::materializeDragFile(int slotIdx) {
-    try {
-        std::filesystem::create_directories(tempDragDir_);
-        const auto fmt = exportPcm24_ ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
-        if (slotIdx < 0) {
-            std::shared_ptr<app::LoopRenderResult> lp;
-            std::shared_ptr<rendering::ResynthResult> rs;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                lp = lastLoop_;
-                rs = lastResynth_;
-            }
-            if (mode_ == core::Mode::Drumulize && lp && lp->ok) {
-                const auto p = tempDragDir_ / "drumulizer_loop.wav";
-                io::writeWavAtomic(p, lp->loopPcm, lp->sampleRate, fmt, false);
-                return juce::File(fromUtf8(std::string(reinterpret_cast<const char*>(p.u8string().data()),
-                                                       p.u8string().size())));
-            }
-            if (mode_ == core::Mode::Resynth && rs && rs->ok) {
-                const auto p = tempDragDir_ / "drumulizer_resynth.wav";
-                int rHz = 48000;
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    rHz = lastResynthHz_;
-                }
-                io::writeWavAtomic(p, rs->pcm, rHz, fmt, false);
-                return juce::File(fromUtf8(std::string(reinterpret_cast<const char*>(p.u8string().data()),
-                                                       p.u8string().size())));
-            }
-            return {};
-        }
-        std::shared_ptr<const rendering::PreparedShot> shot;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            shot = activeKit_.slots[static_cast<std::size_t>(slotIdx)].shot;
-        }
-        if (!shot || shot->pcm.empty()) return {};
-        const auto fname = app::sanitizeWindowsFileName(
-                               std::string(rhythm::slotRoleName(static_cast<rhythm::SlotRole>(slotIdx))) +
-                               "_" + shot->candidateId) +
-                           ".wav";
-        const auto p = tempDragDir_ / fname;
-        io::writeWavAtomic(p, shot->pcm, shot->sampleRate, fmt, false);
-        return juce::File(fromUtf8(std::string(reinterpret_cast<const char*>(p.u8string().data()),
-                                               p.u8string().size())));
-    } catch (...) {
-        return {};
+void MainComponent::submitBufferToPlayer(const drum::Channels& pcm, int fs, std::uint64_t rev,
+                                         bool swapAtBoundary) {
+    if (pcm.empty() || pcm[0].empty()) return;
+    const std::size_t n = std::min(pcm[0].size(), device::LoopPlaybackEngine::kMaxLoopFrames);
+    std::vector<float> l(n), r(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        l[i] = static_cast<float>(pcm[0][i]);
+        r[i] = static_cast<float>((pcm.size() > 1) ? pcm[1][i] : pcm[0][i]);
     }
+    player_.submitLoop(l.data(), r.data(), n, fs, rev, swapAtBoundary);
 }
 
-void MainComponent::exportBundleAsync(app::BundleExportOptions opts) {
-    const auto initDir = fromUtf8(std::string(reinterpret_cast<const char*>(lastExportDir_.u8string().data()),
-                                              lastExportDir_.u8string().size()));
-    fileChooser_ = std::make_unique<juce::FileChooser>("저장할 폴더 선택", juce::File(initDir));
-    fileChooser_->launchAsync(
-        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-        [this, opts](const juce::FileChooser& fc) {
-            const auto dir = fc.getResult();
-            if (!dir.isDirectory()) return;
-            const auto outBase = toFsPath(dir) / "Drumulizer_Export";
-            lastExportDir_ = toFsPath(dir);
-
-            std::shared_ptr<app::LoopRenderResult> lp;
-            std::shared_ptr<rendering::ResynthResult> rs;
-            const auto macros = macros_;
-            const auto mode = mode_;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                lp = lastLoop_;
-                rs = lastResynth_;
-            }
-
-            runAsync([this, outBase, opts, lp, rs, macros, mode](std::shared_ptr<core::CancelToken>,
-                                                                  std::uint64_t) {
-                if (mode == core::Mode::Resynth && rs && rs->ok && opts.exportLoop &&
-                    !opts.exportKit && !opts.exportStems && !opts.exportMidi) {
-                    std::filesystem::create_directories(outBase);
-                    int rHz = 48000;
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex_);
-                        rHz = lastResynthHz_;
-                    }
-                    const auto w = io::writeWavAtomic(outBase / "resynth.wav", rs->pcm,
-                                                      rHz, opts.format, true);
-                    const auto u8 = w.finalPath.u8string();
-                    const std::string pStr(reinterpret_cast<const char*>(u8.data()), u8.size());
-                    juce::MessageManager::callAsync([this, pStr] {
-                        setStatus("RESYNTH 저장 완료: " + fromUtf8(pStr));
-                    });
-                    return;
-                }
-                if (!lp || !lp->ok) {
-                    throw core::EngineError(core::ErrorCode::NoCandidate, "내보낼 루프 결과가 없습니다.");
-                }
-                const auto res = app::exportLoopBundle(outBase, *lp, macros, opts);
-                if (!res.ok) throw core::EngineError(core::ErrorCode::ExportIo, res.errorMessage);
-                const auto u8 = res.outputDir.u8string();
-                const std::string pStr(reinterpret_cast<const char*>(u8.data()), u8.size());
-                juce::MessageManager::callAsync([this, pStr] {
-                    setStatus("내보내기 완료: " + fromUtf8(pStr));
-                });
-            });
-        });
+std::vector<float> MainComponent::buildWaveformPeaks(const drum::Channels& pcm, int bins) {
+    std::vector<float> peaks(static_cast<std::size_t>(bins), 0.0f);
+    if (pcm.empty() || pcm[0].empty()) return peaks;
+    const std::size_t n = pcm[0].size();
+    for (int b = 0; b < bins; ++b) {
+        const std::size_t s0 = static_cast<std::size_t>(b) * n / static_cast<std::size_t>(bins);
+        const std::size_t s1 = std::min(n, static_cast<std::size_t>(b + 1) * n / static_cast<std::size_t>(bins));
+        double p = 0.0;
+        for (const auto& ch : pcm) {
+            for (std::size_t i = s0; i < s1; ++i) p = std::max(p, std::abs(ch[i]));
+        }
+        peaks[static_cast<std::size_t>(b)] = static_cast<float>(std::min(1.0, p));
+    }
+    return peaks;
 }
 
 void MainComponent::saveSessionDialog() {
-    fileChooser_ = std::make_unique<juce::FileChooser>("세션 저장", juce::File{}, "*.json");
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        textFor(v1::Key::SaveSession), juce::File{}, "*.json");
     fileChooser_->launchAsync(
         juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
         [this](const juce::FileChooser& fc) {
@@ -1281,11 +2169,15 @@ void MainComponent::saveSessionDialog() {
                 s.macros = macros_;
                 s.fidelity = fidelity_;
                 s.sensitivity = sensitivity_;
-                s.exportFormat = exportPcm24_ ? "pcm24" : "float32";
+                s.exportFormat = (exportFormat_ == io::WavFormat::Pcm24) ? "pcm24" : "float32";
                 {
                     std::lock_guard<std::mutex> lock(stateMutex_);
                     s.sourcePath = sourcePath_;
                     s.targetPath = targetPath_;
+                    s.sourceFirstFrame = sourceFirst_;
+                    s.sourceEndFrame = sourceEnd_;
+                    s.targetFirstFrame = targetFirst_;
+                    s.targetEndFrame = targetEnd_;
                     if (sourceReader_) s.sourceFingerprint = sourceReader_->info().contentFingerprint;
                     if (targetReader_) s.targetFingerprint = targetReader_->info().contentFingerprint;
                     for (int i = 0; i < app::kKitSlotCount; ++i) {
@@ -1294,15 +2186,16 @@ void MainComponent::saveSessionDialog() {
                     }
                 }
                 app::saveSessionJson(toFsPath(f), s);
-                setStatus("세션 저장 완료: " + f.getFileName());
+                setMessage(v1::Key::Saved, StatusBadge::Ready);
             } catch (const std::exception& e) {
-                setStatus(juce::String("세션 저장 실패: ") + e.what(), true);
+                setMessage(v1::Key::SessionError, StatusBadge::Error, e.what(), core::ErrorCode::ExportIo);
             }
         });
 }
 
 void MainComponent::openSessionDialog() {
-    fileChooser_ = std::make_unique<juce::FileChooser>("세션 열기", juce::File{}, "*.json");
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        textFor(v1::Key::OpenSession), juce::File{}, "*.json");
     fileChooser_->launchAsync(
         juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
         [this](const juce::FileChooser& fc) {
@@ -1324,154 +2217,182 @@ void MainComponent::openSessionDialog() {
                 macros_ = s.macros;
                 fidelity_ = s.fidelity;
                 sensitivity_ = s.sensitivity;
-                exportPcm24_ = (s.exportFormat == "pcm24");
-                formatCombo_.setSelectedId(exportPcm24_ ? 2 : 1, juce::dontSendNotification);
+                exportFormat_ = (s.exportFormat == "pcm24") ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
                 syncControlsFromState();
-                if (!s.sourcePath.empty()) {
-                    loadSourceAsync(std::filesystem::path(std::u8string(
-                        reinterpret_cast<const char8_t*>(s.sourcePath.data()), s.sourcePath.size())));
-                }
+                setMessage(v1::Key::Restoring, StatusBadge::Working);
+                refreshLanguage();
+                updateLayoutAndVisibility();
+                // Role-separated loaders: neither cancels the other! (START_HERE.md 5.1)
                 if (!s.targetPath.empty()) {
-                    loadTargetAsync(std::filesystem::path(std::u8string(
-                        reinterpret_cast<const char8_t*>(s.targetPath.data()), s.targetPath.size())));
+                    requestLoadTarget(utf8ToFs(s.targetPath), s.targetFirstFrame, s.targetEndFrame, false);
                 }
-                setStatus("세션 복원 중: " + f.getFileName());
+                if (!s.sourcePath.empty()) {
+                    requestLoadSource(utf8ToFs(s.sourcePath), s.sourceFirstFrame, s.sourceEndFrame, false);
+                }
             } catch (const std::exception& e) {
-                setStatus(juce::String("세션 열기 실패: ") + e.what(), true);
+                setMessage(v1::Key::SessionError, StatusBadge::Error, e.what(), core::ErrorCode::InputInvalid);
             }
         });
 }
 
-void MainComponent::paint(juce::Graphics& g) {
-    g.fillAll(bgDark());
-    auto drawCard = [&](juce::Rectangle<int> r, const juce::String& title) {
-        g.setColour(panelBg());
-        g.fillRoundedRectangle(r.toFloat(), 6.0f);
-        g.setColour(juce::Colour(0xff3e4654));
-        g.drawRoundedRectangle(r.toFloat().reduced(0.5f), 6.0f, 1.0f);
-        if (title.isNotEmpty()) {
-            g.setColour(accentAmber());
-            g.setFont(12.0f);
-            g.drawText(title, r.getX() + 10, r.getY() + 4, r.getWidth() - 20, 18,
-                       juce::Justification::left);
-        }
-    };
-
-    const int w = getWidth();
-    const int pad = 10;
-    drawCard({pad, 52, w - pad * 2, 74}, "입력 (Drag & Drop 또는 파일 선택)");
-    drawCard({pad, 134, w - pad * 2, 114}, "재생 / 출력 장치");
-    const int midY = 256;
-    const int midH = getHeight() - midY - 76;
-    const int leftW = (w - pad * 3) / 2;
-    drawCard({pad, midY, leftW, midH}, "DRUMULIZE 리듬 & 활성 KIT (4슬롯)");
-    drawCard({pad * 2 + leftW, midY, w - pad * 3 - leftW, midH}, "사운드 디자인 (실시간 DSP 매크로)");
-    drawCard({pad, getHeight() - 68, w - pad * 2, 58}, "내보내기 / DAW 드래그");
+void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* device) {
+    if (device) currentDeviceRate_ = static_cast<int>(device->getCurrentSampleRate());
 }
 
-void MainComponent::resized() {
-    const int w = getWidth();
-    const int pad = 10;
+void MainComponent::audioDeviceStopped() {}
 
-    // Top bar
-    modeDrumBtn_.setBounds(pad, 10, 110, 32);
-    modeResynthBtn_.setBounds(pad + 116, 10, 100, 32);
-    openSessionBtn_.setBounds(pad + 230, 10, 90, 32);
-    saveSessionBtn_.setBounds(pad + 326, 10, 90, 32);
-    undoBtn_.setBounds(pad + 422, 10, 125, 32);
-    redoBtn_.setBounds(pad + 553, 10, 80, 32);
-    statusLabel_.setBounds(pad + 643, 10, w - (pad * 2 + 643), 32);
+void MainComponent::audioDeviceIOCallbackWithContext(const float* const*, int,
+                                                     float* const* outputChannelData,
+                                                     int numOutputChannels, int numSamples,
+                                                     const juce::AudioIODeviceCallbackContext&) {
+    if (numOutputChannels <= 0 || numSamples <= 0 || !outputChannelData[0]) return;
+    float* outL = outputChannelData[0];
+    float* outR = (numOutputChannels >= 2 && outputChannelData[1]) ? outputChannelData[1] : outL;
+    player_.processBlock(outL, outR, static_cast<std::size_t>(numSamples));
+    for (int ch = 2; ch < numOutputChannels; ++ch) {
+        if (outputChannelData[ch]) std::fill_n(outputChannelData[ch], numSamples, 0.0f);
+    }
+}
 
-    // Input drop zone
-    sourceLabel_.setBounds(pad + 12, 74, w - 340, 22);
-    sourceOpenBtn_.setBounds(w - 230, 72, 110, 24);
-    sourcePreviewBtn_.setBounds(w - 114, 72, 92, 24);
+bool MainComponent::isInterestedInFileDrag(const juce::StringArray& files) {
+    for (const auto& f : files) {
+        const auto ext = juce::File(f).getFileExtension().toLowerCase();
+        if (ext == ".wav" || ext == ".wave" || ext == ".mp3" || ext == ".flac" || ext == ".json") {
+            return true;
+        }
+    }
+    return false;
+}
 
-    targetLabel_.setBounds(pad + 12, 100, w - 340, 22);
-    targetOpenBtn_.setBounds(w - 230, 98, 110, 24);
-    targetPreviewBtn_.setBounds(w - 114, 98, 92, 24);
+void MainComponent::fileDragMove(const juce::StringArray&, int x, int y) {
+    const auto drop = v1::route(mode_ == core::Mode::Resynth,
+                                sourceArea_.contains(x, y), targetArea_.contains(x, y));
+    sourceDrop_.setDragHover(drop == v1::Drop::Source);
+    sourceRow_.setDragHover(drop == v1::Drop::Source);
+    targetDrop_.setDragHover(drop == v1::Drop::Target);
+    targetRow_.setDragHover(drop == v1::Drop::Target);
+}
 
-    // Transport bar
-    int tx = pad + 12;
-    playBtn_.setBounds(tx, 158, 66, 26); tx += 72;
-    pauseBtn_.setBounds(tx, 158, 66, 26); tx += 72;
-    stopBtn_.setBounds(tx, 158, 66, 26); tx += 72;
-    loopToggle_.setBounds(tx, 158, 66, 26); tx += 70;
-    volumeLabel_.setBounds(tx, 158, 36, 26); tx += 36;
-    volumeSlider_.setBounds(tx, 158, 110, 26); tx += 116;
-    timeReadout_.setBounds(tx, 158, 155, 26); tx += 162;
-    deviceCombo_.setBounds(tx, 158, std::max(140, w - tx - 122), 26);
-    reconnectBtn_.setBounds(w - 114, 158, 92, 26);
-    waveform_.setBounds(pad + 12, 190, w - pad * 2 - 24, 50);
+void MainComponent::fileDragExit(const juce::StringArray&) {
+    sourceDrop_.setDragHover(false);
+    sourceRow_.setDragHover(false);
+    targetDrop_.setDragHover(false);
+    targetRow_.setDragHover(false);
+}
 
-    // Middle left: DRUMULIZE + KIT
-    const int midY = 256;
-    const int leftW = (w - pad * 3) / 2;
-    int lx = pad + 12;
-    int ly = midY + 26;
-    const int bw = (leftW - 24 - 18) / 4;
-    genBtn_.setBounds(lx, ly, bw, 26);
-    newRhythmBtn_.setBounds(lx + (bw + 6), ly, bw, 26);
-    newKitBtn_.setBounds(lx + (bw + 6) * 2, ly, bw, 26);
-    newBothBtn_.setBounds(lx + (bw + 6) * 3, ly, bw, 26);
-    ly += 32;
+void MainComponent::filesDropped(const juce::StringArray& files, int x, int y) {
+    fileDragExit(files);
+    if (files.size() != 1) {
+        setMessage(v1::Key::SingleOnly, StatusBadge::Error);
+        return;
+    }
+    const juce::File f(files[0]);
+    const auto ext = f.getFileExtension().toLowerCase();
+    if (ext == ".json") {
+        if (mode_ == core::Mode::Drumulize) {
+            try {
+                catalog_.addUserPatternFromFile(toFsPath(f));
+                catalogLoaded_ = true;
+                setMessage(v1::Key::Imported, StatusBadge::Ready);
+                applyVariationUi(currentActionState());
+            } catch (const std::exception& e) {
+                setMessage(v1::Key::CatalogInvalid, StatusBadge::Error, e.what(),
+                           core::ErrorCode::CatalogInvalid);
+            }
+        } else {
+            setMessage(v1::Key::WrongDrop, StatusBadge::Error);
+        }
+        return;
+    }
+    // Exact geometry routing via shared cached rectangles (START_HERE.md 5.1)!
+    const auto drop = v1::route(mode_ == core::Mode::Resynth,
+                                sourceArea_.contains(x, y), targetArea_.contains(x, y));
+    switch (drop) {
+    case v1::Drop::Source: requestLoadSource(toFsPath(f)); break;
+    case v1::Drop::Target: requestLoadTarget(toFsPath(f)); break;
+    case v1::Drop::Reject: setMessage(v1::Key::WrongDrop, StatusBadge::Error); break;
+    }
+}
 
-    rhythmLockBtn_.setBounds(lx, ly, 112, 24);
-    kitLockBtn_.setBounds(lx + 116, ly, 92, 24);
-    bpmLabel_.setBounds(lx + 214, ly, 36, 24);
-    bpmSlider_.setBounds(lx + 250, ly, leftW - 274, 24);
-    ly += 30;
+void MainComponent::timerCallback() {
+    player_.reclaim();
 
-    barsLabel_.setBounds(lx, ly, 38, 24);
-    barsCombo_.setBounds(lx + 38, ly, 90, 24);
-    seedLabel_.setBounds(lx + 138, ly, 38, 24);
-    seedEdit_.setBounds(lx + 178, ly, 120, 24);
-    customRhythmBtn_.setBounds(lx + leftW - 114, ly, 90, 24);
-    ly += 28;
-    rhythmInfoLabel_.setBounds(lx, ly, leftW - 24, 20);
-    ly += 28;
-
-    // 4 Active KIT rows
-    for (int i = 0; i < app::kKitSlotCount; ++i) {
-        auto& r = slotRows_[static_cast<std::size_t>(i)];
-        const int rowY = ly + i * 44;
-        r.roleLabel.setBounds(lx, rowY, 64, 30);
-        r.idLabel.setBounds(lx + 66, rowY, std::max(80, leftW - 340), 30);
-        int rx = lx + leftW - 266;
-        r.previewBtn.setBounds(rx, rowY + 2, 48, 26); rx += 52;
-        r.replaceBtn.setBounds(rx, rowY + 2, 48, 26); rx += 52;
-        r.lockBtn.setBounds(rx, rowY + 2, 56, 26); rx += 60;
-        r.dragBtn.setBounds(rx, rowY + 2, 82, 26);
+    // V16: only update time/playhead when state actually changes (zero idle full-window repaints!)
+    const std::size_t cur = player_.playheadFrame();
+    std::size_t tot = player_.totalFrames();
+    int dispRate = std::max(1, currentDeviceRate_);
+    if (tot == 0 && hasReadyResult()) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (mode_ == core::Mode::Drumulize && lastLoop_ && lastLoop_->ok) {
+            tot = static_cast<std::size_t>(lastLoop_->outputFrames);
+            dispRate = std::max(1, lastLoop_->sampleRate);
+        } else if (mode_ == core::Mode::Resynth && lastResynth_ && lastResynth_->ok &&
+                   !lastResynth_->pcm.empty()) {
+            tot = lastResynth_->pcm[0].size();
+            dispRate = std::max(1, lastResynthHz_);
+        }
+    }
+    const bool playing = player_.isPlaying();
+    if (cur != lastTimerFrame_ || tot != lastTimerTotal_ || playing != lastTimerPlaying_) {
+        lastTimerFrame_ = cur;
+        lastTimerTotal_ = tot;
+        lastTimerPlaying_ = playing;
+        const double sr = static_cast<double>(dispRate);
+        if (timeReadout_.isVisible()) {
+            timeReadout_.setText(formatTimeMs(static_cast<double>(cur) / sr) + " / " +
+                                     formatTimeMs(static_cast<double>(tot) / sr),
+                                 juce::dontSendNotification);
+        }
+        if (waveformView_.isVisible()) {
+            waveformView_.setProgress(tot > 0 ? static_cast<double>(cur) / static_cast<double>(tot) : 0.0);
+        }
+        playBtn_.setButtonText(textFor(playing ? v1::Key::Pause : v1::Key::Play));
     }
 
-    // Middle right: Sound Design macros + Material XY pad
-    const int rxBase = pad * 2 + leftW + 12;
-    const int rw = w - pad * 3 - leftW - 24;
-    int ry = midY + 26;
-    auto placeMacro = [&](juce::Label& l, juce::Slider& s) {
-        l.setBounds(rxBase, ry, 130, 22);
-        s.setBounds(rxBase + 132, ry, rw - 132, 22);
-        ry += 28;
-    };
-    placeMacro(identityLbl_, identitySld_);
-    placeMacro(charLbl_, charSld_);
-    placeMacro(punchLbl_, punchSld_);
-    placeMacro(decayLbl_, decaySld_);
-    placeMacro(dirtLbl_, dirtSld_);
-    placeMacro(sensLbl_, sensSld_);
-    placeMacro(fidelityLbl_, fidelitySld_);
-    materialPad_.setBounds(rxBase, ry + 6, rw, std::max(140, (getHeight() - 78) - (ry + 12)));
+    // Real-window self-capture mode (strictly for automated QA screenshot verification)
+    if (captureScheduled_ && !isBusy()) {
+        if (--captureCountdown_ <= 0) {
+            captureScheduled_ = false;
+            const auto img = createComponentSnapshot(getLocalBounds(), true, 1.0f);
+            juce::File outF(launchOpts_.capturePngPath);
+            outF.getParentDirectory().createDirectory();
+            outF.deleteFile();
+            juce::FileOutputStream fos(outF);
+            if (fos.openedOk()) {
+                juce::PNGImageFormat png;
+                png.writeImageToStream(img, fos);
+            }
+            juce::JUCEApplication::getInstance()->systemRequestedQuit();
+        }
+    }
+}
 
-    // Export bottom bar
-    const int ey = getHeight() - 46;
-    int ex = pad + 12;
-    formatCombo_.setBounds(ex, ey, 118, 28); ex += 126;
-    expLoopBtn_.setBounds(ex, ey, 94, 28); ex += 100;
-    expKitBtn_.setBounds(ex, ey, 90, 28); ex += 96;
-    expStemsBtn_.setBounds(ex, ey, 98, 28); ex += 104;
-    expMidiBtn_.setBounds(ex, ey, 90, 28); ex += 96;
-    expAllBtn_.setBounds(ex, ey, 128, 28); ex += 136;
-    dragLoopBtn_.setBounds(ex, ey, std::max(120, w - ex - pad - 12), 28);
+bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* orig) {
+    // Esc closes overlay or Details drawer and restores focus (START_HERE.md 2.3)
+    if (key == juce::KeyPress::escapeKey) {
+        if (overlayKind_ != OverlayKind::None) { closeOverlay(); return true; }
+        if (detailsOpen_) {
+            detailsOpen_ = false;
+            updateLayoutAndVisibility();
+            if (detailsOpener_) detailsOpener_->grabKeyboardFocus();
+            return true;
+        }
+        return false;
+    }
+
+    // Yield Space / Ctrl+Z to TextEditor while typing (START_HERE.md 5.3)
+    if (dynamic_cast<juce::TextEditor*>(orig) != nullptr) return false;
+
+    if (key == juce::KeyPress::spaceKey) {
+        togglePlayPause();
+        return true;
+    }
+    if (key.getModifiers().isCommandDown() && key.getKeyCode() == 'Z') {
+        if (key.getModifiers().isShiftDown()) performRedo();
+        else performUndo();
+        return true;
+    }
+    return false;
 }
 
 } // namespace d2::ui

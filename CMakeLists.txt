@@ -95,6 +95,13 @@ add_custom_command(TARGET product_tests POST_BUILD
 add_test(NAME v2_product_tests COMMAND product_tests
          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
+# native/tests: UI policy, localization, drop routing & ink constants (non-GUI)
+add_executable(ui_policy_tests native/tests/UiTests.cpp)
+target_include_directories(ui_policy_tests PRIVATE native/ui)
+target_link_libraries(ui_policy_tests PRIVATE d2_core)
+d2_configure_target(ui_policy_tests)
+add_test(NAME v2_ui_policy COMMAND ui_policy_tests)
+
 # Optional JUCE 8 Standalone Windows GUI Application (Drumulizer.exe)
 set(DRUMULIZER_JUCE_DIR "" CACHE PATH "Path to local JUCE 8 source checkout")
 if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
@@ -106,12 +113,24 @@ if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
     BUNDLE_ID "local.drumulizer.v2"
     VERSION "2.0.0")
 
+  juce_add_binary_data(DrumAssets
+    HEADER_NAME DrumAssets.h
+    NAMESPACE DrumAssets
+    SOURCES design/fonts/DenkiChip.otf)
+  target_compile_features(DrumAssets PRIVATE cxx_std_20)
+
   target_sources(Drumulizer PRIVATE
     native/ui/Main.cpp
     native/ui/MainComponent.cpp
     native/ui/MainComponent.hpp
     native/ui/AudioLoader.cpp
-    native/ui/AudioLoader.hpp)
+    native/ui/AudioLoader.hpp
+    native/ui/PrintLook.hpp
+    native/ui/Widgets.hpp
+    native/ui/Copy.hpp
+    native/ui/ErrorText.hpp
+    native/ui/Ink.hpp
+    native/ui/UiPolicy.hpp)
 
   target_include_directories(Drumulizer PRIVATE native/ui)
 
@@ -127,6 +146,7 @@ if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
     JUCE_STRICT_REFCOUNTEDPOINTER=1)
 
   target_link_libraries(Drumulizer PRIVATE
+    DrumAssets
     d2_app
     d2_device
     juce::juce_gui_basics
@@ -142,5 +162,9 @@ if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
 
   add_custom_command(TARGET Drumulizer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-      "${CMAKE_SOURCE_DIR}/resources" "$<TARGET_FILE_DIR:Drumulizer>/resources")
+      "${CMAKE_SOURCE_DIR}/resources" "$<TARGET_FILE_DIR:Drumulizer>/resources"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Drumulizer>/licenses"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_SOURCE_DIR}/design/fonts/OFL.txt"
+      "$<TARGET_FILE_DIR:Drumulizer>/licenses/Denki-OFL.txt")
 endif()
