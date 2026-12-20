@@ -165,6 +165,71 @@ ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::Ca
                             bool replaceSurface = false, const ShotPlan* previousPlan = nullptr,
                             const AssemblyConfig& cfg = {});
 
+// ---------------- SOUND-P5: Source-Only Spectral Imprint & Selective Gap Fill ----------------
+inline constexpr std::string_view kImprintOff = "off-v0";
+inline constexpr std::string_view kImprintV1 = "imprint-v1";
+inline constexpr std::string_view kCommonEnvV1 = "common-v1";
+
+enum class ImprintVersion { OffV0, ImprintV1 };
+
+inline std::string_view imprintVersionString(ImprintVersion v) noexcept {
+    return (v == ImprintVersion::OffV0) ? kImprintOff : kImprintV1;
+}
+
+inline ImprintVersion parseImprintVersion(std::string_view s) {
+    if (s == kImprintOff) return ImprintVersion::OffV0;
+    if (s == kImprintV1) return ImprintVersion::ImprintV1;
+    throw core::EngineError(core::ErrorCode::InputInvalid,
+                            "Unsupported imprintVersion: " + std::string(s));
+}
+
+inline double validateImprint(double x) {
+    if (!std::isfinite(x) || x < 0.0 || x > 1.0) {
+        throw core::EngineError(core::ErrorCode::InputInvalid,
+                                "IMPRINT must be finite in [0.0, 1.0]");
+    }
+    return x;
+}
+
+struct ImprintSettings {
+    ImprintVersion version = ImprintVersion::OffV0;
+    double amount = 0.0; // finite [0, 1]
+
+    bool active() const noexcept {
+        return version == ImprintVersion::ImprintV1 && std::isfinite(amount) && amount > 1e-9;
+    }
+    bool operator==(const ImprintSettings&) const = default;
+};
+
+struct ImprintRange {
+    std::string candidateId;
+    core::Frame first = 0;       // range-relative engine frames [first, end)
+    core::Frame end = 0;
+    core::Frame sourceFirst = 0; // original file absolute frames
+    core::Frame sourceEnd = 0;
+
+    bool valid() const noexcept { return !candidateId.empty() && end > first; }
+    bool operator==(const ImprintRange&) const = default;
+};
+
+struct ImprintReport {
+    std::string imprintVersion{kImprintOff};
+    double amount = 0.0;
+    std::string imprintFingerprint;
+    std::optional<ImprintRange> envelopeDonor;
+    std::optional<ImprintRange> fillDonor;
+    std::vector<std::string> commonCandidateIds;
+    std::vector<int> filledErbBands;
+    double deficitBefore = 0.0;
+    double deficitAfter = 0.0;
+    bool envelopeApplied = false;
+    bool fillApplied = false;
+    bool lowFillApplied = false;
+    std::string omittedReason;
+
+    bool operator==(const ImprintReport&) const = default;
+};
+
 // Canonical immutable one-shot consumed identically by DRUMULIZE, RESYNTH, and KIT export (FIX-02, KIT-08).
 struct PreparedShot {
     std::string candidateId;
@@ -185,6 +250,7 @@ struct PreparedShot {
     analysis::TimbreFeatures timbre;
     ShotPlan plan; // populated for SOUND-P2 layered shots (empty layers = single-v0 / single material)
     std::string shapeVersion{"off-v0"}; // SOUND-P3 shape version applied ("off-v0" | "shape-v1")
+    ImprintReport imprintReport;        // SOUND-P5 imprint provenance (default off-v0)
 };
 
 // Contributor inputs for P2.2 assembly (from existing PreparationService component cache).
@@ -292,6 +358,7 @@ struct ResynthEventReport {
     double minDb = 0, maxDb = 0;
     std::string bestCandidateId;
     double bestMatchError = 0.0;
+    ImprintReport imprintReport;
 };
 
 struct ResynthResult {
@@ -318,6 +385,7 @@ struct KitExportItem {
     drum::Channels pcm;
     int sampleRate = 48000;
     ShotPlan plan;
+    ImprintReport imprintReport;
 };
 
 struct KitExportResult {

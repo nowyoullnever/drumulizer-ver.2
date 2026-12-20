@@ -1,4 +1,5 @@
 #include "shot_shape.hpp"
+#include "erb_stft.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,44 +12,15 @@
 namespace d2::rendering {
 namespace {
 
-constexpr double pi = std::numbers::pi;
-constexpr int kStftSize = 1024;
-constexpr int kStftHop = 256;
-constexpr int kStftBins = kStftSize / 2 + 1;
-constexpr int kErbBands = 32;
-using C = std::complex<double>;
+constexpr double pi = detail::kPi;
+constexpr int kStftSize = detail::kStftSize;
+constexpr int kStftHop = detail::kStftHop;
+constexpr int kStftBins = detail::kStftBins;
+constexpr int kErbBands = detail::kErbBands;
+using C = detail::Complex;
 
-void fftRadix2Local(std::vector<C>& a, bool inverse) {
-    const int n = static_cast<int>(a.size());
-    for (int i = 1, j = 0; i < n; ++i) {
-        int bit = n >> 1;
-        while (j & bit) {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if (i < j) std::swap(a[i], a[j]);
-    }
-    for (int width = 2; width <= n; width *= 2) {
-        const C step = std::polar(1.0, (inverse ? 2.0 : -2.0) * pi / static_cast<double>(width));
-        for (int k = 0; k < n; k += width) {
-            C w = 1.0;
-            for (int i = k; i < k + width / 2; ++i) {
-                const C x = a[i];
-                const C y = w * a[i + width / 2];
-                a[i] = x + y;
-                a[i + width / 2] = x - y;
-                w *= step;
-            }
-        }
-    }
-    if (inverse) {
-        for (auto& v : a) v /= static_cast<double>(n);
-    }
-}
-
-inline double hzToErb(double f) noexcept {
-    return 21.4 * std::log10(1.0 + 0.00437 * std::max(0.0, f));
+inline void fftRadix2Local(std::vector<C>& a, bool inverse) {
+    detail::fftRadix2(a, inverse);
 }
 
 inline double combineShape(double x, double lo, double hi, double shapedLo, double shapedHi,
@@ -94,65 +66,6 @@ double lowEnergy80ms(const drum::Channels& lo, int fs, int lead) noexcept {
         for (int i = s0; i < s1; ++i) sq += ch[static_cast<std::size_t>(i)] * ch[static_cast<std::size_t>(i)];
     }
     return sq / static_cast<double>(lo.size() * static_cast<std::size_t>(s1 - s0));
-}
-
-// Cached sqrt-Hann window for 1024-pt STFT (SOUND-P3 §4 & §5).
-const std::array<double, kStftSize>& sqrtHann1024() noexcept {
-    static const auto win = [] {
-        std::array<double, kStftSize> w{};
-        for (int i = 0; i < kStftSize; ++i) {
-            const double h = 0.5 - 0.5 * std::cos(2.0 * pi * static_cast<double>(i) / static_cast<double>(kStftSize));
-            w[static_cast<std::size_t>(i)] = std::sqrt(std::max(0.0, h));
-        }
-        return w;
-    }();
-    return win;
-}
-
-// Per-bin ERB mapping (each active bin inside [180 Hz, min(16kHz, Nyquist)] distributes
-// weight w0 + w1 = 1.0 across adjacent bands b0 and b1).
-struct ErbMap {
-    int fs = 0;
-    struct BinWeight {
-        bool active = false;
-        int b0 = 0;
-        int b1 = 0;
-        double w0 = 0.0;
-        double w1 = 0.0;
-    };
-    std::array<BinWeight, kStftBins> bins{};
-};
-
-ErbMap buildErbMap(int fs) {
-    ErbMap m;
-    m.fs = fs;
-    const double fLo = 180.0;
-    const double fHi = std::min(16000.0, 0.495 * static_cast<double>(fs));
-    const double eLo = hzToErb(fLo);
-    const double eHi = hzToErb(fHi);
-    const double eSpan = std::max(1e-6, eHi - eLo);
-
-    for (int k = 1; k < kStftBins; ++k) {
-        const double hz = static_cast<double>(k) * static_cast<double>(fs) / static_cast<double>(kStftSize);
-        if (hz < fLo || hz > fHi) continue;
-        const double pos = std::clamp((hzToErb(hz) - eLo) / eSpan * static_cast<double>(kErbBands - 1),
-                                      0.0, static_cast<double>(kErbBands - 1));
-        const int b0 = std::min(kErbBands - 1, static_cast<int>(std::floor(pos)));
-        const int b1 = std::min(kErbBands - 1, b0 + 1);
-        const double frac = (b1 > b0) ? (pos - static_cast<double>(b0)) : 0.0;
-        m.bins[static_cast<std::size_t>(k)] = {true, b0, b1, 1.0 - frac, frac};
-    }
-    return m;
-}
-
-const ErbMap& cachedErbMap(int fs) {
-    static const ErbMap m44 = buildErbMap(44100);
-    static const ErbMap m48 = buildErbMap(48000);
-    if (fs == 44100) return m44;
-    if (fs == 48000) return m48;
-    thread_local ErbMap custom;
-    if (custom.fs != fs) custom = buildErbMap(fs);
-    return custom;
 }
 
 // Find up to 2 observed low-frequency peaks strictly inside 40..180 Hz from the real Body low waveform.
@@ -377,58 +290,25 @@ drum::Channels shapeHighErbMap(const drum::Channels& hi, int fs, int lead, int v
     const int outLen = static_cast<int>(hi[0].size());
     if (outLen <= lead + protectFrames + 8) return hi;
 
-    const auto& win = sqrtHann1024();
-    const auto& erbMap = cachedErbMap(fs);
+    const auto& erbMap = detail::cachedErbMap(fs);
 
     // Pad both ends by kStftSize so first & last samples sit in full overlap range (SOUND-P3 §4.1).
     const int pad = kStftSize;
-    const int paddedLen = outLen + 2 * pad;
-    const int numFrames = std::max(1, (paddedLen - kStftSize) / kStftHop + 1);
+    auto stft = detail::forwardStft(hi, pad, cancel);
+    const int numFrames = stft.numFrames;
     const int validSampleLimit = std::min(outLen, lead + ((validObsFrames > 0) ? validObsFrames : (outLen - lead)));
-
-    // 1. Forward STFT per channel (keep only positive half 0..kStftBins-1; Hermitian symmetry restored on IFFT)
-    std::vector<std::vector<C>> specL(static_cast<std::size_t>(numFrames), std::vector<C>(kStftBins));
-    std::vector<std::vector<C>> specR;
-    if (chs == 2) specR.assign(static_cast<std::size_t>(numFrames), std::vector<C>(kStftBins));
-
-    std::vector<C> fftBuf(kStftSize);
-    for (int f = 0; f < numFrames; ++f) {
-        if (cancel && (f & 15) == 0) cancel->throwIfCancelled();
-        const int start = f * kStftHop - pad;
-        for (int c = 0; c < chs; ++c) {
-            const auto& src = hi[static_cast<std::size_t>(c)];
-            for (int i = 0; i < kStftSize; ++i) {
-                const int idx = start + i;
-                const double v = (idx >= 0 && idx < outLen) ? src[static_cast<std::size_t>(idx)] : 0.0;
-                fftBuf[static_cast<std::size_t>(i)] = v * win[static_cast<std::size_t>(i)];
-            }
-            fftRadix2Local(fftBuf, false);
-            auto& dstSpec = (c == 0) ? specL[static_cast<std::size_t>(f)]
-                                     : specR[static_cast<std::size_t>(f)];
-            for (int k = 0; k < kStftBins; ++k) {
-                dstSpec[static_cast<std::size_t>(k)] = fftBuf[static_cast<std::size_t>(k)];
-            }
-        }
-    }
+    auto& specL = stft.specL;
+    auto& specR = stft.specR;
 
     // 2. Compute 32-ERB energy map E[f, b] = sum w[b,k]*(|L|^2 + |R|^2) without pre-downmixing L+R!
-    std::vector<std::array<double, kErbBands>> energy(static_cast<std::size_t>(numFrames));
+    auto energy = detail::computeErbEnergyMap(stft, erbMap);
     std::array<double, kErbBands> bandTotal{};
     std::array<double, kErbBands> bandPeakVal{};
     std::array<int, kErbBands> bandPeakFrame{};
     double globalMaxE = 0.0;
 
     for (int f = 0; f < numFrames; ++f) {
-        auto& row = energy[static_cast<std::size_t>(f)];
-        row.fill(0.0);
-        for (int k = 1; k < kStftBins; ++k) {
-            const auto& bw = erbMap.bins[static_cast<std::size_t>(k)];
-            if (!bw.active) continue;
-            double p = std::norm(specL[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)]);
-            if (chs == 2) p += std::norm(specR[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)]);
-            row[static_cast<std::size_t>(bw.b0)] += bw.w0 * p;
-            if (bw.w1 > 0.0) row[static_cast<std::size_t>(bw.b1)] += bw.w1 * p;
-        }
+        const auto& row = energy[static_cast<std::size_t>(f)];
         for (int b = 0; b < kErbBands; ++b) {
             const double e = row[static_cast<std::size_t>(b)];
             bandTotal[static_cast<std::size_t>(b)] += e;
@@ -661,51 +541,7 @@ drum::Channels shapeHighErbMap(const drum::Channels& hi, int fs, int lead, int v
     }
 
     // 5. Overlap-add synthesis with sqrt-Hann & exact window-squared normalization (SOUND-P3 §4.1)
-    drum::Channels out(static_cast<std::size_t>(chs), drum::Signal(static_cast<std::size_t>(outLen), 0.0));
-    std::vector<double> normSum(static_cast<std::size_t>(outLen), 0.0);
-    std::vector<C> ifftBuf(kStftSize);
-
-    for (int f = 0; f < numFrames; ++f) {
-        if (cancel && (f & 15) == 0) cancel->throwIfCancelled();
-        const int start = f * kStftHop - pad;
-        for (int i = 0; i < kStftSize; ++i) {
-            const int idx = start + i;
-            if (idx >= 0 && idx < outLen) {
-                const double w = win[static_cast<std::size_t>(i)];
-                normSum[static_cast<std::size_t>(idx)] += w * w;
-            }
-        }
-        for (int c = 0; c < chs; ++c) {
-            const auto& sp = (c == 0) ? specL[static_cast<std::size_t>(f)]
-                                      : specR[static_cast<std::size_t>(f)];
-            ifftBuf[0] = sp[0];
-            ifftBuf[kStftSize / 2] = sp[kStftSize / 2];
-            for (int k = 1; k < kStftSize / 2; ++k) {
-                ifftBuf[static_cast<std::size_t>(k)] = sp[static_cast<std::size_t>(k)];
-                ifftBuf[static_cast<std::size_t>(kStftSize - k)] = std::conj(sp[static_cast<std::size_t>(k)]);
-            }
-            fftRadix2Local(ifftBuf, true); // already divides by kStftSize!
-            auto& dst = out[static_cast<std::size_t>(c)];
-            for (int i = 0; i < kStftSize; ++i) {
-                const int idx = start + i;
-                if (idx >= 0 && idx < outLen) {
-                    dst[static_cast<std::size_t>(idx)] +=
-                        ifftBuf[static_cast<std::size_t>(i)].real() * win[static_cast<std::size_t>(i)];
-                }
-            }
-        }
-    }
-
-    for (int i = 0; i < outLen; ++i) {
-        const double d = normSum[static_cast<std::size_t>(i)];
-        if (d > 1e-12) {
-            const double inv = 1.0 / d;
-            for (int c = 0; c < chs; ++c) {
-                out[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] *= inv;
-            }
-        }
-    }
-    return out;
+    return detail::inverseStftOverlapAdd(stft, cancel);
 }
 
 } // namespace

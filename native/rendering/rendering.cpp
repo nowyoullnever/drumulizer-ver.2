@@ -937,7 +937,8 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
 
         res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId,
                                   chosen.item->planId, chosenErr, ev.strength, ev.bandDecayMs,
-                                  ev.bandDecayMeasured, distance, minDb, maxDb, bestCid, bestErr});
+                                  ev.bandDecayMeasured, distance, minDb, maxDb, bestCid, bestErr,
+                                  shot.imprintReport});
     }
 
     if (res.placements.empty()) {
@@ -1044,6 +1045,33 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
                     << ", \"fadeOut\": " << optL->fadeOut << "}";
         }
         sidecar << "],\n";
+        const auto& ir = item->imprintReport;
+        sidecar << "      \"imprint\": {\"version\": " << core::json::quote(ir.imprintVersion)
+                << ", \"amount\": " << core::json::number(ir.amount)
+                << ", \"fingerprint\": " << core::json::quote(ir.imprintFingerprint)
+                << ", \"envelopeDonor\": ";
+        if (ir.envelopeDonor.has_value()) {
+            sidecar << "{\"candidateId\": " << core::json::quote(ir.envelopeDonor->candidateId)
+                    << ", \"first\": " << ir.envelopeDonor->first
+                    << ", \"end\": " << ir.envelopeDonor->end << "}";
+        } else {
+            sidecar << "null";
+        }
+        sidecar << ", \"fillDonor\": ";
+        if (ir.fillDonor.has_value()) {
+            sidecar << "{\"candidateId\": " << core::json::quote(ir.fillDonor->candidateId)
+                    << ", \"first\": " << ir.fillDonor->first
+                    << ", \"end\": " << ir.fillDonor->end << "}";
+        } else {
+            sidecar << "null";
+        }
+        sidecar << ", \"filledErbBands\": [";
+        for (std::size_t bi = 0; bi < ir.filledErbBands.size(); ++bi) {
+            sidecar << (bi ? ", " : "") << ir.filledErbBands[bi];
+        }
+        sidecar << "], \"deficitBefore\": " << core::json::number(ir.deficitBefore)
+                << ", \"deficitAfter\": " << core::json::number(ir.deficitAfter)
+                << ", \"omittedReason\": " << core::json::quote(ir.omittedReason) << "},\n";
         sidecar << "      \"sha256\": " << core::json::quote(result.files[i].contentSha256) << "\n";
         sidecar << "    }" << (i + 1 < sorted.size() ? "," : "") << "\n";
     }

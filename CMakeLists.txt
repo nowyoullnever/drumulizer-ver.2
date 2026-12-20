@@ -47,7 +47,7 @@ target_link_libraries(d2_analysis PUBLIC d2_io)
 d2_configure_target(d2_analysis)
 
 # native/rendering: PreparedShot, A/B/C/D, Material XY, RESYNTH, KIT export
-add_library(d2_rendering STATIC native/rendering/rendering.cpp native/rendering/shot_shape.cpp)
+add_library(d2_rendering STATIC native/rendering/rendering.cpp native/rendering/shot_shape.cpp native/rendering/shot_imprint.cpp)
 target_include_directories(d2_rendering PUBLIC native/rendering)
 target_link_libraries(d2_rendering PUBLIC d2_analysis)
 d2_configure_target(d2_rendering)
@@ -133,6 +133,11 @@ add_executable(sound_p4_smoke native/tests/sound_p4_smoke.cpp)
 target_link_libraries(sound_p4_smoke PRIVATE d2_app)
 d2_configure_target(sound_p4_smoke)
 add_test(NAME v2_sound_p4_smoke COMMAND sound_p4_smoke)
+
+add_executable(sound_p5_smoke native/tests/sound_p5_smoke.cpp)
+target_link_libraries(sound_p5_smoke PRIVATE d2_app)
+d2_configure_target(sound_p5_smoke)
+add_test(NAME v2_sound_p5_smoke COMMAND sound_p5_smoke)
 
 # Optional JUCE 8 Standalone Windows GUI Application (Drumulizer.exe)
 set(DRUMULIZER_JUCE_DIR "" CACHE PATH "Path to local JUCE 8 source checkout")

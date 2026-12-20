@@ -122,6 +122,7 @@ private:
         double sensitivity = 50.0;
         double variety = 0.5;
         rendering::VariationVersion variationVersion = rendering::VariationVersion::TakesV1;
+        rendering::ImprintSettings imprint{rendering::ImprintVersion::ImprintV1, 0.35};
         std::vector<app::HitChoice> hitChoices;
         std::uint64_t resultId = 0;
     };
@@ -218,6 +219,8 @@ private:
         juce::Slider decaySld;
         juce::Label dirtLbl;
         juce::Slider dirtSld;
+        juce::Label imprintLbl;
+        juce::Slider imprintSld;
         juce::Label matLbl;
         MaterialPad2D materialPad;
 
@@ -440,6 +443,7 @@ private:
     rendering::AssemblyVersion assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
     rendering::ShapeVersion shapeVersion_ = rendering::ShapeVersion::ShapeV1;
     rendering::VariationVersion variationVersion_ = rendering::VariationVersion::TakesV1;
+    rendering::ImprintSettings imprint_{rendering::ImprintVersion::ImprintV1, 0.35};
     std::vector<app::HitChoice> lastHitChoices_;
     io::WavFormat exportFormat_ = io::WavFormat::Float32;
     bool detailsOpen_ = false;

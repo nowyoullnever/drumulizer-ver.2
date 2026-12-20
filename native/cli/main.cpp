@@ -152,6 +152,7 @@ void printUsage() {
               << "                 [--seed U64] [--rhythm ID] [--rhythm-bank <json>]\n"
               << "                 [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
               << "                 [--variety 0..1] [--variation off-v0|takes-v1]\n"
+              << "                 [--imprint 0..1] [--imprint-version off-v0|imprint-v1]\n"
               << "                 [--with-kit] [--with-stems] [--with-midi]\n"
               << "  render-session --session <session.json> --out <dir> [--rhythm-bank <json>]\n"
               << "  flux-compare   --source <wav> --out <flux.json>\n"
@@ -161,8 +162,9 @@ void printUsage() {
               << "                 [--sensitivity S] [--selection legacy-v0|multi-v1] [--identity I] [--punch P] [--decay D]\n"
               << "  bench          --source <wav> --repeat <N> --out <metrics.json> [--selection legacy-v0|multi-v1]\n"
               << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
+              << "                 [--imprint 0..1] [--imprint-version off-v0|imprint-v1]\n"
               << "  resynth        --source <wav> [--source <wav> ...] --target <wav> --out <dir>\n"
-              << "                 [--fidelity 0..1] [--variety 0..1] [--seed U64] [--selection legacy-v0|multi-v1]\n"
+              << "                 [--fidelity 0..1] [--variety 0..1] [--imprint 0..1] [--seed U64] [--selection legacy-v0|multi-v1]\n"
               << "                 [--identity I] [--punch P] [--decay D] [--character C] [--dirt R] [--mat-x X] [--mat-y Y]\n";
 }
 
@@ -194,6 +196,20 @@ double parseVarietyOpt(const std::vector<std::string>& args, double defaultVal =
     const auto s = getOpt(args, "--variety");
     if (s.empty()) return defaultVal;
     return d2::rendering::validateVariety(parseStrictDouble(s, "--variety"));
+}
+
+d2::rendering::ImprintSettings parseImprintOpt(const std::vector<std::string>& args,
+                                               double defaultAmount = 0.35) {
+    d2::rendering::ImprintSettings imp;
+    const auto vs = getOpt(args, "--imprint-version");
+    imp.version = vs.empty() ? d2::rendering::ImprintVersion::ImprintV1
+                             : d2::rendering::parseImprintVersion(vs);
+    const auto as = getOpt(args, "--imprint");
+    imp.amount = as.empty()
+                     ? ((imp.version == d2::rendering::ImprintVersion::ImprintV1) ? defaultAmount : 0.0)
+                     : d2::rendering::validateImprint(parseStrictDouble(as, "--imprint"));
+    if (imp.version == d2::rendering::ImprintVersion::OffV0) imp.amount = 0.0;
+    return imp;
 }
 
 d2::rendering::MacroSettings parseMacrosFromArgs(const std::vector<std::string>& args) {
@@ -240,6 +256,7 @@ int cmdLoop(const std::vector<std::string>& args) {
     const double variety = (varVer == d2::rendering::VariationVersion::OffV0)
                                ? 0.0
                                : parseVarietyOpt(args, 0.5);
+    const auto imprint = parseImprintOpt(args, 0.35);
     d2::analysis::IndexOptions iopts;
     iopts.selection = selVer;
 
@@ -268,9 +285,9 @@ int cmdLoop(const std::vector<std::string>& args) {
 
     const auto t2 = Clock::now();
     auto kit = d2::app::buildActiveKit(reader, idx, macros, seed, 0, nullptr, false, {}, {},
-                                       nullptr, &prep, asmVer, {}, {}, shpVer);
+                                       nullptr, &prep, asmVer, {}, {}, shpVer, false, imprint);
     d2::app::prepareLoopTakes(reader, idx, kit, *patPtr, bpmMilli, bars, macros, seed, variety,
-                              varVer, asmVer, shpVer, &prep);
+                              varVer, asmVer, shpVer, &prep, nullptr, nullptr, false, {}, imprint);
     const auto t3 = Clock::now();
     auto loop = d2::app::renderDrumulizeLoop(kit, *patPtr, catalog.version(), bpmMilli, bars, seed,
                                              1, 0, macros, nullptr, variety, varVer);
@@ -330,6 +347,8 @@ int cmdLoop(const std::vector<std::string>& args) {
     ses.shapeVersion = std::string(d2::rendering::shapeVersionString(shpVer));
     ses.variationVersion = std::string(d2::rendering::variationVersionString(varVer));
     ses.variety = variety;
+    ses.imprintVersion = std::string(d2::rendering::imprintVersionString(imprint.version));
+    ses.imprint = imprint.amount;
     ses.hitChoices = loop.hitChoices;
     d2::app::saveSessionJson(bRes.outputDir / "session.json", ses);
     return 0;
@@ -361,6 +380,9 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     const auto asmVer = d2::rendering::parseAssemblyVersion(ses.assemblyVersion);
     const auto shpVer = d2::rendering::parseShapeVersion(ses.shapeVersion);
     const auto varVer = d2::rendering::parseVariationVersion(ses.variationVersion);
+    d2::rendering::ImprintSettings sesImprint;
+    sesImprint.version = d2::rendering::parseImprintVersion(ses.imprintVersion);
+    sesImprint.amount = ses.imprint;
     for (const auto& cid : ses.kitCandidateIds) {
         if (!cid.empty()) sesOpts.protectedCandidateIds.push_back(cid);
     }
@@ -400,7 +422,8 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     std::vector<std::string> forced(ses.kitCandidateIds.begin(), ses.kitCandidateIds.end());
     auto kit = d2::app::buildActiveKit(reader, idx, ses.macros, ses.kitSeed, ses.kitRevision,
                                        nullptr, ses.kitLocked, ses.slotLocks, forced, nullptr,
-                                       &prep, asmVer, ses.bodyLocks, ses.slotPlans, shpVer);
+                                       &prep, asmVer, ses.bodyLocks, ses.slotPlans, shpVer, false,
+                                       sesImprint);
     bool hasSavedTakes = false;
     for (int i = 0; i < d2::app::kKitSlotCount; ++i) {
         auto& sl = kit.slots[static_cast<std::size_t>(i)];
@@ -413,7 +436,7 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     const auto* savedChoices = ses.hitChoices.empty() ? nullptr : &ses.hitChoices;
     d2::app::prepareLoopTakes(reader, idx, kit, *pat, ses.bpmMilli, ses.bars, ses.macros,
                               ses.kitSeed, ses.variety, varVer, asmVer, shpVer, &prep, nullptr,
-                              savedChoices, hasSavedTakes);
+                              savedChoices, hasSavedTakes, {}, sesImprint);
     const auto loop = d2::app::renderDrumulizeLoop(kit, *pat, catalog.version(), ses.bpmMilli,
                                                    ses.bars, ses.rhythmSeed, ses.rhythmRevision,
                                                    ses.kitRevision, ses.macros, nullptr,
@@ -795,13 +818,14 @@ int cmdExportKit(const std::vector<std::string>& args) {
     const auto macros = parseMacrosFromArgs(args);
     const auto asmVer = parseAssemblyOpt(args);
     const auto shpVer = parseShapeOpt(args);
+    const auto imprint = parseImprintOpt(args, 0.35);
 
     std::vector<d2::rendering::KitExportItem> items;
     for (const auto& c : idx.candidates) {
-        auto mat = prep.material(reader, idx, c, macros, nullptr, asmVer, shpVer);
+        auto mat = prep.material(reader, idx, c, macros, nullptr, asmVer, shpVer, imprint);
         const auto& shot = mat.prepared;
         items.push_back({shot->candidateId, shot->attack, shot->impactFrame, shot->leadFrames, shot->pcm,
-                         shot->sampleRate, shot->plan});
+                         shot->sampleRate, shot->plan, shot->imprintReport});
     }
     const auto res = d2::rendering::exportKit(utf8ToPath(outStr), items, fmt,
                                               inf.contentFingerprint, macros, false);
@@ -831,6 +855,7 @@ int cmdResynth(const std::vector<std::string>& args) {
     const double variety = (varVer == d2::rendering::VariationVersion::OffV0)
                                ? 0.0
                                : parseVarietyOpt(args, 0.5);
+    const auto imprint = parseImprintOpt(args, 0.35);
     const std::uint64_t seed = parseStrictU64(getOpt(args, "--seed", "42"), "--seed");
 
     const bool multiSource = (srcList.size() > 1);
@@ -855,7 +880,7 @@ int cmdResynth(const std::vector<std::string>& args) {
         const auto index = prep.scan(srcReader, iopts);
         const auto& srcIdx = *index;
         for (const auto& c : srcIdx.candidates) {
-            auto mat = prep.material(srcReader, srcIdx, c, macros, nullptr, asmVer, shpVer);
+            auto mat = prep.material(srcReader, srcIdx, c, macros, nullptr, asmVer, shpVer, imprint);
             if (multiSource)
                 mat.candidateId = "s" + std::to_string(sIdx + 1) + "_" + c.id;
             pool.push_back(std::move(mat));
@@ -900,6 +925,9 @@ int cmdResynth(const std::vector<std::string>& args) {
     js << "  \"variationVersion\": "
        << d2::core::json::quote(std::string(d2::rendering::variationVersionString(varVer))) << ",\n";
     js << "  \"variety\": " << d2::core::json::number(variety) << ",\n";
+    js << "  \"imprintVersion\": "
+       << d2::core::json::quote(std::string(d2::rendering::imprintVersionString(imprint.version))) << ",\n";
+    js << "  \"imprint\": " << d2::core::json::number(imprint.amount) << ",\n";
     js << "  \"eventCount\": " << res.placements.size() << ",\n";
     js << "  \"peak\": " << d2::core::json::number(res.peak) << ",\n";
     js << "  \"assemblyVersion\": "
@@ -927,7 +955,18 @@ int cmdResynth(const std::vector<std::string>& args) {
         js << ", \"targetDecayMeasured\": [";
         for (int k = 0; k < 4; ++k)
             js << (k ? "," : "") << (pl.targetBandDecayMeasured[k] ? "true" : "false");
-        js << "]}" << (i + 1 < res.placements.size() ? "," : "") << "\n";
+        const auto& ir = pl.imprintReport;
+        js << "], \"imprint\": {\"version\": " << d2::core::json::quote(ir.imprintVersion)
+           << ", \"amount\": " << d2::core::json::number(ir.amount)
+           << ", \"envelopeDonorId\": "
+           << (ir.envelopeDonor.has_value() ? d2::core::json::quote(ir.envelopeDonor->candidateId) : "null")
+           << ", \"fillDonorId\": "
+           << (ir.fillDonor.has_value() ? d2::core::json::quote(ir.fillDonor->candidateId) : "null")
+           << ", \"filledErbCount\": " << ir.filledErbBands.size()
+           << ", \"deficitBefore\": " << d2::core::json::number(ir.deficitBefore)
+           << ", \"deficitAfter\": " << d2::core::json::number(ir.deficitAfter)
+           << ", \"omittedReason\": " << d2::core::json::quote(ir.omittedReason)
+           << "}}" << (i + 1 < res.placements.size() ? "," : "") << "\n";
     }
     js << "  ]\n}\n";
     writeTextFile(outDir / "resynth.json", js.str());

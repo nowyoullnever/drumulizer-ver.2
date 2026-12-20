@@ -1,5 +1,6 @@
 #pragma once
 #include "session.hpp"
+#include "shot_imprint.hpp"
 #include "shot_shape.hpp"
 #include <list>
 #include <mutex>
@@ -28,18 +29,22 @@ public:
 
     explicit PreparationService(size_t budget = 128u << 20) : budget_(budget) {}
     Shot prepare(const io::SourceReader&, const analysis::SourceIndex&, const analysis::CandidateEntry&,
-                 const rendering::MacroSettings&, core::CancelToken* = nullptr, int length = 0);
-    // SOUND-P2/P3: assemble Body + auxiliary layers + common P3 shaping in 128 MiB LRU.
+                 const rendering::MacroSettings&, core::CancelToken* = nullptr, int length = 0,
+                 const rendering::ImprintSettings& imprint = {});
+    // SOUND-P2/P3/P5: assemble Body + auxiliary layers + common P3 shaping + P5 imprint in 128 MiB LRU.
     Shot prepareAssembled(const io::SourceReader&, const analysis::SourceIndex&,
                           const rendering::ShotPlan&, const rendering::MacroSettings&,
                           core::CancelToken* = nullptr, int length = 0,
                           const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks = {},
-                          rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
-    // SOUND-P2/P3: on-demand single-layer audition buffer (All = final shaped; individual = pre-shape).
+                          rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+                          const rendering::ImprintSettings& imprint = {},
+                          const std::optional<rendering::ImprintRange>& preferredEnvelopeDonor = std::nullopt);
+    // SOUND-P2/P3/P5: on-demand single-layer audition buffer (All = final P5 shaped; individual = pre-shape).
     drum::Channels auditionLayer(const io::SourceReader&, const analysis::SourceIndex&,
                                  const rendering::ShotPlan&, std::optional<rendering::Layer> onlyLayer,
                                  const rendering::MacroSettings&, core::CancelToken* = nullptr,
-                                 rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
+                                 rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+                                 const rendering::ImprintSettings& imprint = {});
     BaseScan scanBase(const io::SourceReader&, core::CancelToken* = nullptr);
     Index scan(const io::SourceReader&, const analysis::IndexOptions& = {},
                core::CancelToken* = nullptr);
@@ -48,7 +53,8 @@ public:
                                        const analysis::CandidateEntry&, const rendering::MacroSettings&,
                                        core::CancelToken* = nullptr,
                                        rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
-                                       rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
+                                       rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+                                       const rendering::ImprintSettings& imprint = {});
 
 private:
     using Value = std::variant<Component, Shot>;
@@ -78,6 +84,12 @@ private:
     std::string sourceIndexKey_;
     Index sourceIndex_;
 
+    // SOUND-P5 lightweight SOURCE-level caches (independent of slot swaps, TARGET, Fidelity, and m!)
+    std::string imprintSourceKey_;
+    std::optional<rendering::CommonKitEnvelope> commonEnvCache_;
+    std::array<std::optional<rendering::RoleGapGoal>, 4> roleGoalCache_{};
+    std::unordered_map<std::string, rendering::ImprintPlan> imprintPlanCache_;
+
     Value* find(const std::string&);
     void insert(std::string, Value, size_t);
     BaseScan scanBaseLocked(const io::SourceReader&, core::CancelToken*);
@@ -86,5 +98,12 @@ private:
     Shot prepareSingleLocked(const io::SourceReader&, const analysis::SourceIndex&,
                              const analysis::CandidateEntry&, const rendering::MacroSettings&,
                              core::CancelToken*, int length);
+    Shot finalizeImprintLocked(const io::SourceReader&, const analysis::SourceIndex&,
+                               const Shot& preP5Shot, const rendering::ShotPlan& plan,
+                               const rendering::MacroSettings& m, int length,
+                               rendering::ShapeVersion shape,
+                               const rendering::ImprintSettings& imprint,
+                               const std::optional<rendering::ImprintRange>& preferredEnvelopeDonor,
+                               core::CancelToken* cancel);
 };
 } // namespace d2::app

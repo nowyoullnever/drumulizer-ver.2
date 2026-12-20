@@ -117,7 +117,8 @@ ActiveKit buildActiveKit(
     const std::array<bool, kKitSlotCount> &bodyLocks = {},
     const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans = {},
     rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
-    bool preserveExisting = false);
+    bool preserveExisting = false,
+    const rendering::ImprintSettings& imprint = {});
 
 // Plan and lazily prepare ONLY the unique takes actually selected by `pattern` for the current `variety` (SOUND-P4 §2 & §5).
 // Variety == 0 performs 0 extra shot preparations.
@@ -131,7 +132,8 @@ void prepareLoopTakes(
     PreparationService* service = nullptr, core::CancelToken* cancel = nullptr,
     const std::vector<HitChoice>* preserveChoices = nullptr,
     bool keepExistingTakePlans = false,
-    const VariationConfig& cfg = {});
+    const VariationConfig& cfg = {},
+    const rendering::ImprintSettings& imprint = {});
 
 // Replace a single unlocked slot with another valid candidate (RND-04).
 // If bodyLocked (and not full-locked), delegates to replaceSlotSurface (SOUND-P2 §4).
@@ -141,7 +143,8 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
                           core::ErrorCode &outCode, std::string &outReason,
                           PreparationService *service = nullptr, core::CancelToken *cancel = nullptr,
                           rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
-                          rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
+                          rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+                          const rendering::ImprintSettings& imprint = {});
 
 // Replace ONLY the auxiliary surface layers (Attack/Texture/Tail) while preserving Body ID (SOUND-P2 §4).
 // Returns false with NoAlternative without mutating slot or surfaceRevision if no valid alternative exists.
@@ -150,7 +153,8 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
                         rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
                         std::string &outReason, PreparationService *service = nullptr,
                         core::CancelToken *cancel = nullptr,
-                        rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
+                        rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+                        const rendering::ImprintSettings& imprint = {});
 
 struct LoopRenderTimings {
     double loadMs = 0.0;
@@ -182,6 +186,8 @@ struct LoopRenderResult {
     double commonGain = 1.0;
     std::string variationVersion{rendering::kVariationTakes};
     double variety = 0.5;
+    std::string imprintVersion{rendering::kImprintOff};
+    double imprint = 0.0;
     std::vector<HitChoice> hitChoices;
     LoopRenderTimings timings;
 };
@@ -241,6 +247,9 @@ struct SessionFileState {
     std::array<std::uint64_t, kKitSlotCount> slotRevisions{};
     std::array<std::vector<Take>, kKitSlotCount> slotTakes{};
     std::vector<HitChoice> hitChoices;
+    // SOUND-P5 session persistence (missing on load -> off-v0 & 0.0; unknown -> InputInvalid).
+    std::string imprintVersion{rendering::kImprintV1};
+    double imprint = 0.35;
 };
 
 // Save/load reproducible session JSON (SES-05, CLI-05). 64-bit seeds saved as decimal strings.

@@ -149,13 +149,138 @@ PreparationService::Shot PreparationService::prepareSingleLocked(const io::Sourc
     return shot;
 }
 
+PreparationService::Shot PreparationService::finalizeImprintLocked(
+    const io::SourceReader& reader, const analysis::SourceIndex& idx, const Shot& preP5Shot,
+    const rendering::ShotPlan& plan, const rendering::MacroSettings& m, int length,
+    rendering::ShapeVersion shape, const rendering::ImprintSettings& imprint,
+    const std::optional<rendering::ImprintRange>& preferredEnvelopeDonor,
+    core::CancelToken* cancel) {
+    // SOUND-P5 §1 & §5: Imprint 0 or off-v0 returns pre-P5 shot immediately with zero extra work!
+    if (!preP5Shot || !imprint.active()) {
+        return preP5Shot;
+    }
+    checkpoint(cancel);
+    const auto& i = reader.info();
+    const std::string srcKey = inputKey(i, std::string(rendering::kImprintV1));
+    if (imprintSourceKey_ != srcKey) {
+        imprintSourceKey_ = srcKey;
+        commonEnvCache_.reset();
+        roleGoalCache_ = {};
+        imprintPlanCache_.clear();
+    }
+
+    const analysis::BaseSourceScan* basePtr =
+        (baseScan_ && baseScanKey_ == inputKey(i, std::string(analysis::kBaseScanVersion)))
+            ? baseScan_.get()
+            : nullptr;
+    CountReader counted(reader, stats.reads, stats.frames);
+
+    if (!commonEnvCache_.has_value()) {
+        commonEnvCache_ = rendering::computeCommonKitEnvelope(counted, idx, basePtr, cancel);
+    }
+    const int rIdx = std::clamp(plan.roleIndex, 0, 3);
+    if (!roleGoalCache_[static_cast<std::size_t>(rIdx)].has_value()) {
+        roleGoalCache_[static_cast<std::size_t>(rIdx)] =
+            rendering::computeRoleGapGoal(counted, idx, rIdx, basePtr, cancel);
+    }
+
+    const rendering::ShotPlan resolvedPlan =
+        preP5Shot->plan.planId.empty() ? plan : preP5Shot->plan;
+    const std::string pid =
+        resolvedPlan.planId.empty()
+            ? rendering::computePlanId(i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame,
+                                       i.engineHz, resolvedPlan)
+            : resolvedPlan.planId;
+
+    // Plan key is strictly independent of Imprint amount `m` (SOUND-P5 §2.4 & §5)!
+    std::string planKey = srcKey + "/" + resolvedPlan.bodyId + "/" + pid + "/r" +
+                          std::to_string(rIdx) + "/bl" + (plan.bodyLocked ? "1" : "0");
+    if (preferredEnvelopeDonor.has_value() && preferredEnvelopeDonor->valid()) {
+        planKey += "/pref:" + preferredEnvelopeDonor->candidateId + ":" +
+                   std::to_string(preferredEnvelopeDonor->first) + ":" +
+                   std::to_string(preferredEnvelopeDonor->end);
+    }
+
+    auto planIt = imprintPlanCache_.find(planKey);
+    if (planIt == imprintPlanCache_.end()) {
+        rendering::ShotPlan planWithLock = resolvedPlan;
+        planWithLock.bodyLocked = plan.bodyLocked;
+        planWithLock.roleIndex = rIdx;
+        auto planned = rendering::planShotImprint(
+            counted, idx, *preP5Shot, planWithLock, &(*commonEnvCache_),
+            &(*roleGoalCache_[static_cast<std::size_t>(rIdx)]), basePtr, preferredEnvelopeDonor,
+            cancel);
+        if (imprintPlanCache_.size() >= 128) imprintPlanCache_.clear();
+        planIt = imprintPlanCache_.emplace(planKey, std::move(planned)).first;
+    }
+    const auto& impPlan = planIt->second;
+
+    // Final P5 LRU key includes base input, macros, P3 version, planId, role, length, donor fp, bodyLocked, and exact m!
+    const double cleanM = rendering::validateImprint(imprint.amount);
+    std::string p5Key = inputKey(i, resolvedPlan.bodyId) + "/p5/" + pid + "/r" +
+                        std::to_string(rIdx) + "/" + std::string(rendering::shapeVersionString(shape)) +
+                        "/len" + std::to_string(length) + "/bl" + (plan.bodyLocked ? "1" : "0") +
+                        "/imp:" + impPlan.imprintFingerprint + "/m:" +
+                        std::to_string(std::bit_cast<uint64_t>(cleanM));
+    for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY}) {
+        p5Key += "/" + std::to_string(std::bit_cast<uint64_t>(x));
+    }
+
+    if (auto hit = find(p5Key)) {
+        ++stats.shotHits;
+        return std::get<Shot>(*hit);
+    }
+    ++stats.shotMisses;
+
+    rendering::ShotPlan planWithLock = resolvedPlan;
+    planWithLock.bodyLocked = plan.bodyLocked;
+    planWithLock.roleIndex = rIdx;
+
+    auto impShot = std::make_shared<rendering::PreparedShot>(rendering::applyShotImprint(
+        counted, *preP5Shot, planWithLock, impPlan, imprint, &(*commonEnvCache_),
+        &(*roleGoalCache_[static_cast<std::size_t>(rIdx)]), true, cancel, &stats.measurements));
+
+    size_t bytes = sizeof(*impShot) + impShot->pcm.capacity() * sizeof(drum::Signal);
+    bytes += (impShot->renderedFeatures.bandEnvNorm.capacity() +
+              impShot->renderedFeatures.bandPower.capacity()) *
+             sizeof(std::array<double, 4>);
+    bytes += impShot->candidateId.capacity() + impShot->sourceFingerprint.capacity() +
+             impShot->settingsHash.capacity() + impShot->plan.planId.capacity() +
+             impShot->shapeVersion.capacity() + impShot->imprintReport.imprintFingerprint.capacity();
+    for (auto& ch : impShot->pcm) bytes += ch.capacity() * sizeof(double);
+
+    checkpoint(cancel);
+    Shot out = std::move(impShot);
+    insert(p5Key, out, bytes);
+    return out;
+}
+
 PreparationService::Shot PreparationService::prepare(const io::SourceReader& reader,
                                                      const analysis::SourceIndex& idx,
                                                      const analysis::CandidateEntry& c,
                                                      const rendering::MacroSettings& m,
-                                                     core::CancelToken* cancel, int length) {
+                                                     core::CancelToken* cancel, int length,
+                                                     const rendering::ImprintSettings& imprint) {
     std::lock_guard owner(lane_);
-    return prepareSingleLocked(reader, idx, c, m, cancel, length);
+    auto base = prepareSingleLocked(reader, idx, c, m, cancel, length);
+    if (!imprint.active()) return base;
+    rendering::ShotPlan sp;
+    sp.bodyId = c.id;
+    sp.assemblyVersion = std::string(rendering::kAssemblySingle);
+    sp.roleIndex = 0;
+    if (c.sourceFeatures.hasDetailedFeatures) {
+        float bestAff = -1.0f;
+        for (int r = 0; r < 4; ++r) {
+            if (c.sourceFeatures.affinity[static_cast<std::size_t>(r)] > bestAff) {
+                bestAff = c.sourceFeatures.affinity[static_cast<std::size_t>(r)];
+                sp.roleIndex = r;
+            }
+        }
+    }
+    sp.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                         idx.endSourceFrame, idx.engineHz, sp);
+    return finalizeImprintLocked(reader, idx, base, sp, m, length, rendering::ShapeVersion::OffV0,
+                                 imprint, std::nullopt, cancel);
 }
 
 PreparationService::Shot PreparationService::prepareAssembled(
@@ -163,7 +288,8 @@ PreparationService::Shot PreparationService::prepareAssembled(
     const rendering::ShotPlan& plan, const rendering::MacroSettings& m,
     core::CancelToken* cancel, int length,
     const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks,
-    rendering::ShapeVersion shape) {
+    rendering::ShapeVersion shape, const rendering::ImprintSettings& imprint,
+    const std::optional<rendering::ImprintRange>& preferredEnvelopeDonor) {
     std::lock_guard owner(lane_);
     checkpoint(cancel);
     const auto& i = reader.info();
@@ -189,9 +315,11 @@ PreparationService::Shot PreparationService::prepareAssembled(
         (plan.assemblyVersion != rendering::kAssemblySingle) && plan.hasAuxiliaryLayers();
     const bool useShape = (shape == rendering::ShapeVersion::ShapeV1) && !rendering::isNeutralShape(m);
 
-    // Pure legacy single-shot bypass when neither P2 assembly nor active P3 shaping applies!
+    // SOUND-P5 §5: Even when !useAssembly && !useShape (e.g. neutral P3 macros), still pass through P5 finalize!
     if (!useAssembly && !useShape) {
-        return prepareSingleLocked(reader, idx, *bodyCand, m, cancel, length);
+        auto single = prepareSingleLocked(reader, idx, *bodyCand, m, cancel, length);
+        return finalizeImprintLocked(reader, idx, single, plan, m, length, shape, imprint,
+                                     preferredEnvelopeDonor, cancel);
     }
 
     const std::string pid =
@@ -199,89 +327,93 @@ PreparationService::Shot PreparationService::prepareAssembled(
             ? rendering::computePlanId(i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame,
                                        i.engineHz, plan)
             : plan.planId;
-    // Distinct cache key for final shaped/assembled shot (SOUND-P3 §5).
+    // Distinct cache key for pre-P5 shaped/assembled shot (reused across Imprint slider drags without re-running STN/P3!).
     auto finalKey = inputKey(i, plan.bodyId) + "/final/" + pid + "/r" + std::to_string(plan.roleIndex) +
                     "/" + std::string(rendering::shapeVersionString(shape)) + "/render2/measure1/" +
                     std::to_string(length);
     for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY})
         finalKey += "/" + std::to_string(std::bit_cast<uint64_t>(x));
+    Shot preP5;
     if (auto hit = find(finalKey)) {
         ++stats.shotHits;
-        return std::get<Shot>(*hit);
-    }
-    ++stats.shotMisses;
+        preP5 = std::get<Shot>(*hit);
+    } else {
+        ++stats.shotMisses;
 
-    // When P3 shaping is active, prepare internal P2 Body with neutral XY/Character so legacy
-    // Material/Character paths don't double-apply with P3 (SOUND-P3 §2.3)!
-    const rendering::MacroSettings prepMacros =
-        (shape == rendering::ShapeVersion::ShapeV1) ? rendering::neutralShapeMacros(m) : m;
+        // When P3 shaping is active, prepare internal P2 Body with neutral XY/Character so legacy
+        // Material/Character paths don't double-apply with P3 (SOUND-P3 §2.3)!
+        const rendering::MacroSettings prepMacros =
+            (shape == rendering::ShapeVersion::ShapeV1) ? rendering::neutralShapeMacros(m) : m;
 
-    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, prepMacros, cancel, length);
-    rendering::PreparedShot preShaped = *bodyShot;
-    preShaped.plan = plan;
+        auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, prepMacros, cancel, length);
+        rendering::PreparedShot preShaped = *bodyShot;
+        preShaped.plan = plan;
 
-    if (useAssembly) {
-        std::vector<Component> heldComponents;
-        std::vector<rendering::LayerContributor> contribs;
-        auto addContrib = [&](const std::optional<rendering::LayerPick>& optPk) {
-            if (!optPk.has_value()) return;
-            for (const auto& existing : contribs) {
-                if (existing.candidateId == optPk->candidateId) return;
+        if (useAssembly) {
+            std::vector<Component> heldComponents;
+            std::vector<rendering::LayerContributor> contribs;
+            auto addContrib = [&](const std::optional<rendering::LayerPick>& optPk) {
+                if (!optPk.has_value()) return;
+                for (const auto& existing : contribs) {
+                    if (existing.candidateId == optPk->candidateId) return;
+                }
+                const auto* cand = findCand(optPk->candidateId);
+                if (!cand) return;
+                checkpoint(cancel);
+                auto comp = getComponentLocked(reader, idx, *cand, cancel);
+                contribs.push_back({cand->id, comp->base, comp->hitFrame, comp->head, comp->tail, &comp->parts});
+                heldComponents.push_back(std::move(comp));
+            };
+
+            for (int l = 1; l <= 3; ++l) {
+                addContrib(plan.layers[static_cast<std::size_t>(l)]);
+                addContrib(fallbacks[static_cast<std::size_t>(l)]);
             }
-            const auto* cand = findCand(optPk->candidateId);
-            if (!cand) return;
-            checkpoint(cancel);
-            auto comp = getComponentLocked(reader, idx, *cand, cancel);
-            contribs.push_back({cand->id, comp->base, comp->hitFrame, comp->head, comp->tail, &comp->parts});
-            heldComponents.push_back(std::move(comp));
-        };
 
-        for (int l = 1; l <= 3; ++l) {
-            addContrib(plan.layers[static_cast<std::size_t>(l)]);
-            addContrib(fallbacks[static_cast<std::size_t>(l)]);
+            checkpoint(cancel);
+            // Only measure pre-shape if P3 won't immediately re-measure it!
+            preShaped = rendering::assembleShot(*bodyShot, plan, contribs, fallbacks, {},
+                                                useShape ? nullptr : &stats.measurements);
+            preShaped.plan.planId = rendering::computePlanId(
+                i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame, i.engineHz, preShaped.plan);
         }
 
+        // Common P3 shaping point (applied ONCE across single, fallback, and assembled paths!).
+        rendering::PreparedShot finalShot = preShaped;
+        if (shape == rendering::ShapeVersion::ShapeV1) {
+            rendering::ShapeInputContext sctx;
+            sctx.roleIndex = plan.roleIndex;
+            sctx.version = shape;
+            sctx.bodyFeatures = bodyCand->sourceFeatures.hasDetailedFeatures ? &bodyCand->sourceFeatures : nullptr;
+            sctx.validObsFrames =
+                (preShaped.renderedFeatures.observedMs > 0.0)
+                    ? static_cast<int>(std::llround(preShaped.renderedFeatures.observedMs * i.engineHz / 1000.0))
+                    : 0;
+            finalShot = rendering::applyShotShape(preShaped, m, sctx, cancel, &stats.measurements);
+        } else {
+            finalShot.shapeVersion = std::string(rendering::kShapeOff);
+            finalShot.settings = m;
+            finalShot.settingsHash = m.hash();
+        }
+
+        auto outPtr = std::make_shared<rendering::PreparedShot>(std::move(finalShot));
+        size_t bytes = sizeof(*outPtr) + outPtr->pcm.capacity() * sizeof(drum::Signal);
+        bytes += (outPtr->renderedFeatures.bandEnvNorm.capacity() +
+                  outPtr->renderedFeatures.bandPower.capacity()) *
+                 sizeof(std::array<double, 4>);
+        bytes += outPtr->candidateId.capacity() + outPtr->sourceFingerprint.capacity() +
+                 outPtr->settingsHash.capacity() + outPtr->plan.planId.capacity() +
+                 outPtr->shapeVersion.capacity();
+        for (auto& ch : outPtr->pcm)
+            bytes += ch.capacity() * sizeof(double);
+
         checkpoint(cancel);
-        // Only measure pre-shape if P3 won't immediately re-measure it!
-        preShaped = rendering::assembleShot(*bodyShot, plan, contribs, fallbacks, {},
-                                            useShape ? nullptr : &stats.measurements);
-        preShaped.plan.planId = rendering::computePlanId(
-            i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame, i.engineHz, preShaped.plan);
+        preP5 = std::move(outPtr);
+        insert(finalKey, preP5, bytes);
     }
 
-    // Common P3 shaping point (applied ONCE across single, fallback, and assembled paths!).
-    rendering::PreparedShot finalShot = preShaped;
-    if (shape == rendering::ShapeVersion::ShapeV1) {
-        rendering::ShapeInputContext sctx;
-        sctx.roleIndex = plan.roleIndex;
-        sctx.version = shape;
-        sctx.bodyFeatures = bodyCand->sourceFeatures.hasDetailedFeatures ? &bodyCand->sourceFeatures : nullptr;
-        sctx.validObsFrames =
-            (preShaped.renderedFeatures.observedMs > 0.0)
-                ? static_cast<int>(std::llround(preShaped.renderedFeatures.observedMs * i.engineHz / 1000.0))
-                : 0;
-        finalShot = rendering::applyShotShape(preShaped, m, sctx, cancel, &stats.measurements);
-    } else {
-        finalShot.shapeVersion = std::string(rendering::kShapeOff);
-        finalShot.settings = m;
-        finalShot.settingsHash = m.hash();
-    }
-
-    auto outPtr = std::make_shared<rendering::PreparedShot>(std::move(finalShot));
-    size_t bytes = sizeof(*outPtr) + outPtr->pcm.capacity() * sizeof(drum::Signal);
-    bytes += (outPtr->renderedFeatures.bandEnvNorm.capacity() +
-              outPtr->renderedFeatures.bandPower.capacity()) *
-             sizeof(std::array<double, 4>);
-    bytes += outPtr->candidateId.capacity() + outPtr->sourceFingerprint.capacity() +
-             outPtr->settingsHash.capacity() + outPtr->plan.planId.capacity() +
-             outPtr->shapeVersion.capacity();
-    for (auto& ch : outPtr->pcm)
-        bytes += ch.capacity() * sizeof(double);
-
-    checkpoint(cancel);
-    Shot out = std::move(outPtr);
-    insert(finalKey, out, bytes);
-    return out;
+    return finalizeImprintLocked(reader, idx, preP5, plan, m, length, shape, imprint,
+                                 preferredEnvelopeDonor, cancel);
 }
 
 drum::Channels PreparationService::auditionLayer(const io::SourceReader& reader,
@@ -290,10 +422,11 @@ drum::Channels PreparationService::auditionLayer(const io::SourceReader& reader,
                                                  std::optional<rendering::Layer> onlyLayer,
                                                  const rendering::MacroSettings& m,
                                                  core::CancelToken* cancel,
-                                                 rendering::ShapeVersion shape) {
-    // Full audition reuses final shaped shot (SOUND-P3 §5)!
+                                                 rendering::ShapeVersion shape,
+                                                 const rendering::ImprintSettings& imprint) {
+    // Full audition reuses final P5 shaped shot (SOUND-P5 §5)!
     if (!onlyLayer.has_value()) {
-        auto full = prepareAssembled(reader, idx, plan, m, cancel, 0, {}, shape);
+        auto full = prepareAssembled(reader, idx, plan, m, cancel, 0, {}, shape, imprint);
         return full ? full->pcm : drum::Channels{};
     }
     // Individual layer audition stays pre-shape to inspect actual P2 contributor (SOUND-P3 §5).
@@ -438,7 +571,8 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
                                                        const rendering::MacroSettings& macros,
                                                        core::CancelToken* cancel,
                                                        rendering::AssemblyVersion assembly,
-                                                       rendering::ShapeVersion shape) {
+                                                       rendering::ShapeVersion shape,
+                                                       const rendering::ImprintSettings& imprint) {
     rendering::SourceMaterial m;
     int bestRole = 0;
     if (c.sourceFeatures.hasDetailedFeatures) {
@@ -453,19 +587,20 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
     }
     if (assembly == rendering::AssemblyVersion::LayersV1 && c.sourceFeatures.hasDetailedFeatures) {
         auto planned = rendering::planShot(idx, c, bestRole, 42, 0, false, nullptr);
-        m.prepared = prepareAssembled(reader, idx, planned.plan, macros, cancel, 0, planned.fallbacks, shape);
+        m.prepared = prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
+                                      planned.fallbacks, shape, imprint);
         m.planId = m.prepared->plan.planId;
-    } else if (shape == rendering::ShapeVersion::ShapeV1) {
+    } else if (shape == rendering::ShapeVersion::ShapeV1 || imprint.active()) {
         rendering::ShotPlan sp;
         sp.bodyId = c.id;
         sp.assemblyVersion = std::string(rendering::kAssemblySingle);
         sp.roleIndex = bestRole;
         sp.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
                                              idx.endSourceFrame, idx.engineHz, sp);
-        m.prepared = prepareAssembled(reader, idx, sp, macros, cancel, 0, {}, shape);
+        m.prepared = prepareAssembled(reader, idx, sp, macros, cancel, 0, {}, shape, imprint);
         m.planId = sp.planId;
     } else {
-        m.prepared = prepare(reader, idx, c, macros, cancel);
+        m.prepared = prepare(reader, idx, c, macros, cancel, 0, imprint);
     }
     m.candidateId = c.id;
     m.sourceFingerprint = idx.contentFingerprint;

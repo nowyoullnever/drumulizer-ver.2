@@ -262,6 +262,9 @@ std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSe
     for (const auto& s : kit.slots) {
         os << static_cast<int>(s.role) << ":" << s.candidateId << ":" << s.plan.planId << ":"
            << s.slotRevision << ":" << (s.shot ? s.shot->shapeVersion : std::string{}) << ":"
+           << (s.shot ? s.shot->imprintReport.imprintVersion : std::string{}) << ":"
+           << (s.shot ? std::to_string(std::llround(s.shot->imprintReport.amount * 1e6)) : std::string{})
+           << ":" << (s.shot ? s.shot->imprintReport.imprintFingerprint : std::string{}) << ":"
            << (s.filled ? 1 : 0) << "[";
         for (const auto& t : s.takes) {
             os << t.id << "=" << static_cast<int>(t.kind) << ":" << t.plan.planId << ",";
@@ -912,7 +915,8 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
                      const rendering::MacroSettings& macros, std::uint64_t kitSeed,
                      rendering::AssemblyVersion assembly, rendering::ShapeVersion shape,
                      const rendering::ShotPlan* preservePlan, KitSlot& slot,
-                     PreparationService& preparation, core::CancelToken* cancel) {
+                     PreparationService& preparation, core::CancelToken* cancel,
+                     const rendering::ImprintSettings& imprint = {}) {
     slot.candidateId = body.id;
     if (assembly == rendering::AssemblyVersion::SingleV0 || !body.sourceFeatures.hasDetailedFeatures) {
         slot.plan = rendering::ShotPlan{};
@@ -922,16 +926,17 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
         slot.plan.bodyLocked = slot.bodyLocked;
         slot.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
                                                     idx.endSourceFrame, idx.engineHz, slot.plan);
-        if (shape == rendering::ShapeVersion::ShapeV1) {
-            slot.shot = preparation.prepareAssembled(reader, idx, slot.plan, macros, cancel, 0, {}, shape);
+        if (shape == rendering::ShapeVersion::ShapeV1 || imprint.active()) {
+            slot.shot = preparation.prepareAssembled(reader, idx, slot.plan, macros, cancel, 0, {},
+                                                     shape, imprint);
         } else {
-            slot.shot = preparation.prepare(reader, idx, body, macros, cancel);
+            slot.shot = preparation.prepare(reader, idx, body, macros, cancel, 0, imprint);
         }
     } else if (preservePlan && preservePlan->bodyId == body.id && planValidForIndex(*preservePlan, idx)) {
         rendering::ShotPlan p = *preservePlan;
         p.bodyLocked = slot.bodyLocked;
         p.roleIndex = slotIdx;
-        slot.shot = preparation.prepareAssembled(reader, idx, p, macros, cancel, 0, {}, shape);
+        slot.shot = preparation.prepareAssembled(reader, idx, p, macros, cancel, 0, {}, shape, imprint);
         slot.plan = slot.shot->plan.planId.empty() ? p : slot.shot->plan;
         slot.plan.bodyLocked = slot.bodyLocked;
         slot.surfaceRevision = slot.plan.surfaceRevision;
@@ -939,7 +944,7 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
         auto planned = rendering::planShot(idx, body, slotIdx, kitSeed, slot.surfaceRevision, false, nullptr);
         planned.plan.bodyLocked = slot.bodyLocked;
         slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
-                                                 planned.fallbacks, shape);
+                                                 planned.fallbacks, shape, imprint);
         slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
         slot.plan.bodyLocked = slot.bodyLocked;
         slot.surfaceRevision = slot.plan.surfaceRevision;
@@ -957,7 +962,8 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                          PreparationService *service, rendering::AssemblyVersion assembly,
                          const std::array<bool, kKitSlotCount> &bodyLocks,
                          const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans,
-                         rendering::ShapeVersion shape, bool preserveExisting) {
+                         rendering::ShapeVersion shape, bool preserveExisting,
+                         const rendering::ImprintSettings& imprint) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     ActiveKit kit;
@@ -1017,7 +1023,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
             slot.slotRevision = prevSlot ? prevSlot->slotRevision : 0;
             slot.bodyLocked = forcedPlanOpt->bodyLocked || slot.bodyLocked;
             prepareSlotShot(reader, idx, idx.candidates[ci], s, macros, kitSeed, assembly, shape,
-                            &(*forcedPlanOpt), slot, preparation, cancel);
+                            &(*forcedPlanOpt), slot, preparation, cancel, imprint);
             if (prevSlot && prevSlot->candidateId == slot.candidateId && prevSlot->plan.planId == slot.plan.planId) {
                 preserveSlotTakes(slot, prevSlot);
             } else {
@@ -1073,7 +1079,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                 slot.slotRevision = changed ? (prevSlot->slotRevision + 1) : prevSlot->slotRevision;
                 slot.candidateId = c.id;
                 slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
-                                                         planned.fallbacks, shape);
+                                                         planned.fallbacks, shape, imprint);
                 slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
                 slot.plan.bodyLocked = true;
                 slot.plan.surfaceRevision = slot.surfaceRevision;
@@ -1086,7 +1092,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                 }
             } else {
                 prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, shape, preservePlan, slot,
-                                preparation, cancel);
+                                preparation, cancel, imprint);
                 if (keepTakesFromPrev) {
                     preserveSlotTakes(slot, prevSlot);
                 } else {
@@ -1162,7 +1168,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         slot.slotRevision = (prevSlot && prevSlot->candidateId != c.id) ? (prevSlot->slotRevision + 1)
                                                                         : (prevSlot ? prevSlot->slotRevision : 0);
         prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, shape, nullptr, slot, preparation,
-                        cancel);
+                        cancel, imprint);
         slot.takes.clear();
         ensurePrimaryTake(slot);
         usedIds.insert(c.id);
@@ -1184,7 +1190,8 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                       rendering::VariationVersion variation, rendering::AssemblyVersion assembly,
                       rendering::ShapeVersion shape, PreparationService* service,
                       core::CancelToken* cancel, const std::vector<HitChoice>* preserveChoices,
-                      bool keepExistingTakePlans, const VariationConfig& cfg) {
+                      bool keepExistingTakePlans, const VariationConfig& cfg,
+                      const rendering::ImprintSettings& imprint) {
     PreparationService local;
     auto& preparation = service ? *service : local;
 
@@ -1238,22 +1245,32 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
             for (std::size_t ti : neededIndices[static_cast<std::size_t>(s)]) {
                 if (cancel) cancel->throwIfCancelled();
                 auto& t = sl.takes[ti];
-                if (t.shot) continue; // already prepared and validated!
+                const std::string wantImpVer = std::string(rendering::imprintVersionString(imprint.version));
+                const double wantImpAmt = imprint.active() ? imprint.amount : 0.0;
+                const bool shotMatchesP5 =
+                    t.shot && t.shot->settings == macros &&
+                    t.shot->shapeVersion == rendering::shapeVersionString(shape) &&
+                    ((!imprint.active() && t.shot->imprintReport.amount <= 1e-9) ||
+                     (imprint.active() && t.shot->imprintReport.imprintVersion == wantImpVer &&
+                      std::abs(t.shot->imprintReport.amount - wantImpAmt) <= 1e-9));
+                if (shotMatchesP5) continue; // already prepared with matching P3 + P5 key!
 
                 if (!planValidForIndex(t.plan, idx)) {
                     toDrop.push_back(ti);
                     continue;
                 }
-                const auto candShot = preparation.prepareAssembled(
-                    reader, idx, t.plan, macros, cancel, 0, t.fallbacks, shape);
-                if (!candShot || candShot->peak <= 1e-8 || candShot->activeRms <= 1e-6) {
+                // SOUND-P5 §5: Keep P4 duplicate & rendered-guard checks on PRE-P5 PCM!
+                const auto preP5Shot = preparation.prepareAssembled(
+                    reader, idx, t.plan, macros, cancel, 0, t.fallbacks, shape,
+                    rendering::ImprintSettings{});
+                if (!preP5Shot || preP5Shot->peak <= 1e-8 || preP5Shot->activeRms <= 1e-6) {
                     toDrop.push_back(ti);
                     continue;
                 }
                 const rendering::ShotPlan resolvedPlan =
-                    candShot->plan.planId.empty() ? t.plan : candShot->plan;
+                    preP5Shot->plan.planId.empty() ? t.plan : preP5Shot->plan;
 
-                // Reject duplicate resolved planId or near-identical PCM vs Primary / validated takes.
+                // Reject duplicate resolved planId or near-identical pre-P5 PCM vs Primary / validated takes.
                 bool duplicate = false;
                 for (std::size_t oi = 0; oi < sl.takes.size(); ++oi) {
                     if (oi == ti) continue;
@@ -1263,7 +1280,7 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                         duplicate = true;
                         break;
                     }
-                    if (isNearIdenticalShotPcm(*candShot, *other.shot)) {
+                    if (!imprint.active() && isNearIdenticalShotPcm(*preP5Shot, *other.shot)) {
                         duplicate = true;
                         break;
                     }
@@ -1274,10 +1291,30 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                 }
                 if (t.kind == TakeKind::RelatedBody) {
                     const double maxBodyDist = cfg.bodyDistBase + cfg.bodyDistSlope * v;
-                    if (!passesRenderedGuard(sl.role, *sl.shot, *candShot, maxBodyDist)) {
+                    const auto primaryPreP5 =
+                        imprint.active()
+                            ? preparation.prepareAssembled(reader, idx, sl.plan, macros, cancel, 0, {},
+                                                           shape, rendering::ImprintSettings{})
+                            : sl.shot;
+                    if (primaryPreP5 && !passesRenderedGuard(sl.role, *primaryPreP5, *preP5Shot, maxBodyDist)) {
                         toDrop.push_back(ti);
                         continue;
                     }
+                }
+                // Apply P5 imprint (sharing Primary's envelope donor for same-Body Surface variants!).
+                std::optional<rendering::ImprintRange> prefEnv;
+                if (imprint.active() && t.kind == TakeKind::Surface && sl.shot &&
+                    sl.shot->imprintReport.envelopeDonor.has_value()) {
+                    prefEnv = sl.shot->imprintReport.envelopeDonor;
+                }
+                const auto candShot =
+                    imprint.active()
+                        ? preparation.prepareAssembled(reader, idx, resolvedPlan, macros, cancel, 0,
+                                                       t.fallbacks, shape, imprint, prefEnv)
+                        : preP5Shot;
+                if (!candShot || candShot->peak <= 1e-8 || candShot->activeRms <= 1e-6) {
+                    toDrop.push_back(ti);
+                    continue;
                 }
                 t.plan = resolvedPlan;
                 t.shot = candShot;
@@ -1301,7 +1338,8 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                         rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
                         std::string &outReason, PreparationService *service,
-                        core::CancelToken *cancel, rendering::ShapeVersion shape) {
+                        core::CancelToken *cancel, rendering::ShapeVersion shape,
+                        const rendering::ImprintSettings& imprint) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     const int sIdx = static_cast<int>(role);
@@ -1340,7 +1378,7 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
         }
         planned.plan.bodyLocked = slot.bodyLocked;
         auto assembled = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
-                                                      planned.fallbacks, shape);
+                                                      planned.fallbacks, shape, imprint);
         if (!assembled || assembled->peak <= 1e-8) continue;
         if (assembled->plan.planId == prevPlanId) continue;
         if (slot.shot && assembled->pcm == slot.shot->pcm) continue;
@@ -1373,7 +1411,8 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
                           std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
                           core::ErrorCode &outCode, std::string &outReason, PreparationService *service,
                           core::CancelToken *cancel, rendering::AssemblyVersion assembly,
-                          rendering::ShapeVersion shape) {
+                          rendering::ShapeVersion shape,
+                          const rendering::ImprintSettings& imprint) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     const int sIdx = static_cast<int>(role);
@@ -1385,7 +1424,7 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     }
     if (slot.bodyLocked) {
         return replaceSlotSurface(reader, idx, macros, kitSeed, role, kit, outCode, outReason,
-                                  &preparation, cancel, shape);
+                                  &preparation, cancel, shape, imprint);
     }
     if (idx.candidates.size() <= 1) {
         outCode = core::ErrorCode::NoAlternative;
@@ -1465,7 +1504,7 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     slot.surfaceRevision = 0;
     slot.slotRevision += 1;
     prepareSlotShot(reader, idx, chosen, sIdx, macros, kitSeed, assembly, shape, nullptr, slot,
-                    preparation, cancel);
+                    preparation, cancel, imprint);
     slot.takes.clear();
     ensurePrimaryTake(slot);
     int filled = 0;
@@ -1505,6 +1544,13 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
     res.kitRevision = kitRevision;
     res.variationVersion = std::string(rendering::variationVersionString(variation));
     res.variety = v;
+    for (const auto& sl : res.kit.slots) {
+        if (sl.filled && sl.shot) {
+            res.imprintVersion = sl.shot->imprintReport.imprintVersion;
+            res.imprint = sl.shot->imprintReport.amount;
+            break;
+        }
+    }
 
     if (kit.filledCount == 0) {
         res.ok = false;
@@ -1693,6 +1739,12 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
        << ",\n";
     js << "  \"variety\": "
        << core::json::number(st.variety, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "  \"imprintVersion\": "
+       << core::json::quote(st.imprintVersion.empty() ? std::string(rendering::kImprintV1)
+                                                      : st.imprintVersion)
+       << ",\n";
+    js << "  \"imprint\": "
+       << core::json::number(st.imprint, std::numeric_limits<double>::max_digits10) << ",\n";
     js << "  \"bodyLocks\": [";
     for (int i = 0; i < kKitSlotCount; ++i) {
         js << (st.bodyLocks[static_cast<std::size_t>(i)] ? "true" : "false")
@@ -2013,6 +2065,25 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
         st.variationVersion = std::string(rendering::kVariationOff);
         st.variety = 0.0;
     }
+    // Optional SOUND-P5 field: missing means off-v0 & imprint 0.0; unknown throws InputInvalid (SOUND-P5 §5)!
+    if (const auto* iv = root.get("imprintVersion")) {
+        if (iv->type != SJson::String) {
+            throw core::EngineError(core::ErrorCode::InputInvalid, "imprintVersion must be string");
+        }
+        (void)rendering::parseImprintVersion(iv->s);
+        st.imprintVersion = iv->s;
+        if (const auto* impV = root.get("imprint")) {
+            if (impV->type != SJson::Number) {
+                throw core::EngineError(core::ErrorCode::InputInvalid, "imprint must be number");
+            }
+            st.imprint = rendering::validateImprint(impV->n);
+        } else {
+            st.imprint = (st.imprintVersion == rendering::kImprintV1) ? 0.35 : 0.0;
+        }
+    } else {
+        st.imprintVersion = std::string(rendering::kImprintOff);
+        st.imprint = 0.0;
+    }
     if (const auto* stk = root.get("slotTakes"); stk && stk->type == SJson::Array) {
         for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, stk->a.size()); ++i) {
             if (stk->a[i].type != SJson::Array) continue;
@@ -2114,7 +2185,8 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
         for (const auto& sl : loop.kit.slots) {
             if (!sl.filled || !sl.shot) continue;
             items.push_back({sl.candidateId, sl.shot->attack, sl.shot->impactFrame,
-                             sl.shot->leadFrames, sl.shot->pcm, sl.shot->sampleRate, sl.plan});
+                             sl.shot->leadFrames, sl.shot->pcm, sl.shot->sampleRate, sl.plan,
+                             sl.shot->imprintReport});
         }
         if (!items.empty()) {
             const auto kRes = rendering::exportKit(finalDir / "kit", items, opts.format,
@@ -2178,6 +2250,8 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
         js << "  \"kitFingerprint\": " << core::json::quote(loop.kit.kitFingerprint) << ",\n";
         js << "  \"variationVersion\": " << core::json::quote(loop.variationVersion) << ",\n";
         js << "  \"variety\": " << core::json::number(loop.variety) << ",\n";
+        js << "  \"imprintVersion\": " << core::json::quote(loop.imprintVersion) << ",\n";
+        js << "  \"imprint\": " << core::json::number(loop.imprint) << ",\n";
         js << "  \"revision\": {\"rhythm\": " << loop.rhythmRevision << ", \"kit\": " << loop.kitRevision << "},\n";
         js << "  \"peak\": " << core::json::number(loop.peak) << ",\n";
         js << "  \"commonGain\": " << core::json::number(loop.commonGain) << ",\n";
@@ -2246,7 +2320,43 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
                        << ", \"candidateId\": " << core::json::quote(optL->candidateId)
                        << ", \"first\": " << optL->first << ", \"end\": " << optL->end << "}";
                 }
-                js << "]}";
+                js << "], \"imprint\": ";
+                if (t.shot) {
+                    const auto& ir = t.shot->imprintReport;
+                    js << "{\"version\": " << core::json::quote(ir.imprintVersion)
+                       << ", \"amount\": " << core::json::number(ir.amount)
+                       << ", \"fingerprint\": " << core::json::quote(ir.imprintFingerprint)
+                       << ", \"envelopeDonor\": ";
+                    if (ir.envelopeDonor.has_value()) {
+                        js << "{\"candidateId\": " << core::json::quote(ir.envelopeDonor->candidateId)
+                           << ", \"first\": " << ir.envelopeDonor->first
+                           << ", \"end\": " << ir.envelopeDonor->end << "}";
+                    } else {
+                        js << "null";
+                    }
+                    js << ", \"fillDonor\": ";
+                    if (ir.fillDonor.has_value()) {
+                        js << "{\"candidateId\": " << core::json::quote(ir.fillDonor->candidateId)
+                           << ", \"first\": " << ir.fillDonor->first
+                           << ", \"end\": " << ir.fillDonor->end << "}";
+                    } else {
+                        js << "null";
+                    }
+                    js << ", \"commonCandidateIds\": [";
+                    for (std::size_t ci = 0; ci < ir.commonCandidateIds.size(); ++ci) {
+                        js << (ci ? ", " : "") << core::json::quote(ir.commonCandidateIds[ci]);
+                    }
+                    js << "], \"filledErbBands\": [";
+                    for (std::size_t bi = 0; bi < ir.filledErbBands.size(); ++bi) {
+                        js << (bi ? ", " : "") << ir.filledErbBands[bi];
+                    }
+                    js << "], \"deficitBefore\": " << core::json::number(ir.deficitBefore)
+                       << ", \"deficitAfter\": " << core::json::number(ir.deficitAfter)
+                       << ", \"omittedReason\": " << core::json::quote(ir.omittedReason) << "}";
+                } else {
+                    js << "null";
+                }
+                js << "}";
             }
             js << "]}" << (s + 1 < kKitSlotCount ? "," : "") << "\n";
         }

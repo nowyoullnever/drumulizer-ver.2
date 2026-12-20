@@ -235,6 +235,8 @@ enum class Key {
     TakePrimary,
     TakeSurface,
     TakeRelatedBody,
+    Imprint,
+    ImprintHint,
     Count
 };
 struct Copy { Key key; std::string_view ko, en; };
@@ -468,6 +470,8 @@ inline constexpr std::array<Copy, static_cast<std::size_t>(Key::Count)> copy{{
     { Key::TakePrimary, "대표", "Primary" },
     { Key::TakeSurface, "표면", "Surface" },
     { Key::TakeRelatedBody, "유사 몸통", "Related Body" },
+    { Key::Imprint, "음색 전이", "Imprint" },
+    { Key::ImprintHint, "원본 안의 다른 구간 외피와 부족한 대역 보완 강도", "Spectral envelope imprint and gap fill from the same source" },
 }};
 constexpr std::string_view tr(Locale lang, Key k) {
     auto i = static_cast<std::size_t>(k);
