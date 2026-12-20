@@ -4,7 +4,7 @@
 
 ## 사운드 엔진 개발 계획
 
-[개발 로드맵 · SOUND-P0~P8](docs/spec/SOUND_ROADMAP.md)과 [SOUND-P0 구현 요구사항](docs/spec/SOUND_P0.md)에서 캐시, 렌더 후 음색 측정, Transfer 감쇠 보정의 범위와 검증 기준을 확인할 수 있습니다.
+현재 개발 단계는 [SOUND-P1 · 원곡의 재료 탐색과 선별](docs/spec/SOUND_P1.md)입니다. [전체 로드맵](docs/spec/SOUND_ROADMAP.md)에서 단계별 목표를, [SOUND-P0 요구사항](docs/spec/SOUND_P0.md)과 [P0 결과](docs/reports/SOUND_P0_RESULTS.md)에서 기존 구현과 검증 범위를 확인할 수 있습니다.
 
 ## 원칙
 
