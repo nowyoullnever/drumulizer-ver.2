@@ -30,3 +30,6 @@ if __name__ == "__main__":
     output.mkdir(parents=True, exist_ok=False)
     for name, seconds, rate in (("long", 60, 48000), ("short", 2, 48000), ("target", 1, 44100)):
         write_fixture(output / (name + ".wav"), seconds, rate)
+    with wave.open(str(output / "silent.wav"), "wb") as writer:
+        writer.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+        writer.writeframes(bytes(2 * 48000))

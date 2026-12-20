@@ -1401,7 +1401,7 @@ void MainComponent::rescheduleDeviceResample() {
     const auto tok = committedToken_.stamp.serial > 0 ? committedToken_ : currentToken();
     if (mode_ == core::Mode::Drumulize && lp && lp->ok) {
         queueBufferSubmission(lp->loopPcm, lp->sampleRate, tok, false);
-    } else if (mode_ == core::Mode::Resynth && rs && rs->ok) {
+    } else if (mode_ == core::Mode::Resynth && rs && rs->ok && rs->status == core::ErrorCode::Ok) {
         queueBufferSubmission(rs->pcm, rHz, tok, false);
     }
 }
@@ -3415,7 +3415,7 @@ void MainComponent::prepareDragCacheAsync() {
                 const auto w = io::writeWavAtomic(dir / "drumulizer_loop.wav", lp->loopPcm,
                                                   lp->sampleRate, fmt, false);
                 loopPath = fsToUtf8(w.finalPath);
-            } else if (mode == core::Mode::Resynth && rs && rs->ok) {
+            } else if (mode == core::Mode::Resynth && rs && rs->ok && rs->status == core::ErrorCode::Ok) {
                 cancel->throwIfCancelled();
                 const auto w = io::writeWavAtomic(dir / "drumulizer_resynth.wav", rs->pcm, rHz, fmt, false);
                 loopPath = fsToUtf8(w.finalPath);
@@ -4107,7 +4107,7 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 }
                 newRs = std::make_shared<rendering::ResynthResult>(
                     rendering::renderResynth(*newTa, pool, fs, s.fidelity, s.macros, cancel.get()));
-                if (newRs->ok)
+                if (newRs->ok && newRs->status == core::ErrorCode::Ok)
                     newPeaks = buildWaveformPeaks(newRs->pcm);
             }
 
@@ -4116,7 +4116,8 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 devBuf = std::make_shared<stable::DeviceStereoBuffer>(
                     stable::resampleStereoForDevice(newLoop->loopPcm, newLoop->sampleRate, devHz,
                                                     device::LoopPlaybackEngine::kMaxLoopFrames));
-            } else if (s.mode == core::Mode::Resynth && newRs && newRs->ok && newSrc) {
+            } else if (s.mode == core::Mode::Resynth && newRs && newRs->ok &&
+                       newRs->status == core::ErrorCode::Ok && newSrc) {
                 devBuf = std::make_shared<stable::DeviceStereoBuffer>(
                     stable::resampleStereoForDevice(newRs->pcm, newSrc->reader->info().engineHz, devHz,
                                                     device::LoopPlaybackEngine::kMaxLoopFrames));
@@ -4197,9 +4198,14 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                     } else {
                         safe->clearTransportForMissingModeInput();
                     }
-                    safe->setMessage(fingerprintMismatch ? v1::Key::SessionChangedFile
-                                                         : v1::Key::SessionRestored,
-                                     fingerprintMismatch ? StatusBadge::Error : StatusBadge::Ready);
+                    if (fingerprintMismatch) {
+                        safe->setMessage(v1::Key::SessionChangedFile, StatusBadge::Error);
+                    } else if (newRs && newRs->status != core::ErrorCode::Ok) {
+                        safe->setMessage(v1::errorText(newRs->status).value_or(v1::Key::Unknown),
+                                         StatusBadge::Error, newRs->reason, newRs->status);
+                    } else {
+                        safe->setMessage(v1::Key::SessionRestored, StatusBadge::Ready);
+                    }
                     safe->refreshLanguage();
                     safe->updateLayoutAndVisibility();
                 });

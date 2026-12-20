@@ -87,6 +87,17 @@ private:
             waiting = false;
         }
         if (submitted == 100) {
+            if (stage == 7) {
+                if (ui.sessionEpoch_ == sessionBefore || ui.isBusy()) return;
+                if (!ui.lastResynth_ || ui.lastResynth_->status != core::ErrorCode::TargetSilent ||
+                    ui.hasReadyResult() || ui.getPreparedDragFile(-1).existsAsFile()) {
+                    finish("FAIL silent session produced a ready result");
+                    return;
+                }
+                log << "silent session has no exportable or draggable result\n";
+                finish("DONE");
+                return;
+            }
             if (!ui.getPreparedDragFile(-1).existsAsFile())
                 return;
             if (ui.isBusy() || ui.player_.activeRevision() != ui.nextTicket_)
@@ -166,7 +177,20 @@ private:
                     return;
                 }
                 log << "saved session and SOURCE/TARGET monitor verified\n";
-                finish("DONE");
+                if (ui.mode_ == core::Mode::Drumulize) {
+                    finish("DONE");
+                    return;
+                }
+                auto session = app::loadSessionJson(sessionPath);
+                auto silent = juce::File(juce::String::fromUTF8(session.targetPath.c_str()))
+                                  .getSiblingFile("silent.wav");
+                session.targetPath = silent.getFullPathName().toStdString();
+                session.targetFingerprint.clear();
+                session.targetFirstFrame = 0;
+                session.targetEndFrame = -1;
+                app::saveSessionJson(sessionPath, session);
+                sessionBefore = ui.sessionEpoch_;
+                ui.performSessionLoad(sessionPath);
             }
             ++stage;
             return;
