@@ -356,7 +356,7 @@ core::Frame calculateLoopFrames(int sampleRate, int bpmMilli, int bars) {
 core::Frame scaledTargetDuration(core::Frame targetFrames, int inputHz, int outputHz) {
     auto supported = [](int r) { return r == 44100 || r == 48000; };
     if (!supported(inputHz) || !supported(outputHz) || targetFrames < inputHz / 10 ||
-        targetFrames > static_cast<core::Frame>(inputHz) * 30) {
+        targetFrames > static_cast<core::Frame>(inputHz) * 180) {
         throw core::EngineError(core::ErrorCode::TimingInvalid, "Target duration out of bounds");
     }
     return (targetFrames * outputHz + inputHz / 2) / inputHz;

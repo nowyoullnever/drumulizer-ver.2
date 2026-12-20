@@ -730,7 +730,7 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
 
     ResynthResult res;
     if ((fs != 44100 && fs != 48000) || target.engineHz <= 0 || target.durationFrames <= 0 ||
-        target.durationFrames > core::Frame(target.engineHz) * 30 || target.channels < 1 ||
+        target.durationFrames > core::Frame(target.engineHz) * 180 || target.channels < 1 ||
         target.channels > 2) {
         res.status = core::ErrorCode::InputInvalid;
         res.reason = "Invalid Transfer timeline or channel count";
