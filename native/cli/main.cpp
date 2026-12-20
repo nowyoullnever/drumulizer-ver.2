@@ -151,6 +151,7 @@ void printUsage() {
               << "  loop           --source <wav> --out <dir> [--bpm 60..240] [--bars 1|2|4|8]\n"
               << "                 [--seed U64] [--rhythm ID] [--rhythm-bank <json>]\n"
               << "                 [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
+              << "                 [--variety 0..1] [--variation off-v0|takes-v1]\n"
               << "                 [--with-kit] [--with-stems] [--with-midi]\n"
               << "  render-session --session <session.json> --out <dir> [--rhythm-bank <json>]\n"
               << "  flux-compare   --source <wav> --out <flux.json>\n"
@@ -161,8 +162,8 @@ void printUsage() {
               << "  bench          --source <wav> --repeat <N> --out <metrics.json> [--selection legacy-v0|multi-v1]\n"
               << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
               << "  resynth        --source <wav> [--source <wav> ...] --target <wav> --out <dir>\n"
-              << "                 [--fidelity 0..1] [--selection legacy-v0|multi-v1] [--identity I] [--punch P] [--decay D]\n"
-              << "                 [--character C] [--dirt R] [--mat-x X] [--mat-y Y]\n";
+              << "                 [--fidelity 0..1] [--variety 0..1] [--seed U64] [--selection legacy-v0|multi-v1]\n"
+              << "                 [--identity I] [--punch P] [--decay D] [--character C] [--dirt R] [--mat-x X] [--mat-y Y]\n";
 }
 
 d2::analysis::SelectionVersion parseSelectionOpt(const std::vector<std::string>& args) {
@@ -181,6 +182,18 @@ d2::rendering::ShapeVersion parseShapeOpt(const std::vector<std::string>& args) 
     const auto s = getOpt(args, "--shape");
     if (s.empty()) return d2::rendering::ShapeVersion::ShapeV1;
     return d2::rendering::parseShapeVersion(s);
+}
+
+d2::rendering::VariationVersion parseVariationOpt(const std::vector<std::string>& args) {
+    const auto s = getOpt(args, "--variation");
+    if (s.empty()) return d2::rendering::VariationVersion::TakesV1;
+    return d2::rendering::parseVariationVersion(s);
+}
+
+double parseVarietyOpt(const std::vector<std::string>& args, double defaultVal = 0.5) {
+    const auto s = getOpt(args, "--variety");
+    if (s.empty()) return defaultVal;
+    return d2::rendering::validateVariety(parseStrictDouble(s, "--variety"));
 }
 
 d2::rendering::MacroSettings parseMacrosFromArgs(const std::vector<std::string>& args) {
@@ -223,6 +236,10 @@ int cmdLoop(const std::vector<std::string>& args) {
     const auto selVer = parseSelectionOpt(args);
     const auto asmVer = parseAssemblyOpt(args);
     const auto shpVer = parseShapeOpt(args);
+    const auto varVer = parseVariationOpt(args);
+    const double variety = (varVer == d2::rendering::VariationVersion::OffV0)
+                               ? 0.0
+                               : parseVarietyOpt(args, 0.5);
     d2::analysis::IndexOptions iopts;
     iopts.selection = selVer;
 
@@ -250,11 +267,13 @@ int cmdLoop(const std::vector<std::string>& args) {
     }
 
     const auto t2 = Clock::now();
-    const auto kit = d2::app::buildActiveKit(reader, idx, macros, seed, 0, nullptr, false, {}, {},
-                                             nullptr, &prep, asmVer, {}, {}, shpVer);
+    auto kit = d2::app::buildActiveKit(reader, idx, macros, seed, 0, nullptr, false, {}, {},
+                                       nullptr, &prep, asmVer, {}, {}, shpVer);
+    d2::app::prepareLoopTakes(reader, idx, kit, *patPtr, bpmMilli, bars, macros, seed, variety,
+                              varVer, asmVer, shpVer, &prep);
     const auto t3 = Clock::now();
     auto loop = d2::app::renderDrumulizeLoop(kit, *patPtr, catalog.version(), bpmMilli, bars, seed,
-                                             1, 0, macros);
+                                             1, 0, macros, nullptr, variety, varVer);
     loop.timings.loadMs = elapsedMs(t0, t1);
     loop.timings.scanMs = idx.scanMs;
     loop.timings.shortlistMs = idx.shortlistMs;
@@ -296,17 +315,22 @@ int cmdLoop(const std::vector<std::string>& args) {
     ses.rhythmId = patPtr->id;
     ses.rhythmHash = patPtr->timingHash;
     for (int i = 0; i < d2::app::kKitSlotCount; ++i) {
-        const auto& sl = kit.slots[static_cast<std::size_t>(i)];
+        const auto& sl = loop.kit.slots[static_cast<std::size_t>(i)];
         ses.kitCandidateIds[static_cast<std::size_t>(i)] = sl.candidateId;
         ses.bodyLocks[static_cast<std::size_t>(i)] = sl.bodyLocked;
         ses.surfaceRevisions[static_cast<std::size_t>(i)] = sl.surfaceRevision;
+        ses.slotRevisions[static_cast<std::size_t>(i)] = sl.slotRevision;
         if (!sl.plan.bodyId.empty()) ses.slotPlans[static_cast<std::size_t>(i)] = sl.plan;
+        ses.slotTakes[static_cast<std::size_t>(i)] = sl.takes;
     }
     ses.macros = macros;
     ses.exportFormat = fmtStr;
     ses.sourceSelectionVersion = std::string(d2::analysis::selectionVersionString(selVer));
     ses.assemblyVersion = std::string(d2::rendering::assemblyVersionString(asmVer));
     ses.shapeVersion = std::string(d2::rendering::shapeVersionString(shpVer));
+    ses.variationVersion = std::string(d2::rendering::variationVersionString(varVer));
+    ses.variety = variety;
+    ses.hitChoices = loop.hitChoices;
     d2::app::saveSessionJson(bRes.outputDir / "session.json", ses);
     return 0;
 }
@@ -336,6 +360,7 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     sesOpts.selection = d2::analysis::parseSelectionVersion(ses.sourceSelectionVersion);
     const auto asmVer = d2::rendering::parseAssemblyVersion(ses.assemblyVersion);
     const auto shpVer = d2::rendering::parseShapeVersion(ses.shapeVersion);
+    const auto varVer = d2::rendering::parseVariationVersion(ses.variationVersion);
     for (const auto& cid : ses.kitCandidateIds) {
         if (!cid.empty()) sesOpts.protectedCandidateIds.push_back(cid);
     }
@@ -345,6 +370,16 @@ int cmdRenderSession(const std::vector<std::string>& args) {
         for (const auto& optL : optPlan->layers) {
             if (optL.has_value() && !optL->candidateId.empty()) {
                 sesOpts.protectedCandidateIds.push_back(optL->candidateId);
+            }
+        }
+    }
+    for (const auto& takes : ses.slotTakes) {
+        for (const auto& t : takes) {
+            if (!t.plan.bodyId.empty()) sesOpts.protectedCandidateIds.push_back(t.plan.bodyId);
+            for (const auto& optL : t.plan.layers) {
+                if (optL.has_value() && !optL->candidateId.empty()) {
+                    sesOpts.protectedCandidateIds.push_back(optL->candidateId);
+                }
             }
         }
     }
@@ -363,12 +398,26 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     }
 
     std::vector<std::string> forced(ses.kitCandidateIds.begin(), ses.kitCandidateIds.end());
-    const auto kit = d2::app::buildActiveKit(reader, idx, ses.macros, ses.kitSeed, ses.kitRevision,
-                                             nullptr, ses.kitLocked, ses.slotLocks, forced, nullptr,
-                                             &prep, asmVer, ses.bodyLocks, ses.slotPlans, shpVer);
+    auto kit = d2::app::buildActiveKit(reader, idx, ses.macros, ses.kitSeed, ses.kitRevision,
+                                       nullptr, ses.kitLocked, ses.slotLocks, forced, nullptr,
+                                       &prep, asmVer, ses.bodyLocks, ses.slotPlans, shpVer);
+    bool hasSavedTakes = false;
+    for (int i = 0; i < d2::app::kKitSlotCount; ++i) {
+        auto& sl = kit.slots[static_cast<std::size_t>(i)];
+        sl.slotRevision = ses.slotRevisions[static_cast<std::size_t>(i)];
+        if (!ses.slotTakes[static_cast<std::size_t>(i)].empty()) {
+            sl.takes = ses.slotTakes[static_cast<std::size_t>(i)];
+            hasSavedTakes = true;
+        }
+    }
+    const auto* savedChoices = ses.hitChoices.empty() ? nullptr : &ses.hitChoices;
+    d2::app::prepareLoopTakes(reader, idx, kit, *pat, ses.bpmMilli, ses.bars, ses.macros,
+                              ses.kitSeed, ses.variety, varVer, asmVer, shpVer, &prep, nullptr,
+                              savedChoices, hasSavedTakes);
     const auto loop = d2::app::renderDrumulizeLoop(kit, *pat, catalog.version(), ses.bpmMilli,
                                                    ses.bars, ses.rhythmSeed, ses.rhythmRevision,
-                                                   ses.kitRevision, ses.macros);
+                                                   ses.kitRevision, ses.macros, nullptr,
+                                                   ses.variety, varVer, savedChoices);
     if (!loop.ok) throw d2::core::EngineError(loop.status, loop.reason);
 
     d2::app::BundleExportOptions eopts;
@@ -778,6 +827,11 @@ int cmdResynth(const std::vector<std::string>& args) {
     const auto macros = parseMacrosFromArgs(args);
     const auto asmVer = parseAssemblyOpt(args);
     const auto shpVer = parseShapeOpt(args);
+    const auto varVer = parseVariationOpt(args);
+    const double variety = (varVer == d2::rendering::VariationVersion::OffV0)
+                               ? 0.0
+                               : parseVarietyOpt(args, 0.5);
+    const std::uint64_t seed = parseStrictU64(getOpt(args, "--seed", "42"), "--seed");
 
     const bool multiSource = (srcList.size() > 1);
     int fs = 0;
@@ -808,7 +862,8 @@ int cmdResynth(const std::vector<std::string>& args) {
         }
     }
 
-    const auto res = d2::rendering::renderResynth(targetAnalysis, pool, fs, fidelity, macros);
+    const auto res = d2::rendering::renderResynth(targetAnalysis, pool, fs, fidelity, macros,
+                                                  nullptr, variety, seed);
     const fs::path outDir = utf8ToPath(outStr);
     fs::create_directories(outDir);
     const d2::core::Frame outFrames =
@@ -842,6 +897,9 @@ int cmdResynth(const std::vector<std::string>& args) {
     js << "  \"engineHz\": " << fs << ",\n";
     js << "  \"channels\": " << res.pcm.size() << ",\n";
     js << "  \"fidelity\": " << d2::core::json::number(fidelity) << ",\n";
+    js << "  \"variationVersion\": "
+       << d2::core::json::quote(std::string(d2::rendering::variationVersionString(varVer))) << ",\n";
+    js << "  \"variety\": " << d2::core::json::number(variety) << ",\n";
     js << "  \"eventCount\": " << res.placements.size() << ",\n";
     js << "  \"peak\": " << d2::core::json::number(res.peak) << ",\n";
     js << "  \"assemblyVersion\": "
@@ -854,6 +912,8 @@ int cmdResynth(const std::vector<std::string>& args) {
         const auto& pl = res.placements[i];
         js << "    {\"targetOnsetFrame\": " << pl.targetOnsetFrame
            << ", \"outputOnsetFrame\": " << pl.outputOnsetFrame
+           << ", \"bestCandidateId\": " << d2::core::json::quote(pl.bestCandidateId)
+           << ", \"bestMatchError\": " << d2::core::json::number(pl.bestMatchError)
            << ", \"candidateId\": " << d2::core::json::quote(pl.chosenCandidateId)
            << ", \"planId\": " << d2::core::json::quote(pl.chosenPlanId)
            << ", \"matchError\": " << d2::core::json::number(pl.matchError)

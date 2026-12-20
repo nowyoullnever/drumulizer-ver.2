@@ -35,6 +35,45 @@ struct MacroSettings {
 // Strict fidelity validator (FIX-03): accepts strictly finite [0.0, 1.0]. Never guesses 70 -> 0.70.
 double validateFidelity(double x);
 
+// ---------------- SOUND-P4: Multisample Variation & Velocity Tone ----------------
+inline constexpr std::string_view kVariationOff = "off-v0";
+inline constexpr std::string_view kVariationTakes = "takes-v1";
+
+enum class VariationVersion { OffV0, TakesV1 };
+
+inline std::string_view variationVersionString(VariationVersion v) noexcept {
+    return (v == VariationVersion::OffV0) ? kVariationOff : kVariationTakes;
+}
+
+inline VariationVersion parseVariationVersion(std::string_view s) {
+    if (s == kVariationOff) return VariationVersion::OffV0;
+    if (s == kVariationTakes) return VariationVersion::TakesV1;
+    throw core::EngineError(core::ErrorCode::InputInvalid,
+                            "Unsupported variationVersion: " + std::string(s));
+}
+
+inline double validateVariety(double x) {
+    if (!std::isfinite(x) || x < 0.0 || x > 1.0) {
+        throw core::EngineError(core::ErrorCode::InputInvalid,
+                                "VARIETY must be finite in [0.0, 1.0]");
+    }
+    return x;
+}
+
+// Velocity-to-tone control separated from PCM amplitude (SOUND-P4 §4).
+[[nodiscard]] inline double hitTone(double velocity, double variety) noexcept {
+    constexpr double pivot = 0.65;
+    const double v = std::clamp(velocity, 0.0, 1.0);
+    const double var = std::clamp(variety, 0.0, 1.0);
+    const double span = (v < pivot) ? pivot : (1.0 - pivot);
+    return var * (v - pivot) / span;
+}
+
+// Apply P4.3 velocity-dependent 3-band timbre response (without multiplying overall velocity gain!).
+// Bypasses completely when variety <= 0 or velocity <= 0.
+drum::Channels shapeHitByVelocity(const drum::Channels& pcm, int fs, int leadFrames, int roleIndex,
+                                  double velocity, double variety);
+
 // Relative amplitude correction before attack ramp, band balance and safety limits.
 double envelopeDeltaDb(double source, double target) noexcept;
 
@@ -251,6 +290,8 @@ struct ResynthEventReport {
     std::array<bool, 4> targetBandDecayMeasured{};
     MatchDistance distance;
     double minDb = 0, maxDb = 0;
+    std::string bestCandidateId;
+    double bestMatchError = 0.0;
 };
 
 struct ResynthResult {
@@ -265,7 +306,8 @@ struct ResynthResult {
 // Strictly consumes TargetAnalysis (NO TARGET PCM/path) + SOURCE materials only.
 ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                             std::span<const SourceMaterial> sourcePool, int fs, double fidelity,
-                            const MacroSettings& settings, core::CancelToken* cancel = nullptr);
+                            const MacroSettings& settings, core::CancelToken* cancel = nullptr,
+                            double variety = 0.0, std::uint64_t variationSeed = 42);
 
 // ---------------- KIT Export (EX-01, EX-04, EX-05) ----------------
 struct KitExportItem {

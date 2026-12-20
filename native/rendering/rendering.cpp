@@ -722,9 +722,11 @@ MatchDistance compareEvents(const analysis::TargetEvent &source, const analysis:
 
 ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                             std::span<const SourceMaterial> sourcePool, int fs, double fidelity,
-                            const MacroSettings& settings, core::CancelToken* cancel) {
+                            const MacroSettings& settings, core::CancelToken* cancel,
+                            double variety, std::uint64_t variationSeed) {
     validateMacro(settings);
     fidelity = validateFidelity(fidelity); // FIX-03: strict [0, 1]
+    variety = validateVariety(variety);
 
     ResynthResult res;
     if ((fs != 44100 && fs != 48000) || target.engineHz <= 0 || target.durationFrames <= 0 ||
@@ -827,6 +829,10 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
         return res;
     }
 
+    std::string prevBestId;
+    std::string prevChosenId;
+    std::uint32_t eventOrdinal = 0;
+
     for (const auto& ev : target.events) {
         if (cancel) cancel->throwIfCancelled();
         if (ev.onsetFrame<0 || ev.onsetFrame>=target.durationFrames ||
@@ -837,18 +843,76 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
 
         std::size_t bestIdx = 0;
         double bestErr = std::numeric_limits<double>::infinity();
-        MatchDistance distance;
+        MatchDistance bestDist;
+        std::vector<MatchDistance> allDist(baseShots.size());
         for (size_t i = 0; i < baseShots.size(); ++i) {
             auto d = compareEvents(baseShots[i].shot->renderedFeatures, ev);
+            allDist[i] = d;
             if (d.score < bestErr) {
                 bestErr = d.score;
                 bestIdx = i;
-                distance = d;
+                bestDist = d;
             }
         }
         if (!std::isfinite(bestErr))
             continue;
-        const auto& chosen = baseShots[bestIdx];
+
+        // SOUND-P4 §4 Transfer Variety: only consider close alternatives when the same best candidate
+        // repeats, within tolerance 0.06 * variety * (1 - fidelity). variety==0 or fidelity==1 keeps exact best!
+        std::size_t chosenIdx = bestIdx;
+        MatchDistance distance = bestDist;
+        double chosenErr = bestErr;
+        const std::string& bestCid = baseShots[bestIdx].item->candidateId;
+        const double tol = 0.06 * variety * (1.0 - fidelity);
+
+        if (variety > 1e-9 && fidelity < 1.0 - 1e-9 && tol > 0.0 && !prevBestId.empty() &&
+            bestCid == prevBestId) {
+            const std::string& bestBodyId =
+                baseShots[bestIdx].shot->plan.bodyId.empty() ? bestCid : baseShots[bestIdx].shot->plan.bodyId;
+            std::vector<std::size_t> alts;
+            for (std::size_t i = 0; i < baseShots.size(); ++i) {
+                if (i == bestIdx) continue;
+                if (!std::isfinite(allDist[i].score) || allDist[i].score > bestErr + tol) continue;
+                const std::string& altBodyId = baseShots[i].shot->plan.bodyId.empty()
+                                                   ? baseShots[i].item->candidateId
+                                                   : baseShots[i].shot->plan.bodyId;
+                // Low variety (<= 0.25): same Body surface alternatives only!
+                if (variety <= 0.25 && altBodyId != bestBodyId) continue;
+                // Guard against unrelated timbre jump relative to best candidate
+                const auto selfDist = compareEvents(baseShots[i].shot->renderedFeatures,
+                                                    baseShots[bestIdx].shot->renderedFeatures);
+                if (std::isfinite(selfDist.score) && selfDist.score > 0.14 + 0.22 * variety) continue;
+                alts.push_back(i);
+            }
+            if (!alts.empty()) {
+                // Deterministic hash from (eventOrdinal, bestCandidateId, variationSeed) — NO variety in seed!
+                std::uint64_t keyHash = variationSeed ^ (static_cast<std::uint64_t>(eventOrdinal) * 0x9e3779b97f4a7c15ULL);
+                for (unsigned char ch : bestCid) {
+                    keyHash = (keyHash ^ ch) * 1099511628211ULL;
+                }
+                // Splitmix64
+                keyHash += 0x9e3779b97f4a7c15ULL;
+                keyHash = (keyHash ^ (keyHash >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                keyHash = (keyHash ^ (keyHash >> 27)) * 0x94d049bb133111ebULL;
+                keyHash ^= (keyHash >> 31);
+                const double u = static_cast<double>(keyHash & 0xFFFFFFFFULL) / 4294967296.0;
+                if (u < 0.85 * variety) {
+                    // Prefer an alternative different from the immediate previous pick when > 1 available
+                    std::size_t pickPos = static_cast<std::size_t>((keyHash >> 32) % alts.size());
+                    if (alts.size() > 1 && baseShots[alts[pickPos]].item->candidateId == prevChosenId) {
+                        pickPos = (pickPos + 1) % alts.size();
+                    }
+                    chosenIdx = alts[pickPos];
+                    distance = allDist[chosenIdx];
+                    chosenErr = distance.score;
+                }
+            }
+        }
+        prevBestId = bestCid;
+        prevChosenId = baseShots[chosenIdx].item->candidateId;
+        ++eventOrdinal;
+
+        const auto& chosen = baseShots[chosenIdx];
         const auto &shot = *chosen.shot;
         double minDb = 0, maxDb = 0;
         const auto shaped = shapeByTargetEvent(shot.pcm, fs, shot.leadFrames, ev, fidelity,
@@ -872,8 +936,8 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
         }
 
         res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId,
-                                  chosen.item->planId, bestErr, ev.strength, ev.bandDecayMs,
-                                  ev.bandDecayMeasured, distance, minDb, maxDb});
+                                  chosen.item->planId, chosenErr, ev.strength, ev.bandDecayMs,
+                                  ev.bandDecayMeasured, distance, minDb, maxDb, bestCid, bestErr});
     }
 
     if (res.placements.empty()) {
@@ -1693,6 +1757,85 @@ drum::Channels renderLayerAudition(const PreparedShot& bodyShot, const ShotPlan&
     }
     applyStereoPeakCap(aux, 0.95);
     return aux;
+}
+
+drum::Channels shapeHitByVelocity(const drum::Channels& pcm, int fs, int leadFrames, int roleIndex,
+                                  double velocity, double variety) {
+    if (pcm.empty() || pcm[0].empty() || fs <= 0 || variety <= 1e-9 || velocity <= 0.0) {
+        return pcm; // exact bypass for variety==0 or velocity==0 (SOUND-P4 §4)
+    }
+    const double tone = std::clamp(hitTone(velocity, variety), -1.0, 1.0);
+    if (std::abs(tone) <= 1e-6) {
+        return pcm;
+    }
+
+    const int chs = static_cast<int>(pcm.size());
+    const int n = static_cast<int>(pcm[0].size());
+    const int lead = std::clamp(leadFrames, 0, n);
+
+    // Exact complementary 3-band split: low=LP180(x), mid=LP3500(x)-low, high=x-LP3500(x)
+    const double a180 = 1.0 - std::exp(-2.0 * pi * 180.0 / static_cast<double>(fs));
+    const double a3500 = 1.0 - std::exp(-2.0 * pi * 3500.0 / static_cast<double>(fs));
+
+    // Role sensitivity: Hat/Texture get broader friction response; Kick preserves low end fixed!
+    const double fricRoleScale = (roleIndex == 2 || roleIndex == 3) ? 1.20 : ((roleIndex == 0) ? 0.85 : 1.0);
+    const double atkDb = (tone < 0.0) ? (tone * 2.5) : (tone * 1.5);          // -2.5 .. +1.5 dB
+    const double fricDb = ((tone < 0.0) ? (tone * 4.0) : (tone * 2.0)) * fricRoleScale; // ~ -4 .. +2 dB
+
+    const int atkEnd = static_cast<int>(std::llround(fs * 0.012));   // 12ms
+    const int atkFade = static_cast<int>(std::llround(fs * 0.008));  // smooth 12..20ms release
+    const int tailStart = static_cast<int>(std::llround(fs * 0.025)); // 25ms soft high-decay point
+
+    drum::Channels out = pcm;
+    for (int c = 0; c < chs; ++c) {
+        double lp180 = 0.0;
+        double lp3500 = 0.0;
+        const auto& src = pcm[static_cast<std::size_t>(c)];
+        auto& dst = out[static_cast<std::size_t>(c)];
+
+        for (int i = 0; i < n; ++i) {
+            const double x = src[static_cast<std::size_t>(i)];
+            lp180 += a180 * (x - lp180);
+            lp3500 += a3500 * (x - lp3500);
+            const double low = lp180;
+            const double mid = lp3500 - lp180;
+            const double high = x - lp3500;
+
+            const int rel = i - lead;
+            if (rel < 0) {
+                dst[static_cast<std::size_t>(i)] = x; // preserve pre-roll untouched!
+                continue;
+            }
+
+            double atkWeight = 0.0;
+            if (rel < atkEnd) {
+                atkWeight = 1.0;
+            } else if (rel < atkEnd + atkFade && atkFade > 0) {
+                const double u = static_cast<double>(rel - atkEnd) / static_cast<double>(atkFade);
+                atkWeight = 0.5 + 0.5 * std::cos(pi * u);
+            }
+
+            // Total mid-high attack gain & high friction gain (clamped total high to -5..+3 dB!)
+            const double midGainDb = atkDb * atkWeight * 0.65;
+            double hiGainDb = std::clamp(fricDb + atkDb * atkWeight, -5.0, 3.0);
+
+            // Soft hits (tone < 0) gently close high tail earlier after 25ms
+            double softHiDecay = 1.0;
+            if (tone < 0.0 && rel > tailStart) {
+                const double sec = static_cast<double>(rel - tailStart) / static_cast<double>(fs);
+                const double tau = 0.025 + (1.0 + tone) * 0.14; // shorter tau for softer hit
+                softHiDecay = std::clamp(std::exp(-sec / tau), 0.25, 1.0);
+            }
+
+            // Kick low end strictly fixed; non-kick gets at most subtle +-0.6 dB low warmth
+            const double lowGain = (roleIndex == 0) ? 1.0 : std::pow(10.0, (tone * 0.4) / 20.0);
+            const double midGain = std::pow(10.0, midGainDb / 20.0);
+            const double hiGain = std::pow(10.0, hiGainDb / 20.0) * softHiDecay;
+
+            dst[static_cast<std::size_t>(i)] = low * lowGain + mid * midGain + high * hiGain;
+        }
+    }
+    return out;
 }
 
 } // namespace d2::rendering

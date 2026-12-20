@@ -120,6 +120,9 @@ private:
         rendering::MacroSettings macros;
         double fidelity = 0.70;
         double sensitivity = 50.0;
+        double variety = 0.5;
+        rendering::VariationVersion variationVersion = rendering::VariationVersion::TakesV1;
+        std::vector<app::HitChoice> hitChoices;
         std::uint64_t resultId = 0;
     };
 
@@ -299,6 +302,7 @@ private:
     void requestVariation(bool newRhythm, bool newKit, int singleSlot = -1);
     void requestReplaceSurface(int slotIdx);
     void auditionSlotLayer(int slotIdx, std::optional<rendering::Layer> onlyLayer);
+    void auditionSlotTake(int slotIdx, const std::string& takeId);
     void cancelLatestActiveWork();
     void prepareDragCacheAsync();
     void exportBundleAsync(app::BundleExportOptions opts);
@@ -431,9 +435,12 @@ private:
     rendering::MacroSettings macros_;
     double fidelity_ = 0.70;
     double sensitivity_ = 50.0;
+    double variety_ = 0.5;
     analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
     rendering::AssemblyVersion assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
     rendering::ShapeVersion shapeVersion_ = rendering::ShapeVersion::ShapeV1;
+    rendering::VariationVersion variationVersion_ = rendering::VariationVersion::TakesV1;
+    std::vector<app::HitChoice> lastHitChoices_;
     io::WavFormat exportFormat_ = io::WavFormat::Float32;
     bool detailsOpen_ = false;
     bool suppressCallbacks_ = false;
@@ -548,6 +555,8 @@ private:
     juce::ComboBox barsCombo_;
     juce::Label identityLbl_;
     juce::Slider identityKnob_;
+    juce::Label varietyLbl_;
+    juce::Slider varietyKnob_;
     juce::Label fidelityLbl_;
     juce::Slider fidelityKnob_;
     juce::TextButton detailsToggleBtn_;

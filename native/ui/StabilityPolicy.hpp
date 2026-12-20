@@ -117,6 +117,7 @@ enum class EditParam {
     None,
     Identity,
     Fidelity,
+    Variety,
     Character,
     Punch,
     Decay,

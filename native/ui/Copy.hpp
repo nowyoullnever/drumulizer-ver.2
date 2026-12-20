@@ -229,6 +229,12 @@ enum class Key {
     LayerTail,
     NoSurfaceAlternative,
     PreShape,
+    Variety,
+    VarietyHint,
+    AuditionVariants,
+    TakePrimary,
+    TakeSurface,
+    TakeRelatedBody,
     Count
 };
 struct Copy { Key key; std::string_view ko, en; };
@@ -456,6 +462,12 @@ inline constexpr std::array<Copy, static_cast<std::size_t>(Key::Count)> copy{{
     { Key::LayerTail, "잔향", "Tail" },
     { Key::NoSurfaceAlternative, "교체할 표면 대안이 없습니다.", "No surface alternative available." },
     { Key::PreShape, "변형 전", "Pre-shape" },
+    { Key::Variety, "다양성", "Variety" },
+    { Key::VarietyHint, "같은 악기 안에서 허용할 타격 변화 폭", "Amount of within-instrument hit variation" },
+    { Key::AuditionVariants, "변종 듣기", "Audition Variants" },
+    { Key::TakePrimary, "대표", "Primary" },
+    { Key::TakeSurface, "표면", "Surface" },
+    { Key::TakeRelatedBody, "유사 몸통", "Related Body" },
 }};
 constexpr std::string_view tr(Locale lang, Key k) {
     auto i = static_cast<std::size_t>(k);

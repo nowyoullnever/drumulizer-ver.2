@@ -21,6 +21,62 @@ inline constexpr int kKitSlotCount = 4;
 // Sanitize a filename component for Windows safety (EXP-05: reserved names, forbidden chars, trailing dots/spaces).
 std::string sanitizeWindowsFileName(const std::string& raw);
 
+// ---------------- SOUND-P4: Multisample Takes & Hit Choices ----------------
+enum class TakeKind { Primary, Surface, RelatedBody };
+
+inline std::string_view takeKindName(TakeKind k) noexcept {
+    switch (k) {
+    case TakeKind::Primary: return "primary";
+    case TakeKind::Surface: return "surface";
+    case TakeKind::RelatedBody: return "related_body";
+    }
+    return "primary";
+}
+
+inline TakeKind parseTakeKind(std::string_view s) {
+    if (s == "primary") return TakeKind::Primary;
+    if (s == "surface") return TakeKind::Surface;
+    if (s == "related_body") return TakeKind::RelatedBody;
+    throw core::EngineError(core::ErrorCode::InputInvalid,
+                            "Unsupported takeKind: " + std::string(s));
+}
+
+struct Take {
+    std::string id;
+    TakeKind kind = TakeKind::Primary;
+    rendering::ShotPlan plan;
+    std::array<std::optional<rendering::LayerPick>, 4> fallbacks{};
+    std::shared_ptr<const rendering::PreparedShot> shot;
+    double distance = 0.0;
+};
+
+struct HitChoice {
+    core::Frame anchorFrame = 0;
+    rhythm::SlotRole role = rhythm::SlotRole::Kick;
+    std::uint32_t roleOrdinal = 0;
+    std::string takeId;
+    double velocity = 0.0;
+    double toneAmount = 0.0;
+};
+
+struct VariationConfig {
+    std::array<int, kKitSlotCount> maxTakes{4, 6, 8, 8}; // Kick 4, Snare 6, Hat 8, Texture 8
+    int maxPlanMultiplier = 3;
+    double maxAffinityDrop = 0.15;
+    double bodyDistBase = 0.12;
+    double bodyDistSlope = 0.24;
+    double bodyUnlockVariety = 0.25;
+    double altProbScale = 0.85;
+    double relatedCondWeight = 0.60;
+    double minVarVarietyThreshold = 0.50;
+    int minVarHitThreshold = 4;
+    double wBand = 0.40;
+    double wEarly = 0.20;
+    double wDecay = 0.20;
+    double wFlatness = 0.10;
+    double wPeriodicity = 0.10;
+};
+
 struct KitSlot {
     rhythm::SlotRole role = rhythm::SlotRole::Kick;
     std::string candidateId;
@@ -28,12 +84,16 @@ struct KitSlot {
     bool bodyLocked = false;
     bool filled = false;
     std::uint64_t surfaceRevision = 0;
+    std::uint64_t slotRevision = 0; // local per-slot revision (SOUND-P4 §3)
     rendering::ShotPlan plan;
     std::shared_ptr<const rendering::PreparedShot> shot;
+    std::vector<Take> takes; // takes[0] is always Primary
 };
 
 struct ActiveKit {
     std::string sourceFingerprint;
+    core::Frame firstSourceFrame = 0;
+    core::Frame endSourceFrame = 0;
     int sampleRate = 48000;
     int channels = 2;
     std::array<KitSlot, kKitSlotCount> slots{};
@@ -41,10 +101,11 @@ struct ActiveKit {
     int filledCount = 0;
 };
 
-// Recompute canonical kit fingerprint from active slot candidate IDs + settings hash.
+// Recompute canonical kit fingerprint from active slot candidate IDs, takes, and settings hash.
 std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSettings& macros);
 
 // Build initial deterministic 4-role ActiveKit from SourceIndex + cached/fresh STN parts.
+// `preserveExisting`: internal re-render mode (preserves current primary/takes without marking kitLocked).
 ActiveKit buildActiveKit(
     const io::SourceReader &reader, const analysis::SourceIndex &idx,
     const rendering::MacroSettings &macros, std::uint64_t kitSeed, std::uint64_t kitRevision,
@@ -55,7 +116,22 @@ ActiveKit buildActiveKit(
     rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
     const std::array<bool, kKitSlotCount> &bodyLocks = {},
     const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans = {},
-    rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
+    rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+    bool preserveExisting = false);
+
+// Plan and lazily prepare ONLY the unique takes actually selected by `pattern` for the current `variety` (SOUND-P4 §2 & §5).
+// Variety == 0 performs 0 extra shot preparations.
+void prepareLoopTakes(
+    const io::SourceReader& reader, const analysis::SourceIndex& idx, ActiveKit& kit,
+    const rhythm::RhythmPattern& pattern, int bpmMilli, int bars,
+    const rendering::MacroSettings& macros, std::uint64_t kitSeed, double variety,
+    rendering::VariationVersion variation = rendering::VariationVersion::TakesV1,
+    rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
+    rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+    PreparationService* service = nullptr, core::CancelToken* cancel = nullptr,
+    const std::vector<HitChoice>* preserveChoices = nullptr,
+    bool keepExistingTakePlans = false,
+    const VariationConfig& cfg = {});
 
 // Replace a single unlocked slot with another valid candidate (RND-04).
 // If bodyLocked (and not full-locked), delegates to replaceSlotSurface (SOUND-P2 §4).
@@ -104,17 +180,22 @@ struct LoopRenderResult {
     core::Frame outputFrames = 0;
     double peak = 0.0;
     double commonGain = 1.0;
+    std::string variationVersion{rendering::kVariationTakes};
+    double variety = 0.5;
+    std::vector<HitChoice> hitChoices;
     LoopRenderTimings timings;
 };
 
-// Sample-accurate circular DRUMULIZE loop renderer (NOR-01..07, TIM-01..03, EXP-03).
-// Reuses the exact PreparedShot PCMs inside `kit`.
-LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmPattern& pattern,
-                                     const std::string& catalogVersion, int bpmMilli, int bars,
-                                     std::uint64_t seed, std::uint64_t rhythmRevision,
-                                     std::uint64_t kitRevision,
-                                     const rendering::MacroSettings& macros,
-                                     core::CancelToken* cancel = nullptr);
+// Sample-accurate circular DRUMULIZE loop renderer (NOR-01..07, TIM-01..03, EXP-03, SOUND-P4).
+// Reuses the exact PreparedShot PCMs inside `kit` (primary and lazily prepared takes).
+LoopRenderResult renderDrumulizeLoop(
+    const ActiveKit& kit, const rhythm::RhythmPattern& pattern, const std::string& catalogVersion,
+    int bpmMilli, int bars, std::uint64_t seed, std::uint64_t rhythmRevision,
+    std::uint64_t kitRevision, const rendering::MacroSettings& macros,
+    core::CancelToken* cancel = nullptr, double variety = 0.0,
+    rendering::VariationVersion variation = rendering::VariationVersion::TakesV1,
+    const std::vector<HitChoice>* preserveChoices = nullptr,
+    const VariationConfig& cfg = {});
 
 struct SessionFileState {
     int schemaVersion = 2;
@@ -154,6 +235,12 @@ struct SessionFileState {
     std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> slotPlans{};
     // SOUND-P3 session persistence (missing on load -> off-v0; unknown -> InputInvalid).
     std::string shapeVersion{rendering::kShapeV1};
+    // SOUND-P4 session persistence (missing on load -> off-v0 & 0.0; unknown -> InputInvalid).
+    std::string variationVersion{rendering::kVariationTakes};
+    double variety = 0.5;
+    std::array<std::uint64_t, kKitSlotCount> slotRevisions{};
+    std::array<std::vector<Take>, kKitSlotCount> slotTakes{};
+    std::vector<HitChoice> hitChoices;
 };
 
 // Save/load reproducible session JSON (SES-05, CLI-05). 64-bit seeds saved as decimal strings.
@@ -178,6 +265,7 @@ struct BundleExportResult {
     std::filesystem::path midiPath;
     std::vector<std::filesystem::path> stemPaths;
     std::vector<std::filesystem::path> kitWavPaths;
+    std::vector<std::filesystem::path> variantWavPaths;
     std::vector<std::string> omittedReasons;
     std::string errorMessage;
 };
