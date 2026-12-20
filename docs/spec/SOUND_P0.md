@@ -2,7 +2,7 @@
 
 [사운드 로드맵](SOUND_ROADMAP.md) · [제품 계약](DRUMULIZER_REQUIREMENTS.md) · 기준 [64ced72](https://github.com/nowyoullnever/drumulizer-ver.2/commit/64ced72f607984197fb48166a67fd08d762a1eac) · 2026-12-20
 
-**상태 — 구현 대기.** 아래는 Codex가 실제 C++20 제품 경로에 적용할 작업 지시다. 현재 단계의 산출물은 구현, 회귀 테스트, 측정 기록이다. 이 명세의 수치 예제와 목표는 실측 결과가 아니다.
+**상태 — 구현 반영 · [검증 결과 및 미측정 항목](../reports/SOUND_P0_RESULTS.md).** 아래는 Codex가 실제 C++20 제품 경로에 적용할 작업 지시다. 현재 단계의 산출물은 구현, 회귀 테스트, 측정 기록이다. 이 명세의 수치 예제와 목표는 실측 결과가 아니다.
 
 ## 1. 작업 범위
 
