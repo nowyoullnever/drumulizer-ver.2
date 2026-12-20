@@ -331,7 +331,7 @@ inline constexpr std::array<Copy, static_cast<std::size_t>(Key::Count)> copy{{
     { Key::Start, "시작", "Start" },
     { Key::End, "끝", "End" },
     { Key::SourceRange, "원본은 0.05초부터 600초까지 선택하세요.", "Select 0.05 to 600 seconds of source audio." },
-    { Key::TargetRange, "드럼 루프는 0.1초부터 30초까지 선택하세요.", "Select 0.1 to 30 seconds of target audio." },
+    { Key::TargetRange, "드럼 루프는 0.1초부터 180초(3분)까지 선택하세요.", "Select 0.1 to 180 seconds (3 min) of target audio." },
     { Key::LoadingSource, "원본 분석 중", "Analyzing source" },
     { Key::LoadingTarget, "드럼 루프 분석 중", "Analyzing target" },
     { Key::Rendering, "소리 만드는 중", "Rendering" },

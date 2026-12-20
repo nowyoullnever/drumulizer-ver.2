@@ -46,7 +46,7 @@ RangeDecision decideRange(Role role, Frame fs, Frame total, Frame first, Frame e
     const Frame n = end - first;
     const Frame minMs = (role == Role::Source) ? 50 : 100;
     const Frame minFrames = (fs * minMs + 999) / 1000;
-    const Frame maxSeconds = (role == Role::Source) ? 600 : 30;
+    const Frame maxSeconds = (role == Role::Source) ? 600 : 180;
     if (n < minFrames) return RangeDecision::TooShort;
     if (n > fs * maxSeconds) return RangeDecision::SelectRange;
     return RangeDecision::Ready;

@@ -24,11 +24,11 @@ public:
     static constexpr std::size_t kQueueCap = 8; // > kPoolSize so SpscQueue never saturates artificially
     static constexpr std::size_t kPreviewPoolSize = 4;
     static constexpr std::size_t kPreviewQueueCap = 8;
-    // Default idle allocation sized for 48kHz 33s; free slots grow on-demand up to 96kHz 33s non-RT.
+    // Default idle allocation sized for 48kHz 33s; free slots grow on-demand up to 96kHz 185s non-RT (supports 3m Resynth).
     static constexpr std::size_t kDefaultLoopFrames = 48000u * 33u;
-    static constexpr std::size_t kMaxLoopFrames = 96000u * 33u; // 3,168,000 frames (>= 32s @ 96kHz)
+    static constexpr std::size_t kMaxLoopFrames = 96000u * 185u; // 17,760,000 frames (>= 180s @ 96kHz)
     static constexpr std::size_t kDefaultPreviewFrames = 48000u * 10u;
-    static constexpr std::size_t kMaxPreviewFrames = 96000u * 32u; // supports 30s range preview @ 96kHz
+    static constexpr std::size_t kMaxPreviewFrames = 96000u * 185u; // supports up to 3m range preview @ 96kHz
 
     struct LoopSlot {
         std::vector<float> left;

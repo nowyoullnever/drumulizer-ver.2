@@ -258,10 +258,10 @@ void testPoliciesAndHistory() {
                d2::core::RangeDecision::Ready, "Source 0.05s ready");
     expect(d2::core::decideRange(d2::core::Role::Source, 48000, 48000 * 700, 0, 2399) ==
                d2::core::RangeDecision::TooShort, "Source 0.05s - 1 frame too short");
-    expect(d2::core::decideRange(d2::core::Role::Target, 48000, 48000 * 40, 0, 48000 * 30) ==
-               d2::core::RangeDecision::Ready, "Target 30s ready");
-    expect(d2::core::decideRange(d2::core::Role::Target, 48000, 48000 * 40, 0, 48000 * 30 + 1) ==
-               d2::core::RangeDecision::SelectRange, "Target 30s + 1 frame requires trim");
+    expect(d2::core::decideRange(d2::core::Role::Target, 48000, 48000 * 200, 0, 48000 * 180) ==
+               d2::core::RangeDecision::Ready, "Target 180s ready");
+    expect(d2::core::decideRange(d2::core::Role::Target, 48000, 48000 * 200, 0, 48000 * 180 + 1) ==
+               d2::core::RangeDecision::SelectRange, "Target 180s + 1 frame requires trim");
 }
 
 } // namespace

@@ -1469,7 +1469,7 @@ void MainComponent::refreshLanguage() {
     sourceDrop_.setContent(textFor(K::DropSource), textFor(K::Source),
                            u8("WAV / MP3 / FLAC  \xc2\xb7  max 600s"), false);
     targetDrop_.setContent(textFor(K::DropTarget), textFor(K::Target),
-                           u8("WAV / MP3 / FLAC  \xc2\xb7  max 30s"), true);
+                           u8("WAV / MP3 / FLAC  \xc2\xb7  max 180s (3m)"), true);
     if (!sourceDisplayName_.empty()) {
         sourceRow_.setData(textFor(K::Source), u8(sourceDisplayName_), u8(sourcePath_),
                            textFor(K::Change), textFor(K::Listen), false, textFor(K::More));
@@ -2609,7 +2609,7 @@ void MainComponent::showRangeTrimOverlay(const std::filesystem::path& path, core
     pendingRangeFromExisting_ = fromExisting;
 
     const double totalSec = static_cast<double>(pendingRangeTotal_) / pendingRangeHz_;
-    const double maxSec = (role == core::Role::Source) ? 600.0 : 30.0;
+    const double maxSec = (role == core::Role::Source) ? 600.0 : 180.0;
     const core::Frame defEnd = (initialEnd > 0)
                                    ? std::min(pendingRangeTotal_, initialEnd)
                                    : std::min(pendingRangeTotal_,
