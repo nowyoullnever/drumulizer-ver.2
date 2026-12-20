@@ -2,7 +2,7 @@
 
 2026-12-20 · 설계 기준 [64ced72](https://github.com/nowyoullnever/drumulizer-ver.2/commit/64ced72f607984197fb48166a67fd08d762a1eac) · **계획 단계**
 
-> 현재 구현 대상은 [SOUND-P3](SOUND_P3.md)다. [P2 조립 기능](SOUND_P2.md)은 [5687157](https://github.com/nowyoullnever/drumulizer-ver.2/commit/56871574d936c696774aa3cd8684ef96ee77ed20)에 반영됐다. P2·P3의 완료 확인은 각 명세 6절을 따른다. SOUND-P0~P8은 [기존 제품 명세](DRUMULIZER_REQUIREMENTS.md)의 개발 단계 및 UI 안정화 단계와 별도로 관리한다.
+> 현재 구현 대상은 [SOUND-P4](SOUND_P4.md)다. [P3 음색 변형](SOUND_P3.md)은 [66009c3](https://github.com/nowyoullnever/drumulizer-ver.2/commit/66009c3516f1383ea68d4169152e83aab044cbd0)에 반영됐다. P2~P4의 완료 확인은 각 명세 6절을 따른다. SOUND-P0~P8은 [기존 제품 명세](DRUMULIZER_REQUIREMENTS.md)의 개발 단계 및 UI 안정화 단계와 별도로 관리한다.
 
 ## 제품 목표
 
@@ -33,7 +33,7 @@
 - [ ] **SOUND-P3 · 시간과 주파수 형태 변형** — [상세 구현 계약](SOUND_P3.md)
   - 지각 대역별 에너지 지도를 구성한다. 원본으로 구동하는 저역 공진 및 리샘플링과 중고역 시간 압축·대역별 감쇠를 분리한다. 어택은 독립 경로로 보존한다.
   - 대역별 시간 이동과 감쇠를 측정한다. 중립 설정 복원, 모노 합산, 저역 안정성, 유한한 잔향, 클릭 여부를 확인한다.
-- [ ] **SOUND-P4 · 같은 악기의 다양한 타격**
+- [ ] **SOUND-P4 · 같은 악기의 다양한 타격** — [상세 구현 계약](SOUND_P4.md)
   - 같은 몸통에 다른 어택·마찰음을 붙이고, 충분히 비슷한 다른 몸통도 후보로 둔다. 기존 타격의 강도에 따라 음색과 감쇠가 달라지게 한다. Variety는 변종 허용 폭을 조절한다.
   - 초기 실험 수량은 Kick 4, Snare 6, Hat 8, Texture 8이다. 재료가 부족할 때 복제본으로 수를 채우지 않는다. Variety 0의 고정성, 잠금, 저장·복원, 변종 간 구별과 같은 악기로 느껴지는지를 검증한다.
 - [ ] **SOUND-P5 · 원곡 안에서 음색 전이와 부족한 성분 보완**
@@ -62,4 +62,4 @@
 | Unfiltered Audio SILO | 동결·확산·공간 이동 | P6 |
 | Sonic Charge Synplant 2 | 국소 파라미터 탐색, 비선형 처리 | P7 |
 
-[P2](SOUND_P2.md#6-완료와-확인-범위)와 [P3](SOUND_P3.md#6-최소-확인)는 각각 명세 6절의 간단한 확인만 진행한다. 그 외 단계에서는 같은 입력 구간·설정·음량에서 이전 버전과 비교한다. 비음악적 시험 신호로 자동 검사하고, 제공된 보컬 중심 믹스·피아노·스트링·환경음·기존 드럼 녹음으로 청취한다. 원본 인식도, 타격감, 같은 악기라는 느낌, 변종의 차이, FL Studio 사용성, 결함을 각각 기록한다. 청취하지 않은 항목은 `NOT_LISTENED`로 남긴다. 비교 결과는 `docs/reports/SOUND_P<n>_RESULTS.md`에 기록한다.
+[P2](SOUND_P2.md#6-완료와-확인-범위), [P3](SOUND_P3.md#6-최소-확인), [P4](SOUND_P4.md#6-최소-확인)는 각각 명세 6절의 간단한 확인만 진행한다. 그 외 단계에서는 같은 입력 구간·설정·음량에서 이전 버전과 비교한다. 비음악적 시험 신호로 자동 검사하고, 제공된 보컬 중심 믹스·피아노·스트링·환경음·기존 드럼 녹음으로 청취한다. 원본 인식도, 타격감, 같은 악기라는 느낌, 변종의 차이, FL Studio 사용성, 결함을 각각 기록한다. 청취하지 않은 항목은 `NOT_LISTENED`로 남긴다. 비교 결과는 `docs/reports/SOUND_P<n>_RESULTS.md`에 기록한다.

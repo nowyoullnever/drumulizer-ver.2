@@ -4,7 +4,7 @@
 
 ## 사운드 엔진 개발 계획
 
-현재 개발 단계는 [SOUND-P3 · 타격의 시간과 주파수 형태 변형](docs/spec/SOUND_P3.md)입니다. [P2 조립 명세](docs/spec/SOUND_P2.md), [전체 로드맵](docs/spec/SOUND_ROADMAP.md), [P1 재료 탐색 구현 결과](docs/reports/SOUND_P1_RESULTS.md), [P0 구현 결과](docs/reports/SOUND_P0_RESULTS.md)를 함께 확인할 수 있습니다.
+현재 개발 단계는 [SOUND-P4 · 같은 악기의 다양한 타격](docs/spec/SOUND_P4.md)입니다. [전체 로드맵](docs/spec/SOUND_ROADMAP.md), [P3 음색 변형](docs/spec/SOUND_P3.md), [P2 조립 명세](docs/spec/SOUND_P2.md), [P1 구현 결과](docs/reports/SOUND_P1_RESULTS.md), [P0 구현 결과](docs/reports/SOUND_P0_RESULTS.md)를 함께 확인할 수 있습니다.
 
 ## 원칙
 
