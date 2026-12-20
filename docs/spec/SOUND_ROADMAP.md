@@ -2,7 +2,7 @@
 
 2026-12-20 · 설계 기준 [64ced72](https://github.com/nowyoullnever/drumulizer-ver.2/commit/64ced72f607984197fb48166a67fd08d762a1eac) · **계획 단계**
 
-> 현재 구현 대상은 [SOUND-P4](SOUND_P4.md)다. [P3 음색 변형](SOUND_P3.md)은 [66009c3](https://github.com/nowyoullnever/drumulizer-ver.2/commit/66009c3516f1383ea68d4169152e83aab044cbd0)에 반영됐다. P2~P4의 완료 확인은 각 명세 6절을 따른다. SOUND-P0~P8은 [기존 제품 명세](DRUMULIZER_REQUIREMENTS.md)의 개발 단계 및 UI 안정화 단계와 별도로 관리한다.
+> 현재 구현 대상은 [SOUND-P5](SOUND_P5.md)다. [P4 변종과 강도별 음색](SOUND_P4.md)은 [cbcdbde](https://github.com/nowyoullnever/drumulizer-ver.2/commit/cbcdbde51c35d6425ff68db4cea03c8d524e6328)에 반영됐다. P2~P5의 완료 확인은 각 명세 6절을 따른다. SOUND-P0~P8은 [기존 제품 명세](DRUMULIZER_REQUIREMENTS.md)의 개발 단계 및 UI 안정화 단계와 별도로 관리한다.
 
 ## 제품 목표
 
@@ -36,7 +36,7 @@
 - [ ] **SOUND-P4 · 같은 악기의 다양한 타격** — [상세 구현 계약](SOUND_P4.md)
   - 같은 몸통에 다른 어택·마찰음을 붙이고, 충분히 비슷한 다른 몸통도 후보로 둔다. 기존 타격의 강도에 따라 음색과 감쇠가 달라지게 한다. Variety는 변종 허용 폭을 조절한다.
   - 초기 실험 수량은 Kick 4, Snare 6, Hat 8, Texture 8이다. 재료가 부족할 때 복제본으로 수를 채우지 않는다. Variety 0의 고정성, 잠금, 저장·복원, 변종 간 구별과 같은 악기로 느껴지는지를 검증한다.
-- [ ] **SOUND-P5 · 원곡 안에서 음색 전이와 부족한 성분 보완**
+- [ ] **SOUND-P5 · 원곡 안에서 음색 전이와 부족한 성분 보완** — [상세 구현 계약](SOUND_P5.md)
   - 다른 SOURCE 구간의 평활화한 스펙트럼 외피를 일부 전이한다. 시간·대역별 목표와 현재 에너지의 양의 차이를 구하고, 부족한 부분을 채울 원본 재료만 검색한다. 공통 음색을 키트 전체에 약하게 공유하는 실험을 한다.
   - 동일 외피에서 변화가 없고, 서로 겹치지 않는 대역에서 무음·과증폭 문제가 없는지 검사한다. 기여 구간과 잔여 오차를 남긴다.
 - [ ] **SOUND-P6 · 입자와 공간 질감**
@@ -62,4 +62,4 @@
 | Unfiltered Audio SILO | 동결·확산·공간 이동 | P6 |
 | Sonic Charge Synplant 2 | 국소 파라미터 탐색, 비선형 처리 | P7 |
 
-[P2](SOUND_P2.md#6-완료와-확인-범위), [P3](SOUND_P3.md#6-최소-확인), [P4](SOUND_P4.md#6-최소-확인)는 각각 명세 6절의 간단한 확인만 진행한다. 그 외 단계에서는 같은 입력 구간·설정·음량에서 이전 버전과 비교한다. 비음악적 시험 신호로 자동 검사하고, 제공된 보컬 중심 믹스·피아노·스트링·환경음·기존 드럼 녹음으로 청취한다. 원본 인식도, 타격감, 같은 악기라는 느낌, 변종의 차이, FL Studio 사용성, 결함을 각각 기록한다. 청취하지 않은 항목은 `NOT_LISTENED`로 남긴다. 비교 결과는 `docs/reports/SOUND_P<n>_RESULTS.md`에 기록한다.
+[P2](SOUND_P2.md#6-완료와-확인-범위), [P3](SOUND_P3.md#6-최소-확인), [P4](SOUND_P4.md#6-최소-확인), [P5](SOUND_P5.md#6-최소-확인)는 각각 명세 6절의 간단한 확인만 진행한다. 그 외 단계에서는 같은 입력 구간·설정·음량에서 이전 버전과 비교한다. 비음악적 시험 신호로 자동 검사하고, 제공된 보컬 중심 믹스·피아노·스트링·환경음·기존 드럼 녹음으로 청취한다. 원본 인식도, 타격감, 같은 악기라는 느낌, 변종의 차이, FL Studio 사용성, 결함을 각각 기록한다. 청취하지 않은 항목은 `NOT_LISTENED`로 남긴다. 비교 결과는 `docs/reports/SOUND_P<n>_RESULTS.md`에 기록한다.
