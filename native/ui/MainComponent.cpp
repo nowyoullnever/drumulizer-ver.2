@@ -2286,11 +2286,12 @@ void MainComponent::showKitSlotMenu(int slotIdx) {
     if (slotCopy.filled && slotCopy.shot) {
         juce::PopupMenu aud;
         aud.setLookAndFeel(&look_);
+        const auto preTag = " (" + textFor(v1::Key::PreShape) + ")";
         aud.addItem(100, textFor(v1::Key::LayerAll));
-        aud.addItem(101, textFor(v1::Key::LayerBody));
-        if (slotCopy.plan.layers[1].has_value()) aud.addItem(102, textFor(v1::Key::LayerAttack));
-        if (slotCopy.plan.layers[2].has_value()) aud.addItem(103, textFor(v1::Key::LayerTexture));
-        if (slotCopy.plan.layers[3].has_value()) aud.addItem(104, textFor(v1::Key::LayerTail));
+        aud.addItem(101, textFor(v1::Key::LayerBody) + preTag);
+        if (slotCopy.plan.layers[1].has_value()) aud.addItem(102, textFor(v1::Key::LayerAttack) + preTag);
+        if (slotCopy.plan.layers[2].has_value()) aud.addItem(103, textFor(v1::Key::LayerTexture) + preTag);
+        if (slotCopy.plan.layers[3].has_value()) aud.addItem(104, textFor(v1::Key::LayerTail) + preTag);
         m.addSeparator();
         m.addSubMenu(textFor(v1::Key::AuditionLayers), aud);
     }
@@ -2751,6 +2752,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
     const auto bpmMilli = bpmMilli_;
     const auto rId = rhythmId_;
     const auto asmVer = assemblyVersion_;
+    const auto shpVer = shapeVersion_;
     const auto bLocks = bodyLocks_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
@@ -2836,6 +2838,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                     }
                     safe->sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
                     safe->assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
+                    safe->shapeVersion_ = rendering::ShapeVersion::ShapeV1;
                     safe->bodyLocks_ = {};
                     ++safe->sourceRev_;
                     ++safe->kitVersion_;
@@ -3092,6 +3095,7 @@ void MainComponent::requestReselectSensitivity() {
     const auto sLocks = slotLocks_;
     const auto bLocks = bodyLocks_;
     const auto asmVer = assemblyVersion_;
+    const auto shpVer = shapeVersion_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
     const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
@@ -3104,7 +3108,7 @@ void MainComponent::requestReselectSensitivity() {
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, busyTok, sr, ta, prevKit, iopts, mySerial,
                          myToken, mode, macros, fid, bpmMilli, bars, rSeed, rRev, kSeed, kRev, rId,
-                         kLocked, sLocks, bLocks, asmVer, catCopy, catOk, devHz] {
+                         kLocked, sLocks, bLocks, asmVer, shpVer, catCopy, catOk, devHz] {
         try {
             if (!safe || safe->shuttingDown_.load()) return;
             auto idx = prep->scan(*sr, iopts, cancel.get());
@@ -3119,7 +3123,7 @@ void MainComponent::requestReselectSensitivity() {
                 forcedIds.push_back((kLocked || sLocks[static_cast<std::size_t>(i)]) ? sl.candidateId : "");
             }
             auto kit = app::buildActiveKit(*sr, *idx, macros, kSeed, kRev, &prevKit, kLocked, sLocks,
-                                           forcedIds, cancel.get(), prep.get(), asmVer, bLocks);
+                                           forcedIds, cancel.get(), prep.get(), asmVer, bLocks, {}, shpVer);
             cancel->throwIfCancelled();
 
             if (mode == core::Mode::Drumulize) {
@@ -3167,7 +3171,7 @@ void MainComponent::requestReselectSensitivity() {
                 const int fs = sr->info().engineHz;
                 std::vector<rendering::SourceMaterial> pool;
                 for (const auto& c : idx->candidates) {
-                    pool.push_back(prep->material(*sr, *idx, c, macros, cancel.get(), asmVer));
+                    pool.push_back(prep->material(*sr, *idx, c, macros, cancel.get(), asmVer, shpVer));
                 }
                 auto rs = std::make_shared<rendering::ResynthResult>(
                     rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get()));
@@ -3267,6 +3271,7 @@ void MainComponent::requestReplaceSurface(int slotIdx) {
     const auto bars = bars_;
     const auto bpmMilli = bpmMilli_;
     const auto macros = macros_;
+    const auto shpVer = shapeVersion_;
     const auto catCopy = catalog_;
     const bool waitBoundary = (swapMode_ == stable::SwapMode::LoopEnd) &&
                               player_.isPlaying() && player_.isLooping();
@@ -3289,8 +3294,8 @@ void MainComponent::requestReplaceSurface(int slotIdx) {
 
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, undoSnap, mySerial, myToken, waitBoundary,
-                         slotIdx, rId, rSeed, rRev, kSeed, kRev, bars, bpmMilli, macros, catCopy, devHz,
-                         sr, si, prevKit, busyTok] {
+                         slotIdx, rId, rSeed, rRev, kSeed, kRev, bars, bpmMilli, macros, shpVer,
+                         catCopy, devHz, sr, si, prevKit, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load()) return;
             app::ActiveKit nextKit = prevKit;
@@ -3298,7 +3303,7 @@ void MainComponent::requestReplaceSurface(int slotIdx) {
             std::string reason;
             if (!app::replaceSlotSurface(*sr, *si, macros, kSeed,
                                          static_cast<rhythm::SlotRole>(slotIdx), nextKit, code, reason,
-                                         prep.get(), cancel.get())) {
+                                         prep.get(), cancel.get(), shpVer)) {
                 throw core::EngineError(code, reason);
             }
             const auto* pat = catCopy.findById(rId);
@@ -3382,12 +3387,13 @@ void MainComponent::auditionSlotLayer(int slotIdx, std::optional<rendering::Laye
     }
     const auto plan = slotCopy.plan;
     const auto macros = macros_;
+    const auto shpVer = shapeVersion_;
     const int srHz = slotCopy.shot->sampleRate;
     const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
     juce::Component::SafePointer<MainComponent> safe(this);
-    auxWorker_->post([safe, prep = preparation_, sr, si, plan, onlyLayer, macros, srHz, devHz] {
+    auxWorker_->post([safe, prep = preparation_, sr, si, plan, onlyLayer, macros, shpVer, srHz, devHz] {
         try {
-            const auto pcm = prep->auditionLayer(*sr, *si, plan, onlyLayer, macros, nullptr);
+            const auto pcm = prep->auditionLayer(*sr, *si, plan, onlyLayer, macros, nullptr, shpVer);
             if (pcm.empty() || pcm[0].empty()) return;
             auto conv = std::make_shared<stable::DeviceStereoBuffer>(
                 stable::resampleStereoForDevice(pcm, srHz, devHz,
@@ -3432,6 +3438,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     const auto kRev = kitRev_;
     const auto rId = rhythmId_;
     const auto asmVer = assemblyVersion_;
+    const auto shpVer = shapeVersion_;
     const auto bLocks = bodyLocks_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
@@ -3459,7 +3466,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, mySerial, myToken, sig, isPreview,
                          waitBoundary, mode, macros, fid, bpmMilli, bars, rSeed, rRev, kSeed, kRev, rId,
-                         asmVer, bLocks, catCopy, catOk, devHz, sr, si, ta, prevKit, busyTok] {
+                         asmVer, shpVer, bLocks, catCopy, catOk, devHz, sr, si, ta, prevKit, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load())
                 return;
@@ -3478,7 +3485,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                     forcedIds.push_back(sl.candidateId);
                 // Preserve selected Body + Surface plans across macro edits (SOUND-P2 §4)!
                 auto kit = app::buildActiveKit(*sr, *si, macros, kSeed, kRev, &prevKit, true, {},
-                                               forcedIds, cancel.get(), prep.get(), asmVer, bLocks);
+                                               forcedIds, cancel.get(), prep.get(), asmVer, bLocks, {}, shpVer);
                 auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, cancel.get()));
                 cancel->throwIfCancelled();
@@ -3547,7 +3554,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                 std::vector<rendering::SourceMaterial> pool;
                 for (const auto& c : si->candidates) {
                     cancel->throwIfCancelled();
-                    pool.push_back(prep->material(*sr, *si, c, macros, cancel.get(), asmVer));
+                    pool.push_back(prep->material(*sr, *si, c, macros, cancel.get(), asmVer, shpVer));
                 }
                 auto rs = std::make_shared<rendering::ResynthResult>(
                     rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get()));
@@ -3682,6 +3689,7 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     const auto slotLocks = slotLocks_;
     const auto bodyLocks = bodyLocks_;
     const auto asmVer = assemblyVersion_;
+    const auto shpVer = shapeVersion_;
     const auto catCopy = catalog_;
     const auto myToken = currentToken();
     const bool waitBoundary = (swapMode_ == stable::SwapMode::LoopEnd) &&
@@ -3706,8 +3714,8 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, undoSnap, mySerial, myToken, waitBoundary,
                          doRhythm, doKit, doSlot, singleSlot, prevRhythmId, rSeed, nextRRev, kSeed,
-                         nextKRev, bars, bpmMilli, macros, slotLocks, bodyLocks, asmVer, catCopy, devHz,
-                         sr, si, prevKit, busyTok] {
+                         nextKRev, bars, bpmMilli, macros, slotLocks, bodyLocks, asmVer, shpVer, catCopy,
+                         devHz, sr, si, prevKit, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load())
                 return;
@@ -3731,12 +3739,13 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
                     bodyLocks[static_cast<std::size_t>(singleSlot)];
                 if (!app::replaceSingleKitSlot(*sr, *si, macros, kSeed, nextKRev,
                                                static_cast<rhythm::SlotRole>(singleSlot), nextKit, code,
-                                               reason, prep.get(), cancel.get(), asmVer)) {
+                                               reason, prep.get(), cancel.get(), asmVer, shpVer)) {
                     throw core::EngineError(code, reason);
                 }
             } else if (doKit) {
                 nextKit = app::buildActiveKit(*sr, *si, macros, kSeed, nextKRev, &prevKit, false,
-                                              slotLocks, {}, cancel.get(), prep.get(), asmVer, bodyLocks);
+                                              slotLocks, {}, cancel.get(), prep.get(), asmVer, bodyLocks,
+                                              {}, shpVer);
             }
 
             const auto* pat = catCopy.findById(nextRhythmId);
@@ -4408,6 +4417,7 @@ void MainComponent::saveSessionDialog(bool saveAs, std::function<void()> afterSa
             s.exportFormat = (exportFormat_ == io::WavFormat::Pcm24) ? "pcm24" : "float32";
             s.sourceSelectionVersion = std::string(analysis::selectionVersionString(sourceSelectionVersion_));
             s.assemblyVersion = std::string(rendering::assemblyVersionString(assemblyVersion_));
+            s.shapeVersion = std::string(rendering::shapeVersionString(shapeVersion_));
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 s.sourcePath = sourcePath_;
@@ -4526,6 +4536,7 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 }
                 const auto selVer = analysis::parseSelectionVersion(s.sourceSelectionVersion);
                 const auto asmVer = rendering::parseAssemblyVersion(s.assemblyVersion);
+                const auto shpVer = rendering::parseShapeVersion(s.shapeVersion);
                 analysis::IndexOptions sesOpts;
                 sesOpts.regions = 12;
                 sesOpts.sensitivity = s.sensitivity;
@@ -4549,7 +4560,7 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 newKit =
                     app::buildActiveKit(*newSrc->reader, *newIdx, s.macros, s.kitSeed, s.kitRevision,
                                         nullptr, false, s.slotLocks, forced, cancel.get(), prep.get(),
-                                        asmVer, s.bodyLocks, s.slotPlans);
+                                        asmVer, s.bodyLocks, s.slotPlans, shpVer);
             }
             if (!s.targetPath.empty()) {
                 const auto tp = utf8ToFs(s.targetPath);
@@ -4577,9 +4588,11 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
             } else if (s.mode == core::Mode::Resynth && newSrc && newIdx && newTa) {
                 const int fs = newSrc->reader->info().engineHz;
                 const auto asmVer = rendering::parseAssemblyVersion(s.assemblyVersion);
+                const auto shpVer = rendering::parseShapeVersion(s.shapeVersion);
                 std::vector<rendering::SourceMaterial> pool;
                 for (const auto& c : newIdx->candidates) {
-                    pool.push_back(prep->material(*newSrc->reader, *newIdx, c, s.macros, cancel.get(), asmVer));
+                    pool.push_back(
+                        prep->material(*newSrc->reader, *newIdx, c, s.macros, cancel.get(), asmVer, shpVer));
                 }
                 newRs = std::make_shared<rendering::ResynthResult>(
                     rendering::renderResynth(*newTa, pool, fs, s.fidelity, s.macros, cancel.get()));
@@ -4627,6 +4640,7 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                     safe->sensitivity_ = s.sensitivity;
                     safe->sourceSelectionVersion_ = analysis::parseSelectionVersion(s.sourceSelectionVersion);
                     safe->assemblyVersion_ = rendering::parseAssemblyVersion(s.assemblyVersion);
+                    safe->shapeVersion_ = rendering::parseShapeVersion(s.shapeVersion);
                     safe->exportFormat_ = (s.exportFormat == "pcm24") ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
                     safe->lastSessionPath_ = path;
                     safe->dirty_ = false;

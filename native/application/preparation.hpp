@@ -1,5 +1,6 @@
 #pragma once
 #include "session.hpp"
+#include "shot_shape.hpp"
 #include <list>
 #include <mutex>
 #include <semaphore>
@@ -28,15 +29,17 @@ public:
     explicit PreparationService(size_t budget = 128u << 20) : budget_(budget) {}
     Shot prepare(const io::SourceReader&, const analysis::SourceIndex&, const analysis::CandidateEntry&,
                  const rendering::MacroSettings&, core::CancelToken* = nullptr, int length = 0);
-    // SOUND-P2: assemble Body + auxiliary layers using shared component cache & 128 MiB LRU.
+    // SOUND-P2/P3: assemble Body + auxiliary layers + common P3 shaping in 128 MiB LRU.
     Shot prepareAssembled(const io::SourceReader&, const analysis::SourceIndex&,
                           const rendering::ShotPlan&, const rendering::MacroSettings&,
                           core::CancelToken* = nullptr, int length = 0,
-                          const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks = {});
-    // SOUND-P2: on-demand single-layer audition buffer (not cached in LRU).
+                          const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks = {},
+                          rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
+    // SOUND-P2/P3: on-demand single-layer audition buffer (All = final shaped; individual = pre-shape).
     drum::Channels auditionLayer(const io::SourceReader&, const analysis::SourceIndex&,
                                  const rendering::ShotPlan&, std::optional<rendering::Layer> onlyLayer,
-                                 const rendering::MacroSettings&, core::CancelToken* = nullptr);
+                                 const rendering::MacroSettings&, core::CancelToken* = nullptr,
+                                 rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
     BaseScan scanBase(const io::SourceReader&, core::CancelToken* = nullptr);
     Index scan(const io::SourceReader&, const analysis::IndexOptions& = {},
                core::CancelToken* = nullptr);
@@ -44,7 +47,8 @@ public:
     rendering::SourceMaterial material(const io::SourceReader&, const analysis::SourceIndex&,
                                        const analysis::CandidateEntry&, const rendering::MacroSettings&,
                                        core::CancelToken* = nullptr,
-                                       rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1);
+                                       rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
+                                       rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
 
 private:
     using Value = std::variant<Component, Shot>;

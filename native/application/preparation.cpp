@@ -162,7 +162,8 @@ PreparationService::Shot PreparationService::prepareAssembled(
     const io::SourceReader& reader, const analysis::SourceIndex& idx,
     const rendering::ShotPlan& plan, const rendering::MacroSettings& m,
     core::CancelToken* cancel, int length,
-    const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks) {
+    const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks,
+    rendering::ShapeVersion shape) {
     std::lock_guard owner(lane_);
     checkpoint(cancel);
     const auto& i = reader.info();
@@ -184,7 +185,12 @@ PreparationService::Shot PreparationService::prepareAssembled(
         throw core::EngineError(core::ErrorCode::NotFound, "Body candidate ID not found in SOURCE index");
     }
 
-    if (plan.assemblyVersion == rendering::kAssemblySingle || !plan.hasAuxiliaryLayers()) {
+    const bool useAssembly =
+        (plan.assemblyVersion != rendering::kAssemblySingle) && plan.hasAuxiliaryLayers();
+    const bool useShape = (shape == rendering::ShapeVersion::ShapeV1) && !rendering::isNeutralShape(m);
+
+    // Pure legacy single-shot bypass when neither P2 assembly nor active P3 shaping applies!
+    if (!useAssembly && !useShape) {
         return prepareSingleLocked(reader, idx, *bodyCand, m, cancel, length);
     }
 
@@ -193,55 +199,88 @@ PreparationService::Shot PreparationService::prepareAssembled(
             ? rendering::computePlanId(i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame,
                                        i.engineHz, plan)
             : plan.planId;
-    auto asmKey = inputKey(i, plan.bodyId) + "/asm/" + pid + "/render2/measure1/" + std::to_string(length);
+    // Distinct cache key for final shaped/assembled shot (SOUND-P3 §5).
+    auto finalKey = inputKey(i, plan.bodyId) + "/final/" + pid + "/r" + std::to_string(plan.roleIndex) +
+                    "/" + std::string(rendering::shapeVersionString(shape)) + "/render2/measure1/" +
+                    std::to_string(length);
     for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY})
-        asmKey += "/" + std::to_string(std::bit_cast<uint64_t>(x));
-    if (auto hit = find(asmKey)) {
+        finalKey += "/" + std::to_string(std::bit_cast<uint64_t>(x));
+    if (auto hit = find(finalKey)) {
         ++stats.shotHits;
         return std::get<Shot>(*hit);
     }
     ++stats.shotMisses;
 
-    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, m, cancel, length);
+    // When P3 shaping is active, prepare internal P2 Body with neutral XY/Character so legacy
+    // Material/Character paths don't double-apply with P3 (SOUND-P3 §2.3)!
+    const rendering::MacroSettings prepMacros =
+        (shape == rendering::ShapeVersion::ShapeV1) ? rendering::neutralShapeMacros(m) : m;
 
-    std::vector<Component> heldComponents;
-    std::vector<rendering::LayerContributor> contribs;
-    auto addContrib = [&](const std::optional<rendering::LayerPick>& optPk) {
-        if (!optPk.has_value()) return;
-        for (const auto& existing : contribs) {
-            if (existing.candidateId == optPk->candidateId) return;
+    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, prepMacros, cancel, length);
+    rendering::PreparedShot preShaped = *bodyShot;
+    preShaped.plan = plan;
+
+    if (useAssembly) {
+        std::vector<Component> heldComponents;
+        std::vector<rendering::LayerContributor> contribs;
+        auto addContrib = [&](const std::optional<rendering::LayerPick>& optPk) {
+            if (!optPk.has_value()) return;
+            for (const auto& existing : contribs) {
+                if (existing.candidateId == optPk->candidateId) return;
+            }
+            const auto* cand = findCand(optPk->candidateId);
+            if (!cand) return;
+            checkpoint(cancel);
+            auto comp = getComponentLocked(reader, idx, *cand, cancel);
+            contribs.push_back({cand->id, comp->base, comp->hitFrame, comp->head, comp->tail, &comp->parts});
+            heldComponents.push_back(std::move(comp));
+        };
+
+        for (int l = 1; l <= 3; ++l) {
+            addContrib(plan.layers[static_cast<std::size_t>(l)]);
+            addContrib(fallbacks[static_cast<std::size_t>(l)]);
         }
-        const auto* cand = findCand(optPk->candidateId);
-        if (!cand) return;
-        checkpoint(cancel);
-        auto comp = getComponentLocked(reader, idx, *cand, cancel);
-        contribs.push_back({cand->id, comp->base, comp->hitFrame, comp->head, comp->tail, &comp->parts});
-        heldComponents.push_back(std::move(comp));
-    };
 
-    for (int l = 1; l <= 3; ++l) {
-        addContrib(plan.layers[static_cast<std::size_t>(l)]);
-        addContrib(fallbacks[static_cast<std::size_t>(l)]);
+        checkpoint(cancel);
+        // Only measure pre-shape if P3 won't immediately re-measure it!
+        preShaped = rendering::assembleShot(*bodyShot, plan, contribs, fallbacks, {},
+                                            useShape ? nullptr : &stats.measurements);
+        preShaped.plan.planId = rendering::computePlanId(
+            i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame, i.engineHz, preShaped.plan);
     }
 
-    checkpoint(cancel);
-    auto assembled = std::make_shared<rendering::PreparedShot>(
-        rendering::assembleShot(*bodyShot, plan, contribs, fallbacks, {}, &stats.measurements));
-    assembled->plan.planId = rendering::computePlanId(
-        i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame, i.engineHz, assembled->plan);
+    // Common P3 shaping point (applied ONCE across single, fallback, and assembled paths!).
+    rendering::PreparedShot finalShot = preShaped;
+    if (shape == rendering::ShapeVersion::ShapeV1) {
+        rendering::ShapeInputContext sctx;
+        sctx.roleIndex = plan.roleIndex;
+        sctx.version = shape;
+        sctx.bodyFeatures = bodyCand->sourceFeatures.hasDetailedFeatures ? &bodyCand->sourceFeatures : nullptr;
+        sctx.validObsFrames =
+            (preShaped.renderedFeatures.observedMs > 0.0)
+                ? static_cast<int>(std::llround(preShaped.renderedFeatures.observedMs * i.engineHz / 1000.0))
+                : 0;
+        finalShot = rendering::applyShotShape(preShaped, m, sctx, cancel, &stats.measurements);
+    } else {
+        finalShot.shapeVersion = std::string(rendering::kShapeOff);
+        finalShot.settings = m;
+        finalShot.settingsHash = m.hash();
+    }
 
-    size_t bytes = sizeof(*assembled) + assembled->pcm.capacity() * sizeof(drum::Signal);
-    bytes += (assembled->renderedFeatures.bandEnvNorm.capacity() +
-              assembled->renderedFeatures.bandPower.capacity()) *
+    auto outPtr = std::make_shared<rendering::PreparedShot>(std::move(finalShot));
+    size_t bytes = sizeof(*outPtr) + outPtr->pcm.capacity() * sizeof(drum::Signal);
+    bytes += (outPtr->renderedFeatures.bandEnvNorm.capacity() +
+              outPtr->renderedFeatures.bandPower.capacity()) *
              sizeof(std::array<double, 4>);
-    bytes += assembled->candidateId.capacity() + assembled->sourceFingerprint.capacity() +
-             assembled->settingsHash.capacity() + assembled->plan.planId.capacity();
-    for (auto& ch : assembled->pcm)
+    bytes += outPtr->candidateId.capacity() + outPtr->sourceFingerprint.capacity() +
+             outPtr->settingsHash.capacity() + outPtr->plan.planId.capacity() +
+             outPtr->shapeVersion.capacity();
+    for (auto& ch : outPtr->pcm)
         bytes += ch.capacity() * sizeof(double);
 
     checkpoint(cancel);
-    Shot out = std::move(assembled);
-    insert(asmKey, out, bytes);
+    Shot out = std::move(outPtr);
+    insert(finalKey, out, bytes);
     return out;
 }
 
@@ -250,7 +289,14 @@ drum::Channels PreparationService::auditionLayer(const io::SourceReader& reader,
                                                  const rendering::ShotPlan& plan,
                                                  std::optional<rendering::Layer> onlyLayer,
                                                  const rendering::MacroSettings& m,
-                                                 core::CancelToken* cancel) {
+                                                 core::CancelToken* cancel,
+                                                 rendering::ShapeVersion shape) {
+    // Full audition reuses final shaped shot (SOUND-P3 §5)!
+    if (!onlyLayer.has_value()) {
+        auto full = prepareAssembled(reader, idx, plan, m, cancel, 0, {}, shape);
+        return full ? full->pcm : drum::Channels{};
+    }
+    // Individual layer audition stays pre-shape to inspect actual P2 contributor (SOUND-P3 §5).
     std::lock_guard owner(lane_);
     checkpoint(cancel);
     auto findCand = [&](const std::string& cid) -> const analysis::CandidateEntry* {
@@ -261,7 +307,9 @@ drum::Channels PreparationService::auditionLayer(const io::SourceReader& reader,
     };
     const auto* bodyCand = findCand(plan.bodyId);
     if (!bodyCand) return {};
-    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, m, cancel, 0);
+    const rendering::MacroSettings prepMacros =
+        (shape == rendering::ShapeVersion::ShapeV1) ? rendering::neutralShapeMacros(m) : m;
+    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, prepMacros, cancel, 0);
 
     std::vector<Component> heldComponents;
     std::vector<rendering::LayerContributor> contribs;
@@ -389,11 +437,11 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
                                                        const analysis::CandidateEntry& c,
                                                        const rendering::MacroSettings& macros,
                                                        core::CancelToken* cancel,
-                                                       rendering::AssemblyVersion assembly) {
+                                                       rendering::AssemblyVersion assembly,
+                                                       rendering::ShapeVersion shape) {
     rendering::SourceMaterial m;
-    if (assembly == rendering::AssemblyVersion::LayersV1 && c.sourceFeatures.hasDetailedFeatures) {
-        // Transfer: highest valid affinity role, at most ONE plan per SOURCE candidate, independent of TARGET (SOUND-P2 §5).
-        int bestRole = 0;
+    int bestRole = 0;
+    if (c.sourceFeatures.hasDetailedFeatures) {
         float bestAff = -1.0f;
         for (int r = 0; r < 4; ++r) {
             const float a = c.sourceFeatures.affinity[static_cast<std::size_t>(r)];
@@ -402,9 +450,20 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
                 bestRole = r;
             }
         }
+    }
+    if (assembly == rendering::AssemblyVersion::LayersV1 && c.sourceFeatures.hasDetailedFeatures) {
         auto planned = rendering::planShot(idx, c, bestRole, 42, 0, false, nullptr);
-        m.prepared = prepareAssembled(reader, idx, planned.plan, macros, cancel, 0, planned.fallbacks);
+        m.prepared = prepareAssembled(reader, idx, planned.plan, macros, cancel, 0, planned.fallbacks, shape);
         m.planId = m.prepared->plan.planId;
+    } else if (shape == rendering::ShapeVersion::ShapeV1) {
+        rendering::ShotPlan sp;
+        sp.bodyId = c.id;
+        sp.assemblyVersion = std::string(rendering::kAssemblySingle);
+        sp.roleIndex = bestRole;
+        sp.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                             idx.endSourceFrame, idx.engineHz, sp);
+        m.prepared = prepareAssembled(reader, idx, sp, macros, cancel, 0, {}, shape);
+        m.planId = sp.planId;
     } else {
         m.prepared = prepare(reader, idx, c, macros, cancel);
     }

@@ -433,6 +433,7 @@ private:
     double sensitivity_ = 50.0;
     analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
     rendering::AssemblyVersion assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
+    rendering::ShapeVersion shapeVersion_ = rendering::ShapeVersion::ShapeV1;
     io::WavFormat exportFormat_ = io::WavFormat::Float32;
     bool detailsOpen_ = false;
     bool suppressCallbacks_ = false;

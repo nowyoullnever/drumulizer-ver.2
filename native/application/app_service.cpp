@@ -261,7 +261,7 @@ std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSe
        << macros.hash() << "|";
     for (const auto& s : kit.slots) {
         os << static_cast<int>(s.role) << ":" << s.candidateId << ":" << s.plan.planId << ":"
-           << (s.filled ? 1 : 0) << ";";
+           << (s.shot ? s.shot->shapeVersion : std::string{}) << ":" << (s.filled ? 1 : 0) << ";";
     }
     return core::Sha256::hashString(os.str());
 }
@@ -289,11 +289,11 @@ bool planValidForIndex(const rendering::ShotPlan& plan, const analysis::SourceIn
 void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex& idx,
                      const analysis::CandidateEntry& body, int slotIdx,
                      const rendering::MacroSettings& macros, std::uint64_t kitSeed,
-                     rendering::AssemblyVersion assembly, const rendering::ShotPlan* preservePlan,
-                     KitSlot& slot, PreparationService& preparation, core::CancelToken* cancel) {
+                     rendering::AssemblyVersion assembly, rendering::ShapeVersion shape,
+                     const rendering::ShotPlan* preservePlan, KitSlot& slot,
+                     PreparationService& preparation, core::CancelToken* cancel) {
     slot.candidateId = body.id;
     if (assembly == rendering::AssemblyVersion::SingleV0 || !body.sourceFeatures.hasDetailedFeatures) {
-        slot.shot = preparation.prepare(reader, idx, body, macros, cancel);
         slot.plan = rendering::ShotPlan{};
         slot.plan.bodyId = body.id;
         slot.plan.assemblyVersion = std::string(rendering::kAssemblySingle);
@@ -301,18 +301,24 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
         slot.plan.bodyLocked = slot.bodyLocked;
         slot.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
                                                     idx.endSourceFrame, idx.engineHz, slot.plan);
+        if (shape == rendering::ShapeVersion::ShapeV1) {
+            slot.shot = preparation.prepareAssembled(reader, idx, slot.plan, macros, cancel, 0, {}, shape);
+        } else {
+            slot.shot = preparation.prepare(reader, idx, body, macros, cancel);
+        }
     } else if (preservePlan && preservePlan->bodyId == body.id && planValidForIndex(*preservePlan, idx)) {
         rendering::ShotPlan p = *preservePlan;
         p.bodyLocked = slot.bodyLocked;
         p.roleIndex = slotIdx;
-        slot.shot = preparation.prepareAssembled(reader, idx, p, macros, cancel);
+        slot.shot = preparation.prepareAssembled(reader, idx, p, macros, cancel, 0, {}, shape);
         slot.plan = slot.shot->plan.planId.empty() ? p : slot.shot->plan;
         slot.plan.bodyLocked = slot.bodyLocked;
         slot.surfaceRevision = slot.plan.surfaceRevision;
     } else {
         auto planned = rendering::planShot(idx, body, slotIdx, kitSeed, slot.surfaceRevision, false, nullptr);
         planned.plan.bodyLocked = slot.bodyLocked;
-        slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0, planned.fallbacks);
+        slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
+                                                 planned.fallbacks, shape);
         slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
         slot.plan.bodyLocked = slot.bodyLocked;
         slot.surfaceRevision = slot.plan.surfaceRevision;
@@ -329,7 +335,8 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                          const std::vector<std::string> &forcedCandidateIds, core::CancelToken *cancel,
                          PreparationService *service, rendering::AssemblyVersion assembly,
                          const std::array<bool, kKitSlotCount> &bodyLocks,
-                         const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans) {
+                         const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans,
+                         rendering::ShapeVersion shape) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     ActiveKit kit;
@@ -369,7 +376,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
             const std::size_t ci = idToIdx[forcedPlanOpt->bodyId];
             slot.surfaceRevision = forcedPlanOpt->surfaceRevision;
             slot.bodyLocked = forcedPlanOpt->bodyLocked || slot.bodyLocked;
-            prepareSlotShot(reader, idx, idx.candidates[ci], s, macros, kitSeed, assembly,
+            prepareSlotShot(reader, idx, idx.candidates[ci], s, macros, kitSeed, assembly, shape,
                             &(*forcedPlanOpt), slot, preparation, cancel);
             usedIds.insert(slot.candidateId);
             usedIndices.push_back(ci);
@@ -413,13 +420,13 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                     (planned.plan.planId != prevSlot->plan.planId) ? nextSurfRev : prevSlot->surfaceRevision;
                 slot.candidateId = c.id;
                 slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
-                                                         planned.fallbacks);
+                                                         planned.fallbacks, shape);
                 slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
                 slot.plan.bodyLocked = true;
                 slot.plan.surfaceRevision = slot.surfaceRevision;
                 slot.filled = (slot.shot && slot.shot->peak > 1e-8);
             } else {
-                prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, preservePlan, slot,
+                prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, shape, preservePlan, slot,
                                 preparation, cancel);
             }
             usedIds.insert(c.id);
@@ -487,7 +494,8 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
 
         const auto& c = idx.candidates[chosen];
         slot.surfaceRevision = 0;
-        prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, nullptr, slot, preparation, cancel);
+        prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, shape, nullptr, slot, preparation,
+                        cancel);
         usedIds.insert(c.id);
         usedIndices.push_back(chosen);
     }
@@ -505,7 +513,7 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                         rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
                         std::string &outReason, PreparationService *service,
-                        core::CancelToken *cancel) {
+                        core::CancelToken *cancel, rendering::ShapeVersion shape) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     const int sIdx = static_cast<int>(role);
@@ -544,7 +552,7 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
         }
         planned.plan.bodyLocked = slot.bodyLocked;
         auto assembled = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
-                                                      planned.fallbacks);
+                                                      planned.fallbacks, shape);
         if (!assembled || assembled->peak <= 1e-8) continue;
         if (assembled->plan.planId == prevPlanId) continue;
         if (slot.shot && assembled->pcm == slot.shot->pcm) continue;
@@ -573,7 +581,8 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
                           const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                           std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
                           core::ErrorCode &outCode, std::string &outReason, PreparationService *service,
-                          core::CancelToken *cancel, rendering::AssemblyVersion assembly) {
+                          core::CancelToken *cancel, rendering::AssemblyVersion assembly,
+                          rendering::ShapeVersion shape) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     const int sIdx = static_cast<int>(role);
@@ -585,7 +594,7 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     }
     if (slot.bodyLocked) {
         return replaceSlotSurface(reader, idx, macros, kitSeed, role, kit, outCode, outReason,
-                                  &preparation, cancel);
+                                  &preparation, cancel, shape);
     }
     if (idx.candidates.size() <= 1) {
         outCode = core::ErrorCode::NoAlternative;
@@ -663,7 +672,8 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     const std::uint64_t h = splitmix64(kitSeed ^ splitmix64(kitRevision * 53ULL + static_cast<std::uint64_t>(sIdx) * 97ULL));
     const auto& chosen = idx.candidates[alts[static_cast<std::size_t>(h % alts.size())]];
     slot.surfaceRevision = 0;
-    prepareSlotShot(reader, idx, chosen, sIdx, macros, kitSeed, assembly, nullptr, slot, preparation, cancel);
+    prepareSlotShot(reader, idx, chosen, sIdx, macros, kitSeed, assembly, shape, nullptr, slot,
+                    preparation, cancel);
     int filled = 0;
     for (const auto& s : kit.slots) if (s.filled) ++filled;
     kit.filledCount = filled;
@@ -839,6 +849,9 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
        << core::json::quote(st.assemblyVersion.empty()
                                 ? std::string(rendering::kAssemblyLayers)
                                 : st.assemblyVersion)
+       << ",\n";
+    js << "  \"shapeVersion\": "
+       << core::json::quote(st.shapeVersion.empty() ? std::string(rendering::kShapeV1) : st.shapeVersion)
        << ",\n";
     js << "  \"bodyLocks\": [";
     for (int i = 0; i < kKitSlotCount; ++i) {
@@ -1075,6 +1088,16 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             if (!plan.bodyId.empty()) st.slotPlans[i] = std::move(plan);
         }
     }
+    // Optional SOUND-P3 field: missing means off-v0; unknown throws InputInvalid (SOUND-P3 §5)!
+    if (const auto* shv = root.get("shapeVersion")) {
+        if (shv->type != SJson::String) {
+            throw core::EngineError(core::ErrorCode::InputInvalid, "shapeVersion must be string");
+        }
+        (void)rendering::parseShapeVersion(shv->s);
+        st.shapeVersion = shv->s;
+    } else {
+        st.shapeVersion = std::string(rendering::kShapeOff);
+    }
     return st;
 }
 
@@ -1192,6 +1215,10 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
                                         ? std::string(rendering::kAssemblySingle)
                                         : sl.plan.assemblyVersion)
                << ", \"planId\": " << core::json::quote(sl.plan.planId)
+               << ", \"shapeVersion\": "
+               << core::json::quote(sl.shot && !sl.shot->shapeVersion.empty()
+                                        ? sl.shot->shapeVersion
+                                        : std::string(rendering::kShapeOff))
                << ", \"bodyLocked\": " << (sl.bodyLocked ? "true" : "false")
                << ", \"surfaceRevision\": " << sl.surfaceRevision
                << ", \"layers\": [";

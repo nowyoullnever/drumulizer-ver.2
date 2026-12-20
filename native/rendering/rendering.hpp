@@ -145,6 +145,7 @@ struct PreparedShot {
     bool attack = true;
     analysis::TimbreFeatures timbre;
     ShotPlan plan; // populated for SOUND-P2 layered shots (empty layers = single-v0 / single material)
+    std::string shapeVersion{"off-v0"}; // SOUND-P3 shape version applied ("off-v0" | "shape-v1")
 };
 
 // Contributor inputs for P2.2 assembly (from existing PreparationService component cache).

@@ -54,7 +54,8 @@ ActiveKit buildActiveKit(
     PreparationService *service = nullptr,
     rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
     const std::array<bool, kKitSlotCount> &bodyLocks = {},
-    const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans = {});
+    const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans = {},
+    rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
 
 // Replace a single unlocked slot with another valid candidate (RND-04).
 // If bodyLocked (and not full-locked), delegates to replaceSlotSurface (SOUND-P2 §4).
@@ -63,7 +64,8 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
                           std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
                           core::ErrorCode &outCode, std::string &outReason,
                           PreparationService *service = nullptr, core::CancelToken *cancel = nullptr,
-                          rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1);
+                          rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
+                          rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
 
 // Replace ONLY the auxiliary surface layers (Attack/Texture/Tail) while preserving Body ID (SOUND-P2 §4).
 // Returns false with NoAlternative without mutating slot or surfaceRevision if no valid alternative exists.
@@ -71,7 +73,8 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                         rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
                         std::string &outReason, PreparationService *service = nullptr,
-                        core::CancelToken *cancel = nullptr);
+                        core::CancelToken *cancel = nullptr,
+                        rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1);
 
 struct LoopRenderTimings {
     double loadMs = 0.0;
@@ -149,6 +152,8 @@ struct SessionFileState {
     std::array<bool, kKitSlotCount> bodyLocks{};
     std::array<std::uint64_t, kKitSlotCount> surfaceRevisions{};
     std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> slotPlans{};
+    // SOUND-P3 session persistence (missing on load -> off-v0; unknown -> InputInvalid).
+    std::string shapeVersion{rendering::kShapeV1};
 };
 
 // Save/load reproducible session JSON (SES-05, CLI-05). 64-bit seeds saved as decimal strings.

@@ -177,6 +177,12 @@ d2::rendering::AssemblyVersion parseAssemblyOpt(const std::vector<std::string>& 
     return d2::rendering::parseAssemblyVersion(s);
 }
 
+d2::rendering::ShapeVersion parseShapeOpt(const std::vector<std::string>& args) {
+    const auto s = getOpt(args, "--shape");
+    if (s.empty()) return d2::rendering::ShapeVersion::ShapeV1;
+    return d2::rendering::parseShapeVersion(s);
+}
+
 d2::rendering::MacroSettings parseMacrosFromArgs(const std::vector<std::string>& args) {
     d2::rendering::MacroSettings m;
     if (auto s = getOpt(args, "--identity"); !s.empty()) m.identity = parseStrictDouble(s, "--identity");
@@ -216,6 +222,7 @@ int cmdLoop(const std::vector<std::string>& args) {
 
     const auto selVer = parseSelectionOpt(args);
     const auto asmVer = parseAssemblyOpt(args);
+    const auto shpVer = parseShapeOpt(args);
     d2::analysis::IndexOptions iopts;
     iopts.selection = selVer;
 
@@ -244,7 +251,7 @@ int cmdLoop(const std::vector<std::string>& args) {
 
     const auto t2 = Clock::now();
     const auto kit = d2::app::buildActiveKit(reader, idx, macros, seed, 0, nullptr, false, {}, {},
-                                             nullptr, &prep, asmVer);
+                                             nullptr, &prep, asmVer, {}, {}, shpVer);
     const auto t3 = Clock::now();
     auto loop = d2::app::renderDrumulizeLoop(kit, *patPtr, catalog.version(), bpmMilli, bars, seed,
                                              1, 0, macros);
@@ -299,6 +306,7 @@ int cmdLoop(const std::vector<std::string>& args) {
     ses.exportFormat = fmtStr;
     ses.sourceSelectionVersion = std::string(d2::analysis::selectionVersionString(selVer));
     ses.assemblyVersion = std::string(d2::rendering::assemblyVersionString(asmVer));
+    ses.shapeVersion = std::string(d2::rendering::shapeVersionString(shpVer));
     d2::app::saveSessionJson(bRes.outputDir / "session.json", ses);
     return 0;
 }
@@ -327,6 +335,7 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     sesOpts.sensitivity = ses.sensitivity;
     sesOpts.selection = d2::analysis::parseSelectionVersion(ses.sourceSelectionVersion);
     const auto asmVer = d2::rendering::parseAssemblyVersion(ses.assemblyVersion);
+    const auto shpVer = d2::rendering::parseShapeVersion(ses.shapeVersion);
     for (const auto& cid : ses.kitCandidateIds) {
         if (!cid.empty()) sesOpts.protectedCandidateIds.push_back(cid);
     }
@@ -356,7 +365,7 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     std::vector<std::string> forced(ses.kitCandidateIds.begin(), ses.kitCandidateIds.end());
     const auto kit = d2::app::buildActiveKit(reader, idx, ses.macros, ses.kitSeed, ses.kitRevision,
                                              nullptr, ses.kitLocked, ses.slotLocks, forced, nullptr,
-                                             &prep, asmVer, ses.bodyLocks, ses.slotPlans);
+                                             &prep, asmVer, ses.bodyLocks, ses.slotPlans, shpVer);
     const auto loop = d2::app::renderDrumulizeLoop(kit, *pat, catalog.version(), ses.bpmMilli,
                                                    ses.bars, ses.rhythmSeed, ses.rhythmRevision,
                                                    ses.kitRevision, ses.macros);
@@ -736,10 +745,11 @@ int cmdExportKit(const std::vector<std::string>& args) {
     const auto& inf = reader.info();
     const auto macros = parseMacrosFromArgs(args);
     const auto asmVer = parseAssemblyOpt(args);
+    const auto shpVer = parseShapeOpt(args);
 
     std::vector<d2::rendering::KitExportItem> items;
     for (const auto& c : idx.candidates) {
-        auto mat = prep.material(reader, idx, c, macros, nullptr, asmVer);
+        auto mat = prep.material(reader, idx, c, macros, nullptr, asmVer, shpVer);
         const auto& shot = mat.prepared;
         items.push_back({shot->candidateId, shot->attack, shot->impactFrame, shot->leadFrames, shot->pcm,
                          shot->sampleRate, shot->plan});
@@ -767,6 +777,7 @@ int cmdResynth(const std::vector<std::string>& args) {
     const auto &targetAnalysis = *targetPtr;
     const auto macros = parseMacrosFromArgs(args);
     const auto asmVer = parseAssemblyOpt(args);
+    const auto shpVer = parseShapeOpt(args);
 
     const bool multiSource = (srcList.size() > 1);
     int fs = 0;
@@ -790,7 +801,7 @@ int cmdResynth(const std::vector<std::string>& args) {
         const auto index = prep.scan(srcReader, iopts);
         const auto& srcIdx = *index;
         for (const auto& c : srcIdx.candidates) {
-            auto mat = prep.material(srcReader, srcIdx, c, macros, nullptr, asmVer);
+            auto mat = prep.material(srcReader, srcIdx, c, macros, nullptr, asmVer, shpVer);
             if (multiSource)
                 mat.candidateId = "s" + std::to_string(sIdx + 1) + "_" + c.id;
             pool.push_back(std::move(mat));
@@ -835,6 +846,8 @@ int cmdResynth(const std::vector<std::string>& args) {
     js << "  \"peak\": " << d2::core::json::number(res.peak) << ",\n";
     js << "  \"assemblyVersion\": "
        << d2::core::json::quote(std::string(d2::rendering::assemblyVersionString(asmVer))) << ",\n";
+    js << "  \"shapeVersion\": "
+       << d2::core::json::quote(std::string(d2::rendering::shapeVersionString(shpVer))) << ",\n";
     js << "  \"status\": " << d2::core::json::quote(d2::core::errorCodeString(res.status)) << ",\n";
     js << "  \"placements\": [\n";
     for (std::size_t i = 0; i < res.placements.size(); ++i) {

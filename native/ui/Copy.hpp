@@ -228,6 +228,7 @@ enum class Key {
     LayerTexture,
     LayerTail,
     NoSurfaceAlternative,
+    PreShape,
     Count
 };
 struct Copy { Key key; std::string_view ko, en; };
@@ -454,6 +455,7 @@ inline constexpr std::array<Copy, static_cast<std::size_t>(Key::Count)> copy{{
     { Key::LayerTexture, "질감", "Texture" },
     { Key::LayerTail, "잔향", "Tail" },
     { Key::NoSurfaceAlternative, "교체할 표면 대안이 없습니다.", "No surface alternative available." },
+    { Key::PreShape, "변형 전", "Pre-shape" },
 }};
 constexpr std::string_view tr(Locale lang, Key k) {
     auto i = static_cast<std::size_t>(k);
