@@ -1,7 +1,9 @@
 #pragma once
 #include "session.hpp"
+#include <list>
 #include <mutex>
 #include <semaphore>
+#include <unordered_map>
 #include <variant>
 
 namespace d2::app {
@@ -10,18 +12,23 @@ public:
     using Shot = std::shared_ptr<const rendering::PreparedShot>;
     using Component = std::shared_ptr<const session::CachedComponent>;
     using Target = std::shared_ptr<const analysis::TargetAnalysis>;
+    using BaseScan = std::shared_ptr<const analysis::BaseSourceScan>;
+    using Index = std::shared_ptr<const analysis::SourceIndex>;
+
     struct Stats {
         std::atomic<size_t> reads{}, frames{}, splits{}, renders{}, measurements{}, targets{},
             componentHits{}, shotHits{}, targetHits{}, evictions{}, bytes{}, indexCalls{}, indexHits{},
             componentMisses{}, shotMisses{}, componentEvictions{}, shotEvictions{}, sourceIndexReads{},
             sourceIndexFrames{}, targetReads{}, targetFrames{}, cancellations{}, discarded{},
-            published{}, componentBytes{}, shotBytes{};
+            published{}, componentBytes{}, shotBytes{},
+            // SOUND-P1 separated scan/feature/select counters
+            baseScans{}, baseScanHits{}, featureMeasures{}, featureHits{}, selectCalls{}, selectHits{};
     } stats;
 
     explicit PreparationService(size_t budget = 128u << 20) : budget_(budget) {}
     Shot prepare(const io::SourceReader&, const analysis::SourceIndex&, const analysis::CandidateEntry&,
                  const rendering::MacroSettings&, core::CancelToken* = nullptr, int length = 0);
-    using Index = std::shared_ptr<const analysis::SourceIndex>;
+    BaseScan scanBase(const io::SourceReader&, core::CancelToken* = nullptr);
     Index scan(const io::SourceReader&, const analysis::IndexOptions& = {},
                core::CancelToken* = nullptr);
     Target target(const io::SourceReader&, core::CancelToken* = nullptr);
@@ -37,6 +44,7 @@ private:
         size_t bytes;
     };
     // A session has one preparation lane. Only its owner accesses the LRU.
+    // Internal *Locked helpers prevent re-entering lane_! (SOUND-P1 §6.1)
     struct Lane {
         void lock() { permit.acquire(); }
         void unlock() { permit.release(); }
@@ -47,9 +55,17 @@ private:
     std::unordered_map<std::string, std::list<Entry>::iterator> index_;
     std::string targetKey_;
     Target target_;
-    Index sourceIndex_;
+
+    // Separated immutable base scan + per-input bounded feature cache (<= 96) + selection cache
+    std::string baseScanKey_;
+    BaseScan baseScan_;
+    std::string featureInputKey_;
+    std::unordered_map<std::string, analysis::MeasuredCandidate> featureCache_;
     std::string sourceIndexKey_;
+    Index sourceIndex_;
+
     Value* find(const std::string&);
     void insert(std::string, Value, size_t);
+    BaseScan scanBaseLocked(const io::SourceReader&, core::CancelToken*);
 };
-}
+} // namespace d2::app

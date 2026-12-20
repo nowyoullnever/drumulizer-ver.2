@@ -38,3 +38,4 @@ build-ui/
 build-stability/
 build-transport-checks-before/
 build-transport-checks-after/
+build-sound-*/

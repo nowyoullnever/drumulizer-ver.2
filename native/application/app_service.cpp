@@ -38,7 +38,14 @@ double bufPeak(const drum::Channels& chs) noexcept {
 }
 
 // Compute role affinity score (lower is better match).
+// Uses P1 multi-res SourceFeatures::affinity when available; preserves P0 ranking for legacy-v0!
 double roleScore(rhythm::SlotRole role, const analysis::CandidateEntry& c) noexcept {
+    if (c.sourceFeatures.hasDetailedFeatures) {
+        const std::size_t rIdx = static_cast<std::size_t>(role);
+        if (rIdx < c.sourceFeatures.affinity.size()) {
+            return 1.0 - std::clamp(static_cast<double>(c.sourceFeatures.affinity[rIdx]), 0.0, 1.0);
+        }
+    }
     const double cent = c.timbre.spectralCentroidHz;
     const double atkBonus = c.attack ? 0.0 : 0.35;
     switch (role) {
@@ -52,6 +59,29 @@ double roleScore(rhythm::SlotRole role, const analysis::CandidateEntry& c) noexc
         return (c.attack ? 0.25 : 0.0) + std::abs(c.timbre.spectralFlatness - 0.15);
     }
     return 1.0;
+}
+
+// Strict-weak-ordering quantized comparison (SOUND-P1 §5.1).
+bool betterRoleRank(rhythm::SlotRole role, const analysis::CandidateEntry& a,
+                    const analysis::CandidateEntry& b) noexcept {
+    const auto qa = static_cast<std::int64_t>(std::llround(roleScore(role, a) * 1e6));
+    const auto qb = static_cast<std::int64_t>(std::llround(roleScore(role, b) * 1e6));
+    if (qa != qb) return qa < qb;
+    return a.id < b.id;
+}
+
+bool isNearDuplicateOfAny(const analysis::SourceIndex& idx, std::size_t candIdx,
+                          const std::vector<std::size_t>& usedIndices) noexcept {
+    const auto& sf = idx.candidates[candIdx].sourceFeatures;
+    if (!sf.hasDetailedFeatures) return false;
+    for (std::size_t u : usedIndices) {
+        if (u < idx.candidates.size() && idx.candidates[u].sourceFeatures.hasDetailedFeatures) {
+            if (analysis::sourceFeatureDistance(sf, idx.candidates[u].sourceFeatures) <= 0.08) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Simple strict JSON helpers for session persistence.
@@ -259,13 +289,16 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
     }
 
     std::unordered_set<std::string> usedIds;
+    std::vector<std::size_t> usedIndices;
+    std::array<bool, kKitSlotCount> slotAssigned{};
+
+    // Pass 1: reserve explicitly forced and locked slots FIRST so unlocked slots avoid duplicating them (SOUND-P1 §5.2).
     for (int s = 0; s < kKitSlotCount; ++s) {
         if (cancel) cancel->throwIfCancelled();
         auto& slot = kit.slots[static_cast<std::size_t>(s)];
         slot.role = kRoles[static_cast<std::size_t>(s)];
         slot.locked = slotLocks[static_cast<std::size_t>(s)];
 
-        // Keep locked or explicitly forced candidate if still valid in this source.
         std::string keepId;
         if (static_cast<std::size_t>(s) < forcedCandidateIds.size() &&
             !forcedCandidateIds[static_cast<std::size_t>(s)].empty()) {
@@ -276,39 +309,61 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         }
 
         if (!keepId.empty() && idToIdx.contains(keepId)) {
-            const auto& c = idx.candidates[idToIdx[keepId]];
+            const std::size_t ci = idToIdx[keepId];
+            const auto& c = idx.candidates[ci];
             slot.candidateId = c.id;
             slot.shot = preparation.prepare(reader, idx, c, macros, cancel);
             slot.filled = (slot.shot && slot.shot->peak > 1e-8);
             usedIds.insert(c.id);
-            continue;
+            usedIndices.push_back(ci);
+            slotAssigned[static_cast<std::size_t>(s)] = true;
         }
+    }
 
+    // Pass 2: select remaining unlocked slots by role affinity + timbre-group diversity (within 0.15 affinity band).
+    for (int s = 0; s < kKitSlotCount; ++s) {
+        if (slotAssigned[static_cast<std::size_t>(s)]) continue;
+        if (cancel) cancel->throwIfCancelled();
+        auto& slot = kit.slots[static_cast<std::size_t>(s)];
         if (idx.candidates.empty()) continue;
 
-        // Rank candidates by affinity to this role (canonical tie-breaking by ID).
         std::vector<std::size_t> order(idx.candidates.size());
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            const double sa = roleScore(slot.role, idx.candidates[a]);
-            const double sb = roleScore(slot.role, idx.candidates[b]);
-            if (std::abs(sa - sb) > 1e-9) return sa < sb;
-            return idx.candidates[a].id < idx.candidates[b].id;
+            return betterRoleRank(slot.role, idx.candidates[a], idx.candidates[b]);
         });
 
-        // Pick from top affinity pool deterministically using kitSeed + kitRevision.
         const std::string prevId =
             (previous && previous->sourceFingerprint == kit.sourceFingerprint)
                 ? previous->slots[static_cast<std::size_t>(s)].candidateId
                 : "";
+        const double bestScore = roleScore(slot.role, idx.candidates[order.front()]);
+        const bool useDiversityBand = idx.candidates[order.front()].sourceFeatures.hasDetailedFeatures;
+
         std::vector<std::size_t> pool;
         const std::size_t topK = std::min<std::size_t>(order.size(), 6);
-        for (std::size_t i = 0; i < order.size(); ++i) {
-            const auto& c = idx.candidates[order[i]];
-            if (usedIds.contains(c.id) && order.size() > static_cast<std::size_t>(kKitSlotCount)) continue;
-            if (!prevId.empty() && c.id == prevId && order.size() > 1) continue;
-            pool.push_back(order[i]);
-            if (pool.size() >= topK) break;
+
+        // Tier A: unused ID, != prevId, different timbre group (dist > 0.08), within 0.15 of best affinity
+        if (useDiversityBand) {
+            for (std::size_t idxVal : order) {
+                const auto& c = idx.candidates[idxVal];
+                if (usedIds.contains(c.id)) continue;
+                if (!prevId.empty() && c.id == prevId && order.size() > 1) continue;
+                if (roleScore(slot.role, c) - bestScore > 0.15) break;
+                if (isNearDuplicateOfAny(idx, idxVal, usedIndices)) continue;
+                pool.push_back(idxVal);
+                if (pool.size() >= topK) break;
+            }
+        }
+        // Tier B: relax timbre-group or 0.15 band, still prefer unused ID & != prevId
+        if (pool.empty()) {
+            for (std::size_t idxVal : order) {
+                const auto& c = idx.candidates[idxVal];
+                if (usedIds.contains(c.id) && order.size() > static_cast<std::size_t>(kKitSlotCount)) continue;
+                if (!prevId.empty() && c.id == prevId && order.size() > 1) continue;
+                pool.push_back(idxVal);
+                if (pool.size() >= topK) break;
+            }
         }
         if (pool.empty()) {
             for (std::size_t idxVal : order) {
@@ -329,6 +384,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         slot.shot = preparation.prepare(reader, idx, c, macros, cancel);
         slot.filled = (slot.shot && slot.shot->peak > 1e-8);
         usedIds.insert(c.id);
+        usedIndices.push_back(chosen);
     }
 
     int filled = 0;
@@ -359,18 +415,74 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
         outReason = "No alternative candidate available in SOURCE";
         return false;
     }
-    std::vector<std::size_t> alts;
-    for (std::size_t i = 0; i < idx.candidates.size(); ++i) {
-        if (idx.candidates[i].id != slot.candidateId) alts.push_back(i);
+    // Collect other slots' locked IDs and currently used IDs/indices for role-aware diversity (SOUND-P1 §5.2).
+    std::unordered_set<std::string> lockedOtherIds;
+    std::unordered_set<std::string> otherUsedIds;
+    std::vector<std::size_t> otherUsedIndices;
+    for (int i = 0; i < kKitSlotCount; ++i) {
+        if (i == sIdx) continue;
+        const auto& os = kit.slots[static_cast<std::size_t>(i)];
+        if (!os.candidateId.empty()) {
+            otherUsedIds.insert(os.candidateId);
+            if (os.locked) lockedOtherIds.insert(os.candidateId);
+            for (std::size_t ci = 0; ci < idx.candidates.size(); ++ci) {
+                if (idx.candidates[ci].id == os.candidateId) {
+                    otherUsedIndices.push_back(ci);
+                    break;
+                }
+            }
+        }
     }
-    if (alts.empty()) {
+
+    // Rank all eligible candidates (excluding current slot ID and other locked slots' IDs) by role affinity!
+    std::vector<std::size_t> ranked;
+    for (std::size_t i = 0; i < idx.candidates.size(); ++i) {
+        const auto& cid = idx.candidates[i].id;
+        if (cid == slot.candidateId || lockedOtherIds.contains(cid)) continue;
+        ranked.push_back(i);
+    }
+    if (ranked.empty()) {
         outCode = core::ErrorCode::NoAlternative;
         outReason = "No alternative candidate available";
         return false;
     }
-    std::sort(alts.begin(), alts.end(), [&](std::size_t a, std::size_t b) {
-        return idx.candidates[a].id < idx.candidates[b].id;
-    });
+
+    const bool useRolePool = idx.candidates[ranked.front()].sourceFeatures.hasDetailedFeatures;
+    std::vector<std::size_t> alts;
+    if (useRolePool) {
+        std::sort(ranked.begin(), ranked.end(), [&](std::size_t a, std::size_t b) {
+            return betterRoleRank(role, idx.candidates[a], idx.candidates[b]);
+        });
+        const double bestScore = roleScore(role, idx.candidates[ranked.front()]);
+        const std::size_t topK = std::min<std::size_t>(ranked.size(), 6);
+        // Prefer unused & non-duplicate timbre group within 0.15 affinity band
+        for (std::size_t ci : ranked) {
+            if (otherUsedIds.contains(idx.candidates[ci].id)) continue;
+            if (roleScore(role, idx.candidates[ci]) - bestScore > 0.15) break;
+            if (isNearDuplicateOfAny(idx, ci, otherUsedIndices)) continue;
+            alts.push_back(ci);
+            if (alts.size() >= topK) break;
+        }
+        if (alts.empty()) {
+            for (std::size_t ci : ranked) {
+                if (otherUsedIds.contains(idx.candidates[ci].id)) continue;
+                alts.push_back(ci);
+                if (alts.size() >= topK) break;
+            }
+        }
+        if (alts.empty()) {
+            for (std::size_t ci : ranked) {
+                alts.push_back(ci);
+                if (alts.size() >= topK) break;
+            }
+        }
+    } else {
+        alts = std::move(ranked);
+        std::sort(alts.begin(), alts.end(), [&](std::size_t a, std::size_t b) {
+            return idx.candidates[a].id < idx.candidates[b].id;
+        });
+    }
+
     const std::uint64_t h = splitmix64(kitSeed ^ splitmix64(kitRevision * 53ULL + static_cast<std::uint64_t>(sIdx) * 97ULL));
     const auto& chosen = idx.candidates[alts[static_cast<std::size_t>(h % alts.size())]];
     slot.shot = preparation.prepare(reader, idx, chosen, macros, cancel);
@@ -541,7 +653,12 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
     js << "  \"sensitivity\": "
        << core::json::number(st.sensitivity, std::numeric_limits<double>::max_digits10) << ",\n";
     js << "  \"lastExportDir\": " << core::json::quote(st.lastExportDir) << ",\n";
-    js << "  \"exportFormat\": " << core::json::quote(st.exportFormat) << "\n";
+    js << "  \"exportFormat\": " << core::json::quote(st.exportFormat) << ",\n";
+    js << "  \"sourceSelectionVersion\": "
+       << core::json::quote(st.sourceSelectionVersion.empty()
+                                ? std::string(analysis::kSelectionMulti)
+                                : st.sourceSelectionVersion)
+       << "\n";
     js << "}\n";
 
     auto tmp = path;
@@ -648,6 +765,17 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
     gn("sensitivity", st.sensitivity);
     gs("lastExportDir", st.lastExportDir);
     gs("exportFormat", st.exportFormat);
+    // Optional schemaVersion=2 field: missing means legacy-v0; unknown throws InputInvalid (SP1-12)!
+    if (const auto* ssv = root.get("sourceSelectionVersion")) {
+        if (ssv->type != SJson::String) {
+            throw core::EngineError(core::ErrorCode::InputInvalid,
+                                    "sourceSelectionVersion must be string");
+        }
+        (void)analysis::parseSelectionVersion(ssv->s);
+        st.sourceSelectionVersion = ssv->s;
+    } else {
+        st.sourceSelectionVersion = std::string(analysis::kSelectionLegacy);
+    }
     return st;
 }
 

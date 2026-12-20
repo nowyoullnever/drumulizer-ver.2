@@ -293,6 +293,7 @@ private:
                            bool checkRange = true, bool recordRecent = true);
     void requestLoadTarget(const std::filesystem::path& path, core::Frame f0 = 0, core::Frame f1 = -1,
                            bool checkRange = true, bool recordRecent = true);
+    void requestReselectSensitivity();
     void requestRender(bool isPreview, bool structuralSwap, stable::EditParam editParam = stable::EditParam::None);
     void requestVariation(bool newRhythm, bool newKit, int singleSlot = -1);
     void cancelLatestActiveWork();
@@ -426,6 +427,7 @@ private:
     rendering::MacroSettings macros_;
     double fidelity_ = 0.70;
     double sensitivity_ = 50.0;
+    analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
     io::WavFormat exportFormat_ = io::WavFormat::Float32;
     bool detailsOpen_ = false;
     bool suppressCallbacks_ = false;

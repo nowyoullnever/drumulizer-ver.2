@@ -126,6 +126,7 @@ struct SessionFileState {
     double sensitivity = 50.0;
     std::string lastExportDir;
     std::string exportFormat = "float32";
+    std::string sourceSelectionVersion{analysis::kSelectionMulti};
 };
 
 // Save/load reproducible session JSON (SES-05, CLI-05). 64-bit seeds saved as decimal strings.

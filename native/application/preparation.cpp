@@ -1,4 +1,5 @@
 #include "preparation.hpp"
+#include <algorithm>
 #include <bit>
 
 namespace d2::app {
@@ -27,7 +28,7 @@ public:
     core::Frame read(core::Frame p, core::Frame n, drum::Channels& dest, int off) const override {
         ++calls_;
         auto got = reader.read(p, n, dest, off);
-        frames_ += got;
+        frames_ += static_cast<size_t>(std::max<core::Frame>(0, got));
         return got;
     }
 
@@ -36,7 +37,8 @@ private:
     std::atomic<size_t>& calls_;
     std::atomic<size_t>& frames_;
 };
-}
+} // namespace
+
 PreparationService::Value* PreparationService::find(const std::string& key) {
     auto it = index_.find(key);
     if (it == index_.end())
@@ -44,6 +46,7 @@ PreparationService::Value* PreparationService::find(const std::string& key) {
     entries_.splice(entries_.begin(), entries_, it->second);
     return &it->second->value;
 }
+
 void PreparationService::insert(std::string key, Value value, size_t bytes) {
     bytes += sizeof(Entry) + key.capacity() * 2;
     if (bytes > budget_)
@@ -68,6 +71,7 @@ void PreparationService::insert(std::string key, Value value, size_t bytes) {
         bytes;
     stats.bytes += bytes;
 }
+
 PreparationService::Shot PreparationService::prepare(const io::SourceReader& reader,
                                                      const analysis::SourceIndex& idx,
                                                      const analysis::CandidateEntry& c,
@@ -99,7 +103,7 @@ PreparationService::Shot PreparationService::prepare(const io::SourceReader& rea
     } else {
         ++stats.componentMisses;
         CountReader counted(reader, stats.reads, stats.frames);
-        w = analysis::gatherWindow(counted, idx.probes.at(c.binIndex), c.attack);
+        w = analysis::gatherWindow(counted, idx.probes.at(static_cast<size_t>(c.binIndex)), c.attack);
         checkpoint(cancel);
         auto v = std::make_shared<session::CachedComponent>();
         v->base = w.base;
@@ -138,25 +142,95 @@ PreparationService::Shot PreparationService::prepare(const io::SourceReader& rea
     insert(renderKey, shot, bytes);
     return shot;
 }
+
+PreparationService::BaseScan PreparationService::scanBaseLocked(const io::SourceReader& reader,
+                                                                core::CancelToken* cancel) {
+    checkpoint(cancel);
+    const auto bKey = inputKey(reader.info(), std::string(analysis::kBaseScanVersion));
+    if (bKey == baseScanKey_ && baseScan_) {
+        ++stats.baseScanHits;
+        return baseScan_;
+    }
+    ++stats.baseScans;
+    CountReader counted(reader, stats.sourceIndexReads, stats.sourceIndexFrames);
+    auto base = std::make_shared<const analysis::BaseSourceScan>(
+        analysis::scanBaseSource(counted, cancel));
+    checkpoint(cancel);
+    baseScanKey_ = bKey;
+    baseScan_ = base;
+    if (featureInputKey_ != bKey) {
+        featureInputKey_ = bKey;
+        featureCache_.clear();
+    }
+    return base;
+}
+
+PreparationService::BaseScan PreparationService::scanBase(const io::SourceReader& reader,
+                                                          core::CancelToken* cancel) {
+    std::lock_guard owner(lane_);
+    return scanBaseLocked(reader, cancel);
+}
+
 PreparationService::Index PreparationService::scan(const io::SourceReader& reader,
                                                    const analysis::IndexOptions& opts,
                                                    core::CancelToken* cancel) {
     std::lock_guard owner(lane_);
     checkpoint(cancel);
-    const auto key = inputKey(reader.info(), "index") + "/" + std::to_string(opts.regions) + "/" +
-                     std::to_string(std::bit_cast<uint64_t>(opts.sensitivity));
-    if (key == sourceIndexKey_ && sourceIndex_) {
+    const auto bKey = inputKey(reader.info(), std::string(analysis::kBaseScanVersion));
+
+    std::vector<std::string> sortedProtected = opts.protectedCandidateIds;
+    std::sort(sortedProtected.begin(), sortedProtected.end());
+    sortedProtected.erase(std::unique(sortedProtected.begin(), sortedProtected.end()),
+                          sortedProtected.end());
+
+    std::string selKey = bKey + "/" + std::string(analysis::selectionVersionString(opts.selection)) +
+                         "/" + std::to_string(opts.regions) + "/" +
+                         std::to_string(std::bit_cast<uint64_t>(opts.sensitivity)) + "/" +
+                         (opts.collectDiagnostics ? "diag1" : "diag0");
+    for (const auto& pid : sortedProtected) selKey += "/" + pid;
+
+    if (selKey == sourceIndexKey_ && sourceIndex_) {
         ++stats.indexHits;
+        ++stats.selectHits;
         return sourceIndex_;
     }
-    ++stats.indexCalls;
-    CountReader counted(reader, stats.sourceIndexReads, stats.sourceIndexFrames);
-    auto result =
-        std::make_shared<const analysis::SourceIndex>(analysis::scanSource(counted, opts, cancel));
+
+    auto base = scanBaseLocked(reader, cancel);
     checkpoint(cancel);
-    sourceIndexKey_ = key;
+
+    ++stats.indexCalls;
+    ++stats.selectCalls;
+    CountReader counted(reader, stats.sourceIndexReads, stats.sourceIndexFrames);
+
+    // Per-candidate feature cache bounded to <= 96 entries for the active SOURCE input (SP1-11!).
+    analysis::FeatureProviderFn provider;
+    if (opts.selection == analysis::SelectionVersion::MultiV1) {
+        provider = [&](const drum::Probe& probe, const std::string& cid, bool attack,
+                       const std::array<float, 5>& coarseEv, std::uint8_t evMask) -> analysis::MeasuredCandidate {
+            const std::string fKey = cid + "/" + std::string(analysis::kFeatureVersion);
+            if (auto it = featureCache_.find(fKey); it != featureCache_.end()) {
+                ++stats.featureHits;
+                auto cached = it->second;
+                // Keep cached fine measurements; update coarse evidence mask if newly triggered.
+                cached.sourceFeatures.evidenceMask |= evMask;
+                return cached;
+            }
+            ++stats.featureMeasures;
+            auto measured = analysis::measureSourceCandidate(counted, *base, probe, attack, coarseEv, evMask);
+            if (featureCache_.size() < 96) {
+                featureCache_.emplace(fKey, measured);
+            }
+            return measured;
+        };
+    }
+
+    auto result = std::make_shared<const analysis::SourceIndex>(
+        analysis::selectFromBaseScan(counted, base, opts, cancel, provider));
+    checkpoint(cancel);
+    sourceIndexKey_ = std::move(selKey);
     return sourceIndex_ = std::move(result);
 }
+
 PreparationService::Target PreparationService::target(const io::SourceReader& reader,
                                                       core::CancelToken* cancel) {
     std::lock_guard owner(lane_);
@@ -174,6 +248,7 @@ PreparationService::Target PreparationService::target(const io::SourceReader& re
     targetKey_ = key;
     return target_ = std::move(result);
 }
+
 rendering::SourceMaterial PreparationService::material(const io::SourceReader& reader,
                                                        const analysis::SourceIndex& idx,
                                                        const analysis::CandidateEntry& c,
@@ -188,4 +263,4 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
     m.timbre = c.timbre;
     return m;
 }
-}
+} // namespace d2::app

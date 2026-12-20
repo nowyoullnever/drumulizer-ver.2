@@ -150,16 +150,25 @@ void printUsage() {
               << "Commands:\n"
               << "  loop           --source <wav> --out <dir> [--bpm 60..240] [--bars 1|2|4|8]\n"
               << "                 [--seed U64] [--rhythm ID] [--rhythm-bank <json>]\n"
-              << "                 [--format float32|pcm24] [--with-kit] [--with-stems] [--with-midi]\n"
+              << "                 [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
+              << "                 [--with-kit] [--with-stems] [--with-midi]\n"
               << "  render-session --session <session.json> --out <dir> [--rhythm-bank <json>]\n"
               << "  flux-compare   --source <wav> --out <flux.json>\n"
-              << "  inspect        --source <wav> --out <index.json> [--first N] [--end M] [--sensitivity S]\n"
-              << "  compare        --source <wav> --candidate-id <ID> --out <dir> [--identity I] [--punch P] [--decay D]\n"
-              << "  bench          --source <wav> --repeat <N> --out <metrics.json>\n"
-              << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24]\n"
+              << "  inspect        --source <wav> --out <index.json> [--first N] [--end M]\n"
+              << "                 [--sensitivity S] [--regions R] [--selection legacy-v0|multi-v1] [--diagnostics]\n"
+              << "  compare        --source <wav> --candidate-id <ID> --out <dir> [--first N] [--end M]\n"
+              << "                 [--sensitivity S] [--selection legacy-v0|multi-v1] [--identity I] [--punch P] [--decay D]\n"
+              << "  bench          --source <wav> --repeat <N> --out <metrics.json> [--selection legacy-v0|multi-v1]\n"
+              << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
               << "  resynth        --source <wav> [--source <wav> ...] --target <wav> --out <dir>\n"
-              << "                 [--fidelity 0..1] [--identity I] [--punch P] [--decay D]\n"
+              << "                 [--fidelity 0..1] [--selection legacy-v0|multi-v1] [--identity I] [--punch P] [--decay D]\n"
               << "                 [--character C] [--dirt R] [--mat-x X] [--mat-y Y]\n";
+}
+
+d2::analysis::SelectionVersion parseSelectionOpt(const std::vector<std::string>& args) {
+    const auto s = getOpt(args, "--selection");
+    if (s.empty()) return d2::analysis::SelectionVersion::MultiV1;
+    return d2::analysis::parseSelectionVersion(s);
 }
 
 d2::rendering::MacroSettings parseMacrosFromArgs(const std::vector<std::string>& args) {
@@ -199,10 +208,14 @@ int cmdLoop(const std::vector<std::string>& args) {
                                         : utf8ToPath(bankStr);
     const auto catalog = d2::rhythm::RhythmCatalog::loadFromFile(bankPath);
 
+    const auto selVer = parseSelectionOpt(args);
+    d2::analysis::IndexOptions iopts;
+    iopts.selection = selVer;
+
     const auto t0 = Clock::now();
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
     const auto t1 = Clock::now();
-    const auto idx = d2::analysis::scanSource(reader);
+    const auto idx = d2::analysis::scanSource(reader, iopts);
     if (idx.silent) {
         throw d2::core::EngineError(d2::core::ErrorCode::Silent, "SOURCE is silent; loop not generated");
     }
@@ -270,6 +283,7 @@ int cmdLoop(const std::vector<std::string>& args) {
     }
     ses.macros = macros;
     ses.exportFormat = fmtStr;
+    ses.sourceSelectionVersion = std::string(d2::analysis::selectionVersionString(selVer));
     d2::app::saveSessionJson(bRes.outputDir / "session.json", ses);
     return 0;
 }
@@ -293,7 +307,14 @@ int cmdRenderSession(const std::vector<std::string>& args) {
         throw d2::core::EngineError(d2::core::ErrorCode::SourceChanged,
                                     "SOURCE content fingerprint does not match session");
     }
-    const auto idx = d2::analysis::scanSource(reader, {12, ses.sensitivity});
+    d2::analysis::IndexOptions sesOpts;
+    sesOpts.regions = 12;
+    sesOpts.sensitivity = ses.sensitivity;
+    sesOpts.selection = d2::analysis::parseSelectionVersion(ses.sourceSelectionVersion);
+    for (const auto& cid : ses.kitCandidateIds) {
+        if (!cid.empty()) sesOpts.protectedCandidateIds.push_back(cid);
+    }
+    const auto idx = d2::analysis::scanSource(reader, sesOpts);
 
     std::string bankStr = getOpt(args, "--rhythm-bank");
     fs::path bankPath = bankStr.empty() ? d2::rhythm::RhythmCatalog::findDefaultBankPath(getExeDir())
@@ -366,16 +387,27 @@ int cmdInspect(const std::vector<std::string>& args) {
     d2::analysis::IndexOptions io;
     const std::string sensStr = getOpt(args, "--sensitivity");
     if (!sensStr.empty()) io.sensitivity = parseStrictDouble(sensStr, "--sensitivity");
+    const std::string regStr = getOpt(args, "--regions");
+    if (!regStr.empty()) io.regions = parseStrictInt(regStr, "--regions");
+    io.selection = parseSelectionOpt(args);
+    io.collectDiagnostics = hasFlag(args, "--diagnostics");
 
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source, ro);
     const auto idx = d2::analysis::scanSource(reader, io);
     const auto& inf = reader.info();
+
+    auto safeNum = [](double v) -> std::string {
+        return std::isfinite(v) ? d2::core::json::number(v) : "null";
+    };
 
     std::ostringstream js;
     js << "{\n";
     js << "  \"schemaVersion\": " << d2::core::kSchemaVersion << ",\n";
     js << "  \"engineRevision\": " << d2::core::json::quote(d2::core::kEngineRevision) << ",\n";
     js << "  \"analysisVersion\": " << d2::core::json::quote(d2::core::kAnalysisVersion) << ",\n";
+    js << "  \"sourceSelectionVersion\": "
+       << d2::core::json::quote(d2::analysis::selectionVersionString(idx.selectionVersion)) << ",\n";
+    js << "  \"featureVersion\": " << d2::core::json::quote(idx.featureVersion) << ",\n";
     js << "  \"inputFingerprint\": " << d2::core::json::quote(inf.contentFingerprint) << ",\n";
     js << "  \"role\": \"SOURCE\",\n";
     js << "  \"firstFrame\": " << inf.firstSourceFrame << ",\n";
@@ -386,23 +418,77 @@ int cmdInspect(const std::vector<std::string>& args) {
     js << "  \"engineFrames\": " << inf.engineFrames << ",\n";
     js << "  \"silent\": " << (idx.silent ? "true" : "false") << ",\n";
     js << "  \"probeCount\": " << idx.probes.size() << ",\n";
-    js << "  \"scanMs\": " << d2::core::json::number(idx.scanMs) << ",\n";
-    js << "  \"shortlistMs\": " << d2::core::json::number(idx.shortlistMs) << ",\n";
-    js << "  \"parameters\": {\"sensitivity\": " << d2::core::json::number(io.sensitivity)
+    js << "  \"effectiveRegions\": " << idx.effectiveRegions << ",\n";
+    js << "  \"coarseBudget\": " << idx.coarseBudget << ",\n";
+    js << "  \"detailBudget\": " << idx.detailBudget << ",\n";
+    js << "  \"coarseCount\": " << idx.coarseCount << ",\n";
+    js << "  \"detailedCount\": " << idx.detailedCount << ",\n";
+    js << "  \"finalCount\": " << idx.candidates.size() << ",\n";
+    js << "  \"nearDuplicateCount\": " << idx.nearDuplicateCount << ",\n";
+    js << "  \"pathPassCounts\": {\"attack\": " << idx.pathPassCounts[0]
+       << ", \"sustain\": " << idx.pathPassCounts[1]
+       << ", \"friction\": " << idx.pathPassCounts[2]
+       << ", \"tail\": " << idx.pathPassCounts[3]
+       << ", \"transition\": " << idx.pathPassCounts[4] << "},\n";
+    js << "  \"scanMs\": " << safeNum(idx.scanMs) << ",\n";
+    js << "  \"selectMs\": " << safeNum(idx.selectMs) << ",\n";
+    js << "  \"measureMs\": " << safeNum(idx.measureMs) << ",\n";
+    js << "  \"shortlistMs\": " << safeNum(idx.shortlistMs) << ",\n";
+    js << "  \"extraMemoryBytes\": " << idx.extraMemoryBytes << ",\n";
+    if (io.collectDiagnostics) {
+        js << "  \"diagnostics\": {\"rejectedBelowFloor\": " << idx.diagnostics.rejectedBelowFloor
+           << ", \"rejectedTimeOverlap\": " << idx.diagnostics.rejectedTimeOverlap
+           << ", \"rejectedNearTimbre\": " << idx.diagnostics.rejectedNearTimbre
+           << ", \"rejectedBudget\": " << idx.diagnostics.rejectedBudget
+           << ", \"rejectedInsufficientObs\": " << idx.diagnostics.rejectedInsufficientObs << "},\n";
+    }
+    js << "  \"parameters\": {\"sensitivity\": " << safeNum(io.sensitivity)
        << ", \"regions\": " << io.regions << "},\n";
     js << "  \"status\": " << d2::core::json::quote(idx.silent ? "SILENT" : "OK") << ",\n";
     js << "  \"candidates\": [\n";
     for (std::size_t i = 0; i < idx.candidates.size(); ++i) {
         const auto& c = idx.candidates[i];
+        const auto& sf = c.sourceFeatures;
         js << "    {\n";
         js << "      \"id\": " << d2::core::json::quote(c.id) << ",\n";
         js << "      \"kind\": " << d2::core::json::quote(c.attack ? "attack" : "sustained") << ",\n";
         js << "      \"binIndex\": " << c.binIndex << ",\n";
         js << "      \"binStartFrame\": " << c.binStartFrame << ",\n";
         js << "      \"impactFrame\": " << c.impactFrame << ",\n";
-        js << "      \"score\": " << d2::core::json::number(c.score) << ",\n";
-        js << "      \"centroidHz\": " << d2::core::json::number(c.timbre.spectralCentroidHz) << ",\n";
-        js << "      \"flatness\": " << d2::core::json::number(c.timbre.spectralFlatness) << "\n";
+        js << "      \"sourceFrame\": " << c.sourceFrame << ",\n";
+        js << "      \"score\": " << safeNum(c.score) << ",\n";
+        js << "      \"selectionUtility\": " << safeNum(c.selectionUtility) << ",\n";
+        js << "      \"centroidHz\": " << safeNum(sf.hasDetailedFeatures ? sf.centroidHz : c.timbre.spectralCentroidHz) << ",\n";
+        js << "      \"flatness\": " << safeNum(sf.hasDetailedFeatures ? sf.flatness : c.timbre.spectralFlatness) << ",\n";
+        js << "      \"evidence\": [";
+        for (std::size_t k = 0; k < 5; ++k) js << (k ? ", " : "") << safeNum(sf.evidence[k]);
+        js << "],\n";
+        js << "      \"affinity\": [";
+        for (std::size_t k = 0; k < 4; ++k) js << (k ? ", " : "") << safeNum(sf.affinity[k]);
+        js << "],\n";
+        js << "      \"bandShare\": [";
+        for (std::size_t k = 0; k < 6; ++k) js << (k ? ", " : "") << safeNum(sf.bandShare[k]);
+        js << "],\n";
+        js << "      \"low40to90\": " << safeNum(sf.low40to90) << ",\n";
+        js << "      \"low90to180\": " << safeNum(sf.low90to180) << ",\n";
+        js << "      \"decayMs\": [";
+        for (std::size_t k = 0; k < 4; ++k) js << (k ? ", " : "") << (sf.decayValid[k] ? safeNum(sf.decayMs[k]) : "null");
+        js << "],\n";
+        js << "      \"decayValid\": [";
+        for (std::size_t k = 0; k < 4; ++k) js << (k ? ", " : "") << (sf.decayValid[k] ? "true" : "false");
+        js << "],\n";
+        js << "      \"decayMeasured\": [";
+        for (std::size_t k = 0; k < 4; ++k) js << (k ? ", " : "") << (sf.decayMeasured[k] ? "true" : "false");
+        js << "],\n";
+        js << "      \"earlyRatio\": " << safeNum(sf.earlyRatio) << ",\n";
+        js << "      \"periodicity\": " << (sf.periodicityValid ? safeNum(sf.periodicity) : "null") << ",\n";
+        js << "      \"stereoCorr\": " << (sf.stereoValid ? safeNum(sf.stereoCorr) : "null") << ",\n";
+        js << "      \"observedMs\": " << safeNum(sf.observedMs) << ",\n";
+        js << "      \"usedWindowMask\": " << static_cast<int>(sf.usedWindowMask) << ",\n";
+        js << "      \"truncationReason\": " << d2::core::json::quote(sf.truncationReason) << ",\n";
+        js << "      \"nearestId\": " << (sf.nearestId.empty() ? "null" : d2::core::json::quote(sf.nearestId)) << ",\n";
+        js << "      \"nearestDistance\": " << (sf.nearestDistance >= 0.0f ? safeNum(sf.nearestDistance) : "null") << ",\n";
+        js << "      \"nearDuplicate\": " << (sf.nearDuplicate ? "true" : "false") << "\n";
         js << "    }" << (i + 1 < idx.candidates.size() ? "," : "") << "\n";
     }
     js << "  ]\n}\n";
@@ -425,8 +511,15 @@ int cmdCompare(const std::vector<std::string>& args) {
     if (auto s = getOpt(args, "--punch"); !s.empty()) p.punch = parseStrictDouble(s, "--punch");
     if (auto s = getOpt(args, "--decay"); !s.empty()) p.decay = parseStrictDouble(s, "--decay");
 
-    const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
-    const auto idx = d2::analysis::scanSource(reader);
+    d2::io::ReadOptions ro;
+    if (auto s = getOpt(args, "--first"); !s.empty()) ro.firstFrame = std::stoll(s);
+    if (auto s = getOpt(args, "--end"); !s.empty()) ro.endFrame = std::stoll(s);
+    d2::analysis::IndexOptions iopts;
+    if (auto s = getOpt(args, "--sensitivity"); !s.empty()) iopts.sensitivity = parseStrictDouble(s, "--sensitivity");
+    iopts.selection = parseSelectionOpt(args);
+
+    const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source, ro);
+    const auto idx = d2::analysis::scanSource(reader, iopts);
     const auto it = std::find_if(idx.candidates.begin(), idx.candidates.end(),
                                  [&](const auto& c) { return c.id == candId; });
     if (it == idx.candidates.end()) {
@@ -526,11 +619,15 @@ int cmdBench(const std::vector<std::string>& args) {
     std::size_t lastProbes = 0;
     d2::io::SourceInfo lastInfo;
 
+    const auto selVer = parseSelectionOpt(args);
+    d2::analysis::IndexOptions iopts;
+    iopts.selection = selVer;
+
     for (int r = 0; r < repeat; ++r) {
         const auto t0 = Clock::now();
         d2::io::WavSourceReader reader(srcPath, d2::core::Role::Source);
         const auto t1 = Clock::now();
-        const auto idx = d2::analysis::scanSource(reader);
+        const auto idx = d2::analysis::scanSource(reader, iopts);
         double stnAcc = 0.0;
         double prvAcc = 0.0;
         for (const auto& c : idx.candidates) {
@@ -604,7 +701,9 @@ int cmdExportKit(const std::vector<std::string>& args) {
     const auto fmt = (fmtStr == "pcm24") ? d2::io::WavFormat::Pcm24 : d2::io::WavFormat::Float32;
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
     d2::app::PreparationService prep;
-    const auto index = prep.scan(reader);
+    d2::analysis::IndexOptions iopts;
+    iopts.selection = parseSelectionOpt(args);
+    const auto index = prep.scan(reader, iopts);
     const auto& idx = *index;
     const auto& inf = reader.info();
     const auto macros = parseMacrosFromArgs(args);
@@ -655,7 +754,9 @@ int cmdResynth(const std::vector<std::string>& args) {
                 "Multiple --source inputs must share the same internal engine sample rate");
         }
         inputFingerprints.push_back(srcReader.info().contentFingerprint);
-        const auto index = prep.scan(srcReader);
+        d2::analysis::IndexOptions iopts;
+        iopts.selection = parseSelectionOpt(args);
+        const auto index = prep.scan(srcReader, iopts);
         const auto& srcIdx = *index;
         for (const auto& c : srcIdx.candidates) {
             auto mat = prep.material(srcReader, srcIdx, c, macros);
