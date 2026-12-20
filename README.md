@@ -2,6 +2,10 @@
 
 `drumulizer-ver.2`는 `Drumulizer-Codex-Kit`의 검증된 C++20 Fuzzy STN 기준 구현(`Drumulizer-DSP/`)을 보존한 채, 오프라인 타악기 음색 변환·재합성 엔진과 CLI 도구를 전면 재설계한 저장소입니다.
 
+## 사운드 엔진 개발 계획
+
+[개발 로드맵 · SOUND-P0~P8](docs/spec/SOUND_ROADMAP.md)과 [SOUND-P0 구현 요구사항](docs/spec/SOUND_P0.md)에서 캐시, 렌더 후 음색 측정, Transfer 감쇠 보정의 범위와 검증 기준을 확인할 수 있습니다.
+
 ## 원칙
 
 - **완전 오프라인**: 런타임 네트워크 호출, 서버, 원격 폰트, 텔레메트리, 자동 업데이트 0건
@@ -41,7 +45,7 @@ ctest --test-dir build -C Release --output-on-failure
 .\build\Release\drumulizer-lab.exe compare --source "input.wav" --candidate-id "<ID>" --out "runs/compare"
 .\build\Release\drumulizer-lab.exe bench --source "long.wav" --repeat 3 --out "runs/metrics.json"
 .\build\Release\drumulizer-lab.exe export-kit --source "input.wav" --out "runs/kit" --format float32
-.\build\Release\drumulizer-lab.exe resynth --source "source.wav" --target "target.wav" --out "runs/resynth" --fidelity 70
+.\build\Release\drumulizer-lab.exe resynth --source "source.wav" --target "target.wav" --out "runs/resynth" --fidelity 0.7
 ```
 
 ## 미정 / 미실시 사항
