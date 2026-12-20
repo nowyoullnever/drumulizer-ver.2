@@ -35,3 +35,6 @@ Desktop.ini
 node_modules/
 
 build-ui/
+build-stability/
+build-transport-checks-before/
+build-transport-checks-after/

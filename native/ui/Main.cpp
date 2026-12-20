@@ -21,6 +21,8 @@ public:
             else if (t == "--source") opts.initialSource = next();
             else if (t == "--target") opts.initialTarget = next();
             else if (t == "--details") opts.openDetails = true;
+            else if (t == "--shortcuts") opts.openShortcuts = true;
+            else if (t == "--audio-modal") opts.openAudioModal = true;
             else if (t == "--size") {
                 const auto sz = next();
                 const auto x = sz.indexOfChar('x');
@@ -45,8 +47,8 @@ private:
         MainWindow(const juce::String& name, const d2::ui::LaunchOptions& opts)
             : DocumentWindow(name, juce::Colour(d2::ui::v1::inkset::paper), DocumentWindow::allButtons) {
             setUsingNativeTitleBar(true);
-            auto* content = new d2::ui::MainComponent(opts);
-            setContentOwned(content, true);
+            content_ = new d2::ui::MainComponent(opts);
+            setContentOwned(content_, true);
             setResizable(true, true);
             setResizeLimits(920, 680, 3840, 2160);
 
@@ -62,10 +64,13 @@ private:
         }
 
         void closeButtonPressed() override {
-            juce::JUCEApplication::getInstance()->systemRequestedQuit();
+            if (!content_ || content_->requestClose()) {
+                juce::JUCEApplication::getInstance()->systemRequestedQuit();
+            }
         }
 
     private:
+        d2::ui::MainComponent* content_ = nullptr;
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainWindow)
     };
 

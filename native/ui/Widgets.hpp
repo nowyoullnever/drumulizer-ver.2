@@ -2,6 +2,7 @@
 
 #include "Copy.hpp"
 #include "PrintLook.hpp"
+#include "StabilityPolicy.hpp"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -184,28 +185,42 @@ public:
     }
 };
 
-// Slim loaded-input row: role chip + middle-elided filename (click to replace) + speaker preview.
+// Slim loaded-input row: role chip + middle-elided filename (click to replace) + range/menu + speaker preview.
 class InputRow final : public juce::Component {
 public:
     std::function<void()> onReplace;
     std::function<void()> onPreview;
+    std::function<void()> onMoreMenu;
 
     InputRow() {
         addAndMakeVisible(replaceBtn_);
         replaceBtn_.onClick = [this] { if (onReplace) onReplace(); };
+        addAndMakeVisible(moreBtn_);
+        moreBtn_.onClick = [this] { if (onMoreMenu) onMoreMenu(); };
         addAndMakeVisible(previewBtn_);
         previewBtn_.onClick = [this] { if (onPreview) onPreview(); };
     }
 
     void setData(const juce::String& roleText, const juce::String& fileName,
                  const juce::String& fullPath, const juce::String& changeHint,
-                 const juce::String& previewA11y, bool isTarget) {
+                 const juce::String& previewA11y, bool isTarget,
+                 const juce::String& moreA11y = {}) {
         role_ = roleText;
         isTarget_ = isTarget;
-        replaceBtn_.setButtonText(elideFileNameMiddle(fileName, 44));
+        replaceBtn_.setButtonText(elideFileNameMiddle(fileName, 40));
         replaceBtn_.setTooltip(fullPath + "\n" + changeHint);
         previewBtn_.setTooltip(previewA11y);
         previewBtn_.setTitle(previewA11y);
+        if (moreA11y.isNotEmpty()) {
+            moreBtn_.setTooltip(moreA11y);
+            moreBtn_.setTitle(moreA11y);
+        }
+        repaint();
+    }
+
+    void setBusy(bool busy) {
+        if (busy_ == busy) return;
+        busy_ = busy;
         repaint();
     }
 
@@ -215,36 +230,44 @@ public:
         repaint();
     }
 
+    void mouseUp(const juce::MouseEvent& e) override {
+        if (e.mods.isPopupMenu() && onMoreMenu) onMoreMenu();
+    }
+
     void paint(juce::Graphics& g) override {
         auto card = getLocalBounds().reduced(0, 0).withTrimmedRight(2).withTrimmedBottom(2);
         patterns::drawPanelBox(g, card, dragOver_ ? col::orange() : col::paperLight(), false);
 
         // Role swatch bar
         auto chip = juce::Rectangle<int>(card.getX(), card.getY(), 110, card.getHeight());
-        g.setColour(isTarget_ ? col::cobalt() : col::tomato());
+        g.setColour(busy_ ? col::mustard() : (isTarget_ ? col::cobalt() : col::tomato()));
         g.fillRect(chip);
         g.setColour(col::ink());
         g.fillRect(chip.getRight() - 2, chip.getY(), 2, chip.getHeight());
 
         auto* lf = dynamic_cast<PrintLook*>(&getLookAndFeel());
         g.setFont(lf ? lf->font(15.0f) : juce::Font(juce::FontOptions(15.0f)));
-        g.setColour(col::paperLight());
+        g.setColour(busy_ ? col::ink() : col::paperLight());
         g.drawText(role_, chip.reduced(6, 0), juce::Justification::centred, false);
     }
 
     void resized() override {
         auto card = getLocalBounds().withTrimmedRight(2).withTrimmedBottom(2);
         auto inner = card.withTrimmedLeft(116).reduced(4, 5);
-        previewBtn_.setBounds(inner.removeFromRight(40));
-        inner.removeFromRight(6);
+        previewBtn_.setBounds(inner.removeFromRight(38));
+        inner.removeFromRight(4);
+        moreBtn_.setBounds(inner.removeFromRight(34));
+        inner.removeFromRight(4);
         replaceBtn_.setBounds(inner);
     }
 
 private:
     juce::String role_;
     bool isTarget_ = false;
+    bool busy_ = false;
     bool dragOver_ = false;
     juce::TextButton replaceBtn_;
+    juce::TextButton moreBtn_{"..."};
     SpeakerButton previewBtn_;
 };
 
@@ -264,13 +287,54 @@ public:
     void setHeaderText(const juce::String& resultLabel, const juce::String& dragLabel,
                        const juce::String& dragHint) {
         resultLabel_ = resultLabel;
-        dragBtn_.setButtonText(dragLabel);
+        dragLabel_ = dragLabel;
+        dragBtn_.setButtonText(preparingWav_ ? preparingLabel_ : dragLabel_);
         dragBtn_.setTooltip(dragHint);
-        dragBtn_.setTitle(dragLabel);
-        repaint(getLocalBounds().removeFromTop(28));
+        dragBtn_.setTitle(dragBtn_.getButtonText());
+        repaint(getLocalBounds().removeFromTop(34));
     }
 
-    void setDragEnabled(bool enabled) { dragBtn_.setEnabled(enabled); }
+    void setPreparingWav(bool preparing, const juce::String& preparingLabel) {
+        preparingWav_ = preparing;
+        preparingLabel_ = preparingLabel;
+        dragBtn_.setButtonText(preparing ? preparingLabel_ : dragLabel_);
+        repaint(getLocalBounds().removeFromTop(34));
+    }
+
+    void setProcessingMessage(const juce::String& msg) {
+        if (processingMsg_ == msg) return;
+        processingMsg_ = msg;
+        repaint();
+    }
+
+    void setPendingBadge(const juce::String& badge) {
+        if (pendingBadge_ == badge) return;
+        pendingBadge_ = badge;
+        repaint(getLocalBounds().removeFromTop(34));
+    }
+
+    void setExternalDropHover(stable::Drop target, bool isResynth,
+                              const juce::String& srcTitle, const juce::String& srcFile,
+                              const juce::String& tgtTitle, const juce::String& tgtFile) {
+        if (extDrop_ == target && extResynth_ == isResynth &&
+            extSrcTitle_ == srcTitle && extSrcFile_ == srcFile &&
+            extTgtTitle_ == tgtTitle && extTgtFile_ == tgtFile) return;
+        extDrop_ = target;
+        extResynth_ = isResynth;
+        extSrcTitle_ = srcTitle;
+        extSrcFile_ = srcFile;
+        extTgtTitle_ = tgtTitle;
+        extTgtFile_ = tgtFile;
+        repaint();
+    }
+
+    void clearExternalDropHover() {
+        if (extDrop_ == stable::Drop::Reject) return;
+        extDrop_ = stable::Drop::Reject;
+        repaint();
+    }
+
+    void setDragEnabled(bool enabled) { dragBtn_.setEnabled(enabled && !preparingWav_); }
 
     void setPeaks(std::vector<float> peaks, bool isResynth) {
         peaks_ = std::move(peaks);
@@ -292,8 +356,12 @@ public:
         }
     }
 
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (e.eventComponent == &dragBtn_) dragStarted_ = false;
+    }
+
     void mouseDrag(const juce::MouseEvent& e) override {
-        if (e.eventComponent == &dragBtn_ && dragBtn_.isEnabled() &&
+        if (e.eventComponent == &dragBtn_ && dragBtn_.isEnabled() && !preparingWav_ &&
             !dragStarted_ && e.getDistanceFromDragStart() >= 6 && dragFileProvider) {
             dragStarted_ = true;
             const auto f = dragFileProvider();
@@ -308,7 +376,7 @@ public:
 
     void resized() override {
         auto top = getLocalBounds().reduced(10, 6).removeFromTop(30);
-        dragBtn_.setBounds(top.removeFromRight(124));
+        dragBtn_.setBounds(top.removeFromRight(142));
         rebuildCache();
     }
 
@@ -317,10 +385,20 @@ public:
         patterns::drawPanelBox(g, card, col::paperLight(), true);
 
         auto* lf = dynamic_cast<PrintLook*>(&getLookAndFeel());
-        g.setFont(lf ? lf->font(16.0f) : juce::Font(juce::FontOptions(16.0f)));
+        auto makeFont = [&](float sz) { return lf ? lf->font(sz) : juce::Font(juce::FontOptions(sz)); };
+
+        g.setFont(makeFont(16.0f));
         g.setColour(col::ink());
-        g.drawText(resultLabel_, card.getX() + 12, card.getY() + 6, 180, 28,
+        g.drawText(resultLabel_, card.getX() + 12, card.getY() + 6, 120, 28,
                    juce::Justification::centredLeft, false);
+
+        if (pendingBadge_.isNotEmpty()) {
+            g.setColour(col::cobalt());
+            g.setFont(makeFont(14.0f));
+            g.drawText(pendingBadge_, card.getX() + 130, card.getY() + 6,
+                       std::max(40, card.getWidth() - 290), 28,
+                       juce::Justification::centredLeft, true);
+        }
 
         const auto wave = waveRect();
         if (cache_.isValid()) {
@@ -333,14 +411,91 @@ public:
         }
 
         // Playhead line (tomato 2px + top triangle marker)
-        const int px = wave.getX() + static_cast<int>(progress_ * wave.getWidth());
-        g.setColour(col::tomato());
-        g.fillRect(px - 1, wave.getY() + 1, 2, wave.getHeight() - 2);
-        juce::Path tri;
-        tri.addTriangle(static_cast<float>(px - 5), static_cast<float>(wave.getY()),
-                        static_cast<float>(px + 5), static_cast<float>(wave.getY()),
-                        static_cast<float>(px), static_cast<float>(wave.getY() + 8));
-        g.fillPath(tri);
+        if (!peaks_.empty()) {
+            const int px = wave.getX() + static_cast<int>(progress_ * wave.getWidth());
+            g.setColour(col::tomato());
+            g.fillRect(px - 1, wave.getY() + 1, 2, wave.getHeight() - 2);
+            juce::Path tri;
+            tri.addTriangle(static_cast<float>(px - 5), static_cast<float>(wave.getY()),
+                            static_cast<float>(px + 5), static_cast<float>(wave.getY()),
+                            static_cast<float>(px), static_cast<float>(wave.getY() + 8));
+            g.fillPath(tri);
+        }
+
+        // Inline processing stage overlay when waiting for first result or rendering
+        if (processingMsg_.isNotEmpty()) {
+            const int bw = std::min(wave.getWidth() - 24, 340);
+            const auto pill = wave.withSizeKeepingCentre(bw, 36);
+            g.setColour(col::paperLight().withAlpha(0.92f));
+            g.fillRect(pill);
+            g.setColour(col::cobalt());
+            g.drawRect(pill, 2);
+            g.setFont(makeFont(15.0f));
+            g.drawText(processingMsg_, pill.reduced(8, 0), juce::Justification::centred, true);
+        }
+
+        // Dynamic external drag-drop split overlay (P0/P1 §5.2)!
+        if (extDrop_ != stable::Drop::Reject) {
+            if (!extResynth_) {
+                g.setColour(col::tomato().withAlpha(0.24f));
+                g.fillRect(wave);
+                g.setColour(col::tomato());
+                g.drawRect(wave, 3);
+                g.setFont(makeFont(20.0f));
+                g.drawText(extSrcTitle_, wave.getX() + 12, wave.getCentreY() - 24, wave.getWidth() - 24, 26,
+                           juce::Justification::centred, true);
+                if (extSrcFile_.isNotEmpty()) {
+                    g.setColour(col::ink());
+                    g.setFont(makeFont(14.0f));
+                    g.drawText(elideFileNameMiddle(extSrcFile_, 38),
+                               wave.getX() + 12, wave.getCentreY() + 6, wave.getWidth() - 24, 22,
+                               juce::Justification::centred, true);
+                }
+            } else {
+                const int halfW = wave.getWidth() / 2;
+                const auto leftR = wave.withWidth(halfW);
+                const auto rightR = wave.withTrimmedLeft(halfW);
+                const bool hitL = (extDrop_ == stable::Drop::Source);
+                const bool hitR = (extDrop_ == stable::Drop::Target);
+
+                g.setColour(col::tomato().withAlpha(hitL ? 0.30f : 0.10f));
+                g.fillRect(leftR);
+                g.setColour(col::cobalt().withAlpha(hitR ? 0.30f : 0.10f));
+                g.fillRect(rightR);
+
+                g.setColour(hitL ? col::tomato() : col::inkSoft());
+                g.drawRect(leftR, hitL ? 3 : 1);
+                g.setColour(hitR ? col::cobalt() : col::inkSoft());
+                g.drawRect(rightR, hitR ? 3 : 1);
+
+                g.setColour(col::ink());
+                g.fillRect(rightR.getX() - 1, wave.getY(), 2, wave.getHeight());
+
+                g.setFont(makeFont(17.0f));
+                g.setColour(hitL ? col::tomato() : col::ink());
+                g.drawText(extSrcTitle_, leftR.getX() + 8, leftR.getCentreY() - 22, leftR.getWidth() - 16, 24,
+                           juce::Justification::centred, true);
+                g.setFont(makeFont(13.0f));
+                g.setColour(col::ink());
+                if (extSrcFile_.isNotEmpty()) {
+                    g.drawText(elideFileNameMiddle(extSrcFile_, 26),
+                               leftR.getX() + 8, leftR.getCentreY() + 6, leftR.getWidth() - 16, 20,
+                               juce::Justification::centred, true);
+                }
+
+                g.setFont(makeFont(17.0f));
+                g.setColour(hitR ? col::cobalt() : col::ink());
+                g.drawText(extTgtTitle_, rightR.getX() + 8, rightR.getCentreY() - 22, rightR.getWidth() - 16, 24,
+                           juce::Justification::centred, true);
+                g.setFont(makeFont(13.0f));
+                g.setColour(col::ink());
+                if (extTgtFile_.isNotEmpty()) {
+                    g.drawText(elideFileNameMiddle(extTgtFile_, 26),
+                               rightR.getX() + 8, rightR.getCentreY() + 6, rightR.getWidth() - 16, 20,
+                               juce::Justification::centred, true);
+                }
+            }
+        }
     }
 
 private:
@@ -381,17 +536,26 @@ private:
     }
 
     juce::String resultLabel_;
+    juce::String dragLabel_{"WAV"};
+    juce::String preparingLabel_{"WAV..."};
+    juce::String processingMsg_;
+    juce::String pendingBadge_;
+    bool preparingWav_ = false;
     juce::TextButton dragBtn_{"WAV"};
     std::vector<float> peaks_;
     bool isResynth_ = false;
     double progress_ = 0.0;
     bool dragStarted_ = false;
+    stable::Drop extDrop_ = stable::Drop::Reject;
+    bool extResynth_ = false;
+    juce::String extSrcTitle_, extSrcFile_, extTgtTitle_, extTgtFile_;
     juce::Image cache_;
 };
 
 // Interactive 2D Material XY Pad — commits ONLY on mouseUp / doubleClick (START_HERE.md 5.3).
 class MaterialPad2D final : public juce::Component {
 public:
+    std::function<void()> onGestureStart;
     std::function<void(double x, double y, bool commit)> onChange;
 
     MaterialPad2D() { setWantsKeyboardFocus(true); }
@@ -441,14 +605,33 @@ public:
         if (hasKeyboardFocus(true)) patterns::drawFocusRing(g, b);
     }
 
-    void mouseDown(const juce::MouseEvent& e) override { updateFrom(e, false); }
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (onGestureStart) onGestureStart();
+        updateFrom(e, false);
+    }
     void mouseDrag(const juce::MouseEvent& e) override { updateFrom(e, false); }
     void mouseUp(const juce::MouseEvent& e) override { updateFrom(e, true); }
     void mouseDoubleClick(const juce::MouseEvent&) override {
+        if (onGestureStart) onGestureStart();
         x_ = 0.0;
         y_ = 0.0;
         repaint();
         if (onChange) onChange(0.0, 0.0, true);
+    }
+    bool keyPressed(const juce::KeyPress& k) override {
+        const double step = k.getModifiers().isShiftDown() ? 0.2 : 0.05;
+        double dx = 0.0, dy = 0.0;
+        if (k == juce::KeyPress::leftKey) dx = -step;
+        else if (k == juce::KeyPress::rightKey) dx = step;
+        else if (k == juce::KeyPress::upKey) dy = -step;
+        else if (k == juce::KeyPress::downKey) dy = step;
+        else return false;
+        if (onGestureStart) onGestureStart();
+        x_ = std::clamp(x_ + dx, -1.0, 1.0);
+        y_ = std::clamp(y_ + dy, -1.0, 1.0);
+        repaint();
+        if (onChange) onChange(x_, y_, true);
+        return true;
     }
 
 private:
@@ -626,6 +809,179 @@ private:
     bool down_ = false;
     bool dragging_ = false;
     GlyphMenuButton menuBtn_;
+};
+
+// Top-layer modal overlay host (P0 §4.1):
+// Always positioned independently of MainComponent empty/result branches, blocks clicks/drags behind it,
+// draws dim scrim and print panel frame in its own paint(), and hosts all modal children cleanly.
+class OverlayHost final : public juce::Component {
+public:
+    std::function<void()> onBackgroundClick;
+    std::function<void(juce::Graphics&, juce::Rectangle<int>)> onPaintCard;
+    std::function<void(juce::Rectangle<int>)> onLayoutCard;
+
+    OverlayHost() {
+        setInterceptsMouseClicks(true, true);
+        setFocusContainerType(FocusContainerType::focusContainer);
+    }
+
+    void setCardBounds(juce::Rectangle<int> card) {
+        card_ = card;
+        if (onLayoutCard) onLayoutCard(card_);
+        repaint();
+    }
+
+    juce::Rectangle<int> cardBounds() const noexcept { return card_; }
+
+    void paint(juce::Graphics& g) override {
+        g.setColour(col::ink().withAlpha(0.58f));
+        g.fillRect(getLocalBounds());
+        if (!card_.isEmpty()) {
+            patterns::drawPanelBox(g, card_, col::paperLight(), true);
+            g.setColour(col::ink());
+            g.fillRect(card_.getX(), card_.getY() + 42, card_.getWidth(), 2);
+            if (onPaintCard) onPaintCard(g, card_);
+        }
+    }
+
+    void resized() override {
+        if (onLayoutCard) onLayoutCard(card_);
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override {
+        if (!card_.contains(e.getPosition()) && onBackgroundClick) {
+            onBackgroundClick();
+        }
+    }
+
+private:
+    juce::Rectangle<int> card_;
+};
+
+// Interactive Range Editor waveform canvas (min/max peaks, start/end handles, body pan, wheel zoom).
+class RangeWaveformCanvas final : public juce::Component {
+public:
+    std::function<void(std::int64_t firstFrame, std::int64_t endFrame)> onRangeChanged;
+
+    void setOverview(std::vector<float> mins, std::vector<float> maxs,
+                     std::int64_t totalFrames, std::int64_t selFirst, std::int64_t selEnd) {
+        mins_ = std::move(mins);
+        maxs_ = std::move(maxs);
+        totalFrames_ = std::max<std::int64_t>(1, totalFrames);
+        viewStart_ = 0.0;
+        viewSpan_ = 1.0;
+        selFirst_ = std::clamp<std::int64_t>(selFirst, 0, totalFrames_);
+        selEnd_ = std::clamp<std::int64_t>(selEnd, selFirst_, totalFrames_);
+        repaint();
+    }
+
+    void setSelection(std::int64_t first, std::int64_t end) {
+        selFirst_ = std::clamp<std::int64_t>(first, 0, totalFrames_);
+        selEnd_ = std::clamp<std::int64_t>(end, selFirst_, totalFrames_);
+        repaint();
+    }
+
+    void paint(juce::Graphics& g) override {
+        const auto b = getLocalBounds().reduced(1);
+        g.setColour(col::paperLight());
+        g.fillRect(b);
+
+        if (!mins_.empty() && mins_.size() == maxs_.size()) {
+            const float mid = static_cast<float>(b.getCentreY());
+            const float halfH = static_cast<float>(b.getHeight()) * 0.44f;
+            const std::size_t n = mins_.size();
+            g.setColour(col::ink());
+            for (int x = 0; x < b.getWidth(); ++x) {
+                const double norm = viewStart_ + (static_cast<double>(x) / std::max(1, b.getWidth())) * viewSpan_;
+                if (norm < 0.0 || norm >= 1.0) continue;
+                const std::size_t idx = std::min(n - 1, static_cast<std::size_t>(norm * static_cast<double>(n)));
+                const float y1 = mid - maxs_[idx] * halfH;
+                const float y2 = mid - mins_[idx] * halfH;
+                g.fillRect(b.getX() + x, static_cast<int>(y1), 1, std::max(1, static_cast<int>(y2 - y1)));
+            }
+        }
+
+        const int x0 = frameToX(selFirst_);
+        const int x1 = frameToX(selEnd_);
+        // Shade unselected regions
+        g.setColour(col::ink().withAlpha(0.28f));
+        if (x0 > b.getX()) g.fillRect(b.getX(), b.getY(), std::min(b.getWidth(), x0 - b.getX()), b.getHeight());
+        if (x1 < b.getRight()) g.fillRect(std::max(b.getX(), x1), b.getY(), b.getRight() - std::max(b.getX(), x1), b.getHeight());
+
+        // Selection border + handles
+        const int sx0 = std::clamp(x0, b.getX(), b.getRight() - 1);
+        const int sx1 = std::clamp(x1, sx0 + 1, b.getRight());
+        g.setColour(col::tomato());
+        g.fillRect(sx0 - 2, b.getY(), 4, b.getHeight());
+        g.fillRect(sx1 - 2, b.getY(), 4, b.getHeight());
+        g.drawRect(sx0, b.getY(), std::max(1, sx1 - sx0), b.getHeight(), 2);
+
+        g.setColour(col::ink());
+        g.drawRect(b, 2);
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override {
+        const int x0 = frameToX(selFirst_);
+        const int x1 = frameToX(selEnd_);
+        dragStartFirst_ = selFirst_;
+        dragStartEnd_ = selEnd_;
+        dragStartX_ = e.x;
+        if (std::abs(e.x - x0) <= 10) dragMode_ = DragMode::Start;
+        else if (std::abs(e.x - x1) <= 10) dragMode_ = DragMode::End;
+        else if (e.x > x0 && e.x < x1) dragMode_ = DragMode::Move;
+        else dragMode_ = DragMode::None;
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override {
+        if (dragMode_ == DragMode::None) return;
+        const std::int64_t df = xToFrame(e.x) - xToFrame(dragStartX_);
+        if (dragMode_ == DragMode::Start) {
+            selFirst_ = std::clamp<std::int64_t>(dragStartFirst_ + df, 0, selEnd_ - 1);
+        } else if (dragMode_ == DragMode::End) {
+            selEnd_ = std::clamp<std::int64_t>(dragStartEnd_ + df, selFirst_ + 1, totalFrames_);
+        } else if (dragMode_ == DragMode::Move) {
+            const std::int64_t len = dragStartEnd_ - dragStartFirst_;
+            const std::int64_t nf = std::clamp<std::int64_t>(dragStartFirst_ + df, 0, totalFrames_ - len);
+            selFirst_ = nf;
+            selEnd_ = nf + len;
+        }
+        repaint();
+        if (onRangeChanged) onRangeChanged(selFirst_, selEnd_);
+    }
+
+    void mouseUp(const juce::MouseEvent&) override { dragMode_ = DragMode::None; }
+
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override {
+        if (std::abs(w.deltaY) < 1e-4f) return;
+        const double focusNorm = viewStart_ + (static_cast<double>(e.x) / std::max(1, getWidth())) * viewSpan_;
+        const double factor = (w.deltaY > 0) ? 0.75 : 1.3333;
+        viewSpan_ = std::clamp(viewSpan_ * factor, 0.01, 1.0);
+        const double frac = static_cast<double>(e.x) / std::max(1, getWidth());
+        viewStart_ = std::clamp(focusNorm - frac * viewSpan_, 0.0, 1.0 - viewSpan_);
+        repaint();
+    }
+
+private:
+    enum class DragMode { None, Start, End, Move };
+    int frameToX(std::int64_t f) const {
+        const double norm = static_cast<double>(f) / static_cast<double>(std::max<std::int64_t>(1, totalFrames_));
+        return static_cast<int>(((norm - viewStart_) / std::max(1e-6, viewSpan_)) * getWidth());
+    }
+    std::int64_t xToFrame(int x) const {
+        const double norm = viewStart_ + (static_cast<double>(x) / std::max(1, getWidth())) * viewSpan_;
+        return std::clamp<std::int64_t>(static_cast<std::int64_t>(std::llround(norm * totalFrames_)), 0, totalFrames_);
+    }
+
+    std::vector<float> mins_, maxs_;
+    std::int64_t totalFrames_ = 1;
+    std::int64_t selFirst_ = 0;
+    std::int64_t selEnd_ = 1;
+    double viewStart_ = 0.0;
+    double viewSpan_ = 1.0;
+    DragMode dragMode_ = DragMode::None;
+    std::int64_t dragStartFirst_ = 0;
+    std::int64_t dragStartEnd_ = 1;
+    int dragStartX_ = 0;
 };
 
 } // namespace d2::ui

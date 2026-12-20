@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <memory>
 #include <vector>
@@ -105,6 +106,8 @@ LoadedAudio loadAudioFile(const std::filesystem::path& path, core::Role role,
         out.sourceHz = wr->info().sourceHz;
         out.channels = wr->info().channels;
         out.totalFrames = wr->info().totalSourceFrames;
+        out.selectedFirstFrame = wr->info().firstSourceFrame;
+        out.selectedEndFrame = wr->info().endSourceFrame;
         out.formatLabel = "WAV";
         out.reader = std::move(wr);
         return out;
@@ -162,8 +165,89 @@ LoadedAudio loadAudioFile(const std::filesystem::path& path, core::Role role,
     out.sourceHz = srcHz;
     out.channels = srcCh;
     out.totalFrames = total;
+    out.selectedFirstFrame = f0;
+    out.selectedEndFrame = f1;
     out.formatLabel = reader->getFormatName().toStdString();
     out.reader = std::make_shared<io::MemorySourceReader>(std::move(pcm), srcHz, role, fp);
+    return out;
+}
+
+PeakOverview buildFilePeakOverview(const std::filesystem::path& path, int bins,
+                                   core::CancelToken* cancel) {
+    PeakOverview ov;
+    bins = std::clamp(bins, 64, 4096);
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager().createReaderFor(toJuceFile(path)));
+    if (!reader) return ov;
+
+    const core::Frame total = static_cast<core::Frame>(reader->lengthInSamples);
+    const int ch = std::clamp(static_cast<int>(reader->numChannels), 1, 2);
+    ov.sampleRate = static_cast<int>(reader->sampleRate);
+    ov.totalFrames = total;
+    ov.bins = bins;
+    ov.mins.assign(static_cast<std::size_t>(bins), 0.0f);
+    ov.maxs.assign(static_cast<std::size_t>(bins), 0.0f);
+    if (total <= 0 || ov.sampleRate <= 0) return ov;
+
+    constexpr int kChunk = 32768;
+    juce::AudioBuffer<float> tmp(ch, kChunk);
+    for (core::Frame off = 0; off < total; off += kChunk) {
+        if (cancel) cancel->throwIfCancelled();
+        const int take = static_cast<int>(std::min<core::Frame>(kChunk, total - off));
+        reader->read(&tmp, 0, take, off, true, ch > 1);
+        for (int i = 0; i < take; ++i) {
+            const core::Frame f = off + i;
+            const int b = std::clamp(static_cast<int>((static_cast<double>(f) * bins) /
+                                                      static_cast<double>(total)),
+                                     0, bins - 1);
+            float mn = ov.mins[static_cast<std::size_t>(b)];
+            float mx = ov.maxs[static_cast<std::size_t>(b)];
+            for (int c = 0; c < ch; ++c) {
+                const float v = tmp.getSample(c, i);
+                if (std::isfinite(v)) {
+                    mn = std::min(mn, v);
+                    mx = std::max(mx, v);
+                }
+            }
+            ov.mins[static_cast<std::size_t>(b)] = mn;
+            ov.maxs[static_cast<std::size_t>(b)] = mx;
+        }
+    }
+    return ov;
+}
+
+drum::Channels readPreviewSlice(const std::filesystem::path& path, core::Frame firstFrame,
+                                core::Frame endFrame, int& outSampleRate,
+                                core::CancelToken* cancel) {
+    drum::Channels out;
+    outSampleRate = 48000;
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager().createReaderFor(toJuceFile(path)));
+    if (!reader) return out;
+    outSampleRate = static_cast<int>(reader->sampleRate);
+    const core::Frame total = static_cast<core::Frame>(reader->lengthInSamples);
+    const int ch = std::clamp(static_cast<int>(reader->numChannels), 1, 2);
+    const core::Frame f0 = std::clamp<core::Frame>(firstFrame, 0, total);
+    const core::Frame f1 = std::clamp<core::Frame>(endFrame, f0, total);
+    // Cap preview slice strictly at 10 seconds so preview stays responsive and low-RAM.
+    const core::Frame maxSlice = static_cast<core::Frame>(std::max(1, outSampleRate)) * 10;
+    const core::Frame takeTotal = std::min(f1 - f0, maxSlice);
+    if (takeTotal <= 0) return out;
+
+    out.assign(static_cast<std::size_t>(ch), drum::Signal(static_cast<std::size_t>(takeTotal), 0.0));
+    constexpr int kChunk = 16384;
+    juce::AudioBuffer<float> tmp(ch, kChunk);
+    for (core::Frame off = 0; off < takeTotal; off += kChunk) {
+        if (cancel) cancel->throwIfCancelled();
+        const int take = static_cast<int>(std::min<core::Frame>(kChunk, takeTotal - off));
+        reader->read(&tmp, 0, take, f0 + off, true, ch > 1);
+        for (int c = 0; c < ch; ++c) {
+            const float* src = tmp.getReadPointer(c);
+            for (int i = 0; i < take; ++i) {
+                const float v = src[i];
+                out[static_cast<std::size_t>(c)][static_cast<std::size_t>(off + i)] =
+                    std::isfinite(v) ? static_cast<double>(v) : 0.0;
+            }
+        }
+    }
     return out;
 }
 

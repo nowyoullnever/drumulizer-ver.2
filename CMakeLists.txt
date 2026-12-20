@@ -102,6 +102,13 @@ target_link_libraries(ui_policy_tests PRIVATE d2_core)
 d2_configure_target(ui_policy_tests)
 add_test(NAME v2_ui_policy COMMAND ui_policy_tests)
 
+# native/tests: stability regression suite (EOF, queues, crossfade, 96kHz, policies, LRU, range)
+add_executable(stability_tests native/tests/stability_tests.cpp)
+target_include_directories(stability_tests PRIVATE native/ui)
+target_link_libraries(stability_tests PRIVATE d2_app d2_device)
+d2_configure_target(stability_tests)
+add_test(NAME v2_stability_tests COMMAND stability_tests)
+
 # Optional JUCE 8 Standalone Windows GUI Application (Drumulizer.exe)
 set(DRUMULIZER_JUCE_DIR "" CACHE PATH "Path to local JUCE 8 source checkout")
 if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
@@ -130,6 +137,7 @@ if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
     native/ui/Copy.hpp
     native/ui/ErrorText.hpp
     native/ui/Ink.hpp
+    native/ui/StabilityPolicy.hpp
     native/ui/UiPolicy.hpp)
 
   target_include_directories(Drumulizer PRIVATE native/ui)

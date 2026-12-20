@@ -5,6 +5,7 @@
 #include "ErrorText.hpp"
 #include "Ink.hpp"
 #include "PrintLook.hpp"
+#include "StabilityPolicy.hpp"
 #include "UiPolicy.hpp"
 #include "Widgets.hpp"
 #include "analysis.hpp"
@@ -19,11 +20,17 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace d2::ui {
@@ -36,6 +43,8 @@ struct LaunchOptions {
     juce::String capturePngPath;
     juce::String simulateErrorCode; // QA only: ignored in normal launches
     bool openDetails = false;
+    bool openShortcuts = false;
+    bool openAudioModal = false;
     bool noAudioDevice = false;
     int initWidth = 1160;
     int initHeight = 800;
@@ -49,6 +58,10 @@ class MainComponent final : public juce::Component,
 public:
     explicit MainComponent(const LaunchOptions& opts = {});
     ~MainComponent() override;
+
+    // Called by MainWindow::closeButtonPressed() to protect unsaved changes.
+    // Returns true if safe to quit immediately, false if confirmation modal is open.
+    bool requestClose();
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -71,7 +84,16 @@ public:
 
 private:
     enum class StatusBadge { Ready, Working, Error };
-    enum class OverlayKind { None, AudioOutput, About, ErrorDetails, RangeTrim };
+    enum class OverlayKind {
+        None,
+        AudioOutput,
+        About,
+        ErrorDetails,
+        RangeTrim,
+        Shortcuts,
+        FolderPicker,
+        UnsavedConfirm
+    };
 
     struct UndoEntry {
         core::Mode mode = core::Mode::Drumulize;
@@ -86,12 +108,95 @@ private:
         bool kitLocked = false;
         std::array<bool, app::kKitSlotCount> slotLocks{};
         std::array<std::string, app::kKitSlotCount> candidateIds{};
+        app::ActiveKit kitSnapshot; // preserves actual PreparedShot PCM parity!
+        std::string sourceFingerprint;
+        core::Frame sourceFirst = 0;
+        core::Frame sourceEnd = -1;
+        std::string targetFingerprint;
+        core::Frame targetFirst = 0;
+        core::Frame targetEnd = -1;
         rendering::MacroSettings macros;
         double fidelity = 0.70;
         double sensitivity = 50.0;
+        std::uint64_t resultId = 0;
     };
 
-    // Content of scrollable Details drawer (separate component for clean Viewport scrolling).
+    struct CachedPayload {
+        std::shared_ptr<app::LoopRenderResult> loop;
+        std::shared_ptr<rendering::ResynthResult> resynth;
+        int resynthHz = 48000;
+        std::vector<float> peaks;
+    };
+
+    struct ReadyDelivery {
+        stable::Delivery delivery;
+        std::shared_ptr<const stable::DeviceStereoBuffer> buf;
+        bool swapAtBoundary = false;
+    };
+
+    // Simple single-thread managed queue (no detached threads!).
+    class ManagedWorker {
+    public:
+        explicit ManagedWorker(bool replaceableLatest) : replaceable_(replaceableLatest) {
+            thread_ = std::thread([this] { loop(); });
+        }
+        ~ManagedWorker() { stop(); }
+        ManagedWorker(const ManagedWorker&) = delete;
+        ManagedWorker& operator=(const ManagedWorker&) = delete;
+
+        void post(std::function<void()> fn) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopping_) return;
+                if (replaceable_) {
+                    jobs_.clear();
+                }
+                jobs_.push_back(std::move(fn));
+            }
+            cv_.notify_one();
+        }
+
+        void stop() {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (stopping_) return;
+                stopping_ = true;
+                jobs_.clear();
+            }
+            cv_.notify_all();
+            if (thread_.joinable()) thread_.join();
+        }
+
+    private:
+        void loop() {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (stopping_) return;
+                    if (!jobs_.empty()) {
+                        fn = std::move(jobs_.front());
+                        jobs_.pop_front();
+                    }
+                }
+                if (!fn) {
+                    std::unique_lock<std::mutex> lock(mu_);
+                    cv_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+                    continue;
+                }
+                try { fn(); } catch (...) {}
+            }
+        }
+
+        bool replaceable_;
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::deque<std::function<void()>> jobs_;
+        bool stopping_ = false;
+        std::thread thread_;
+    };
+
+    // Content of scrollable Details drawer.
     struct DetailsContent final : public juce::Component {
         juce::Label rhythmHdr;
         juce::Label patternNameLbl;
@@ -126,80 +231,131 @@ private:
 
     // Helpers
     juce::String textFor(v1::Key key) const;
-    void loadLocalePreference(const juce::String& overrideStr);
-    void saveLocalePreference();
+    juce::String paramLabel(stable::EditParam p) const;
+    juce::String commandLabel(stable::CommandId id) const;
+    juce::String commandScope(stable::CommandId id) const;
+    juce::String formatKeyPress(const juce::KeyPress& k) const;
+    void loadPreferences(const juce::String& langOverride);
+    void savePreferences();
     void setLocale(v1::Locale lang, bool persist);
     void refreshLanguage();
     void setMessage(v1::Key key, StatusBadge badge, const std::string& techDetail = {},
                     core::ErrorCode code = core::ErrorCode::Ok);
-    void setStatusRaw(const juce::String& line, StatusBadge badge);
+    void setStatusRaw(const juce::String& line, StatusBadge badge, bool preserveError = false);
+    void updateBusyStatusText();
 
     // State projection (UiPolicy.hpp)
     bool hasReadyResult() const;
-    bool isBusy() const noexcept { return activeWorkers_.load(std::memory_order_acquire) > 0; }
+    bool isBusy() const noexcept { return activeBusyCount_.load(std::memory_order_acquire) > 0; }
+    bool isInputBusy() const noexcept {
+        return sourceInFlight_.load(std::memory_order_acquire) > 0 ||
+               targetInFlight_.load(std::memory_order_acquire) > 0;
+    }
+    stable::Token currentToken() const;
     v1::State currentActionState() const;
     void applyVariationUi(v1::State s);
     void updateLayoutAndVisibility();
 
     // Setup & audio
     void setupControls();
+    void setupOverlayControls();
     void loadCatalog();
     void initAudioDevice(bool skipOpen);
     void populateDeviceCombo();
+    void rescheduleDeviceResample();
+
+    // Unified command registry (SHORTCUTS.csv)
+    bool canExecuteCommand(stable::CommandId id) const;
+    void executeCommand(stable::CommandId id);
+    bool handleEscapeHierarchy();
 
     // Menus & overlays
     void showMainMenu();
     void showExportMenu();
     void showVariationMenu();
     void showKitSlotMenu(int slotIdx);
+    void showInputRowMenu(bool isSource);
     void openOverlay(OverlayKind kind);
     void closeOverlay();
     void showRangeTrimOverlay(const std::filesystem::path& path, core::Role role,
-                              int hz, core::Frame totalFrames);
+                              int hz, core::Frame totalFrames,
+                              core::Frame initialFirst = 0, core::Frame initialEnd = -1,
+                              bool fromExisting = false);
+    void showFolderPicker(const std::vector<std::filesystem::path>& files, core::Role role,
+                          const std::filesystem::path& rootDir = {});
+    void rebuildFolderPickerList();
+    void rebuildShortcutsList();
+    void promptUnsavedAction(std::function<void()> proceed);
 
-    // Async role-separated workers (prevents SOURCE/TARGET loads from cancelling each other!)
-    void runWorker(std::shared_ptr<core::CancelToken> cancel,
-                   std::function<void(std::shared_ptr<core::CancelToken>)> fn);
+    // Managed async operations (NO detached threads, NO raw this!)
     void requestLoadSource(const std::filesystem::path& path, core::Frame f0 = 0, core::Frame f1 = -1,
-                           bool checkRange = true);
+                           bool checkRange = true, bool recordRecent = true);
     void requestLoadTarget(const std::filesystem::path& path, core::Frame f0 = 0, core::Frame f1 = -1,
-                           bool checkRange = true);
-    void requestRender(bool swapAtBoundary);
+                           bool checkRange = true, bool recordRecent = true);
+    void requestRender(bool isPreview, bool structuralSwap, stable::EditParam editParam = stable::EditParam::None);
     void requestVariation(bool newRhythm, bool newKit, int singleSlot = -1);
+    void cancelLatestActiveWork();
     void prepareDragCacheAsync();
     void exportBundleAsync(app::BundleExportOptions opts);
     void exportResynthAsync(io::WavFormat fmt);
 
-    // Undo / Redo (lightweight snapshots, never re-analyzes SOURCE, never records locale changes)
+    // Unified live-preview gesture scheduler (50..100ms throttle, skip duplicate commit)
+    void onMacroGestureStart(stable::EditParam p);
+    void onMacroGestureValue(stable::EditParam p, bool valueChanged);
+    void onMacroGestureEnd(stable::EditParam p);
+    void markDirty();
+
+    // Undo / Redo / A-B / Recent Results
     UndoEntry captureUndo() const;
     void pushUndo(const UndoEntry& e);
-    void applyUndo(const UndoEntry& e);
+    void recordCurrentResultInHistory();
+    void applySnapshot(const UndoEntry& e, std::shared_ptr<const CachedPayload> cached, bool isUndoRedo);
     void performUndo();
     void performRedo();
+    void storeAB(int slot);   // 0 = A, 1 = B
+    void recallAB(int slot);
+    void recallRecentResult(std::uint64_t id);
     void syncControlsFromState();
 
     // Playback / Preview / Session
     void togglePlayPause();
+    void playFromStart();
+    void stopTransport();
+    void clearTransportForMissingModeInput();
     void previewRawAudio(bool isSource);
     void previewKitSlot(int slotIdx);
-    void submitBufferToPlayer(const drum::Channels& pcm, int fs, std::uint64_t rev, bool swapAtBoundary);
+    void previewRangeSlice();
+    void queueBufferSubmission(const drum::Channels& pcm, int renderHz,
+                               stable::Token requestTok, bool swapAtBoundary);
+    void flushRetrySubmission();
     static std::vector<float> buildWaveformPeaks(const drum::Channels& pcm, int bins = 240);
-    juce::File getPreparedDragFile(int slotIdx); // -1 = active result loop/resynth, 0..3 = kit slot
-    void saveSessionDialog();
+    juce::File getPreparedDragFile(int slotIdx);
+    void saveSessionDialog(bool saveAs, std::function<void()> afterSave = {});
     void openSessionDialog();
+    void performSessionLoad(const std::filesystem::path& path);
 
-    // File validation helper (shared by FileChooser and Drag & Drop)
+    // File validation & drag routing
     bool validateAudioPath(const std::filesystem::path& p, std::string& outErr);
+    stable::Drop computeDropTargetAt(int x, int y) const;
+    void updateDropHoverVisuals(stable::Drop target, bool overWave);
 
     // Audio & catalog
     juce::AudioDeviceManager deviceManager_;
-    device::LoopPlaybackEngine player_;
-    int currentDeviceRate_ = 48000;
+    device::LoopPlaybackEngine player_; // message thread = sole producer!
+    std::atomic<int> currentDeviceRate_{48000};
+    std::atomic<std::uint64_t> deviceEpoch_{1};
+    std::uint64_t nextTicket_{0};
+    stable::Handoff handoff_;
+    std::optional<ReadyDelivery> retryDelivery_;
     bool audioDeviceOk_ = false;
+    bool audioDeviceDisabledByFlag_ = false;
+    stable::SwapMode swapMode_ = stable::SwapMode::Immediate; // P0 default: Immediate!
+
     rhythm::RhythmCatalog catalog_;
     bool catalogLoaded_ = false;
     std::filesystem::path tempDragDir_;
     std::filesystem::path lastExportDir_;
+    std::filesystem::path lastSessionPath_;
 
     // Shared immutable snapshots
     std::mutex stateMutex_;
@@ -211,18 +367,38 @@ private:
     std::string targetPath_;
     std::string sourceDisplayName_;
     std::string targetDisplayName_;
+    core::Frame sourceTotalFrames_ = 0;
     core::Frame sourceFirst_ = 0;
     core::Frame sourceEnd_ = -1;
+    core::Frame targetTotalFrames_ = 0;
     core::Frame targetFirst_ = 0;
     core::Frame targetEnd_ = -1;
     app::ActiveKit activeKit_;
     std::shared_ptr<app::LoopRenderResult> lastLoop_;
     std::shared_ptr<rendering::ResynthResult> lastResynth_;
     int lastResynthHz_ = 48000;
-    std::uint64_t resultVersion_ = 0;
+    std::vector<float> lastPeaks_;
+
+    // Version tracking
+    std::uint64_t sessionEpoch_{1};
+    std::uint64_t sourceRev_{0};
+    std::uint64_t targetRev_{0};
+    std::uint64_t kitVersion_{0};
+    std::uint64_t rhythmVersion_{0};
+    std::uint64_t controlsVersion_{0};
+    std::uint64_t renderSerialCounter_{0};
+    std::uint64_t resultIdCounter_{0};
+    std::uint64_t activeResultId_{0};
+    stable::Token committedToken_{};
+
+    // Drag cache keyed strictly by DragKey (result token, format, slot, generation)
+    stable::DragKey cachedLoopKey_{};
+    std::array<stable::DragKey, app::kKitSlotCount> cachedSlotKeys_{};
     std::string cachedDragLoopPath_;
     std::array<std::string, app::kKitSlotCount> cachedDragSlotPaths_{};
-    std::uint64_t cachedDragVersion_ = 0;
+    std::atomic<std::uint64_t> dragGenCounter_{0};
+    bool dragCachePreparing_ = false;
+    std::string dragCacheError_;
 
     // UI logical state
     v1::Locale locale_ = v1::Locale::Ko;
@@ -231,6 +407,8 @@ private:
     core::ErrorCode lastErrorCode_ = core::ErrorCode::Ok;
     std::string lastTechDetail_;
     bool hasCustomStatus_ = false;
+    bool hasActiveError_ = false;
+    bool dirty_ = false;
 
     core::Mode mode_ = core::Mode::Drumulize;
     int bpmMilli_ = 120000;
@@ -250,22 +428,63 @@ private:
     bool detailsOpen_ = false;
     bool suppressCallbacks_ = false;
     juce::Component* detailsOpener_ = nullptr;
+    juce::Component* overlayOpener_ = nullptr;
 
+    // Live preview gesture tracking
+    bool gestureActive_ = false;
+    stable::EditParam gestureParam_ = stable::EditParam::None;
+    UndoEntry gestureUndoSnap_;
+    bool gestureChanged_ = false;
+    bool previewPending_ = false;
+    bool previewRenderedSameAsEnd_ = false;
+    std::chrono::steady_clock::time_point lastPreviewTime_{};
+    std::chrono::steady_clock::time_point workStartTime_{};
+    stable::PendingChanges pendingChanges_;
+    std::string lastPreviewSignature_;
+
+    // Undo / Redo / A-B / History
     std::vector<UndoEntry> undoStack_;
     std::vector<UndoEntry> redoStack_;
+    std::array<std::optional<UndoEntry>, 2> abSlots_;
+    stable::RecentResultsCache<UndoEntry, CachedPayload> recentResults_;
+    stable::RecentFilesList recentFiles_;
+    stable::ShortcutTable shortcuts_;
 
-    // Role-separated worker coordination
+    // Managed worker threads (replaces detached threads!)
     std::atomic<std::uint64_t> sourceSerial_{0};
     std::atomic<std::uint64_t> targetSerial_{0};
     std::atomic<std::uint64_t> renderSerial_{0};
+    std::atomic<int> sourceInFlight_{0};
+    std::atomic<int> targetInFlight_{0};
+    std::atomic<int> renderInFlight_{0};
+    std::atomic<int> activeBusyCount_{0};
+
+    // RAII token shared inside worker lambdas: guarantees decrement even if replaceable queue drops a job!
+    struct BusyToken {
+        std::atomic<int>& roleCnt;
+        std::atomic<int>& totalCnt;
+        BusyToken(std::atomic<int>& r, std::atomic<int>& t) : roleCnt(r), totalCnt(t) {
+            roleCnt.fetch_add(1, std::memory_order_acq_rel);
+            totalCnt.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~BusyToken() {
+            roleCnt.fetch_sub(1, std::memory_order_acq_rel);
+            totalCnt.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
+    std::atomic<bool> shuttingDown_{false};
     std::mutex cancelMutex_;
     std::shared_ptr<core::CancelToken> sourceCancel_;
     std::shared_ptr<core::CancelToken> targetCancel_;
     std::shared_ptr<core::CancelToken> renderCancel_;
-    std::atomic<int> activeWorkers_{0};
-    std::atomic<bool> shuttingDown_{false};
+    std::shared_ptr<core::CancelToken> dragCancel_;
+    std::shared_ptr<core::CancelToken> exportCancel_;
+    std::shared_ptr<core::CancelToken> rangeCancel_;
+    std::unique_ptr<ManagedWorker> inputWorker_;
+    std::unique_ptr<ManagedWorker> renderWorker_;
+    std::unique_ptr<ManagedWorker> auxWorker_;
 
-    // Cached layout rects (shared between paint, resized, and drop routing!)
+    // Cached layout rects
     juce::Rectangle<int> headerArea_;
     juce::Rectangle<int> checkerArea_;
     juce::Rectangle<int> modeBarArea_;
@@ -276,16 +495,18 @@ private:
     juce::Rectangle<int> primaryRowArea_;
     juce::Rectangle<int> kitRowArea_;
     juce::Rectangle<int> detailsArea_;
-    juce::Rectangle<int> overlayCardArea_;
 
-    // Last rendered playhead/time to skip redundant repaints (V16)
+    // Last rendered playhead/time to skip redundant repaints
     std::size_t lastTimerFrame_ = std::numeric_limits<std::size_t>::max();
     std::size_t lastTimerTotal_ = std::numeric_limits<std::size_t>::max();
     bool lastTimerPlaying_ = false;
+    bool lastTimerBoundaryWait_ = false;
 
     // Header / Mode bar controls
     juce::Label statusLineLbl_;
-    juce::TextButton statusDetailBtn_; // shown only when Error or DeviceLost
+    juce::TextButton statusDetailBtn_;
+    juce::TextButton cancelWorkBtn_;
+    juce::TextButton applyNowBtn_;
     juce::TextButton langKoBtn_;
     juce::TextButton langEnBtn_;
     juce::TextButton menuBtn_;
@@ -309,8 +530,8 @@ private:
     juce::Label timeReadout_;
 
     // Primary control row
-    juce::TextButton varyBtn_;     // dynamically New loop / New rhythm / New kit / Unlock to vary
-    GlyphMenuButton varyMenuBtn_{GlyphMenuButton::Kind::DownArrow}; // crisp geometric arrow
+    juce::TextButton varyBtn_;
+    GlyphMenuButton varyMenuBtn_{GlyphMenuButton::Kind::DownArrow};
     juce::Label bpmLbl_;
     juce::Slider bpmSlider_;
     juce::Label barsLbl_;
@@ -324,25 +545,57 @@ private:
     // 4 Kit role pads (DRUMULIZE only)
     std::array<std::unique_ptr<KitPad>, app::kKitSlotCount> kitPads_;
 
-    // Collapsible Details drawer (Viewport + DetailsContent)
+    // Collapsible Details drawer
     juce::Label detailsHeaderLbl_;
     juce::TextButton detailsCloseBtn_;
     juce::Viewport detailsViewport_;
     DetailsContent detailsContent_;
 
-    // Inline modal overlay (Audio Output / About / Error Details / Range Trim)
+    // Top-layer OverlayHost & modal controls (ALWAYS independent of body empty state!)
+    OverlayHost overlayHost_;
     OverlayKind overlayKind_ = OverlayKind::None;
     juce::Label overlayTitleLbl_;
     juce::TextButton overlayCloseBtn_;
     juce::TextButton overlayActionBtn_;
+    juce::TextButton overlayAltBtn_;
     juce::ComboBox deviceCombo_;
-    juce::TextEditor overlayText_; // read-only About / copyable error details
-    juce::Label rangeStartLbl_, rangeEndLbl_, rangeHintLbl_;
+    juce::Label swapModeLbl_;
+    juce::ComboBox swapModeCombo_;
+    juce::TextEditor overlayText_;
+
+    // Range Editor modal controls
+    RangeWaveformCanvas rangeCanvas_;
+    juce::Label rangeStartLbl_, rangeEndLbl_, rangeLenLbl_, rangeHintLbl_;
     juce::TextEditor rangeStartEdit_, rangeEndEdit_;
+    juce::TextButton rangePreviewBtn_;
     std::filesystem::path pendingRangePath_;
     core::Role pendingRangeRole_ = core::Role::Source;
     int pendingRangeHz_ = 48000;
     core::Frame pendingRangeTotal_ = 0;
+    core::Frame pendingRangeFirst_ = 0;
+    core::Frame pendingRangeEnd_ = 0;
+    bool pendingRangeFromExisting_ = false;
+
+    // Shortcuts F1 modal controls
+    juce::Viewport shortcutsViewport_;
+    juce::Component shortcutsListComp_;
+    std::vector<std::unique_ptr<juce::Label>> shortcutRowLabels_;
+    std::vector<std::unique_ptr<juce::TextButton>> shortcutRebindBtns_;
+    std::optional<stable::CommandId> rebindingCmd_;
+
+    // Folder / Multi-file Picker modal controls
+    juce::TextEditor folderSearchEdit_;
+    juce::ToggleButton folderSubdirToggle_;
+    juce::TextButton folderPrevBtn_, folderNextBtn_, folderPreviewBtn_;
+    juce::Label folderHintLbl_;
+    juce::ComboBox folderListCombo_;
+    std::filesystem::path folderRootDir_;
+    core::Role folderRole_ = core::Role::Source;
+    std::vector<std::filesystem::path> folderAllFiles_;
+    std::vector<std::filesystem::path> folderFilteredFiles_;
+
+    // Unsaved confirm callback
+    std::function<void()> pendingUnsavedProceed_;
 
     std::unique_ptr<juce::FileChooser> fileChooser_;
     LaunchOptions launchOpts_;

@@ -1,6 +1,7 @@
 #include "MainComponent.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -59,12 +60,120 @@ v1::Key roleKey(rhythm::SlotRole r) noexcept {
     return v1::Key::Texture;
 }
 
+std::string macroSignature(core::Mode m, int bpmMilli, int bars, const rendering::MacroSettings& mc,
+                           double fid, std::uint64_t rSeed, std::uint64_t kSeed,
+                           const std::string& rId) {
+    std::ostringstream oss;
+    oss << static_cast<int>(m) << '|' << bpmMilli << '|' << bars << '|'
+        << std::llround(mc.identity * 1000.0) << '|'
+        << std::llround(mc.character * 1000.0) << '|'
+        << std::llround(mc.punch * 1000.0) << '|'
+        << std::llround(mc.decay * 1000.0) << '|'
+        << std::llround(mc.dirt * 1000.0) << '|'
+        << std::llround(mc.materialX * 1000.0) << '|'
+        << std::llround(mc.materialY * 1000.0) << '|'
+        << std::llround(fid * 1000.0) << '|'
+        << rSeed << '|' << kSeed << '|' << rId;
+    return oss.str();
+}
+
+std::vector<std::filesystem::path> scanFolderAudio(const std::filesystem::path& root,
+                                                   bool includeSubdirs,
+                                                   std::size_t maxCount = 4000) {
+    std::vector<std::filesystem::path> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec)) return out;
+
+    auto accept = [&](const std::filesystem::directory_entry& e) {
+        std::error_code dec;
+        if (!e.is_regular_file(dec)) return;
+        const auto ext = e.path().extension().u8string();
+        std::string extUtf8(reinterpret_cast<const char*>(ext.data()), ext.size());
+        if (stable::isSupportedAudioExtension(extUtf8)) {
+            out.push_back(e.path());
+        }
+    };
+
+    if (!includeSubdirs) {
+        for (const auto& entry : std::filesystem::directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (out.size() >= maxCount) break;
+            accept(entry);
+        }
+    } else {
+        // Explicit bounded recursion without following symlink loops!
+        std::filesystem::recursive_directory_iterator it(
+            root, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::recursive_directory_iterator end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            if (it.depth() > 6 || out.size() >= maxCount) {
+                it.disable_recursion_pending();
+                if (out.size() >= maxCount) break;
+                continue;
+            }
+            accept(*it);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::string keyPressToString(const juce::KeyPress& k) {
+    const auto mods = k.getModifiers();
+    const bool ctrl = mods.isCtrlDown() || mods.isCommandDown();
+    const bool shift = mods.isShiftDown();
+    const bool alt = mods.isAltDown();
+    const int code = k.getKeyCode();
+
+    // Never treat AltGr (Ctrl+Alt on Windows European/KR layouts) as Ctrl+Alt shortcut during typing.
+    std::string out;
+    if (ctrl) out += "Ctrl+";
+    if (alt) out += "Alt+";
+    if (shift) out += "Shift+";
+
+    if (code == juce::KeyPress::spaceKey) out += "Space";
+    else if (code == juce::KeyPress::escapeKey) out += "Esc";
+    else if (code == juce::KeyPress::F1Key) out += "F1";
+    else if (code == juce::KeyPress::F2Key) out += "F2";
+    else if (code == juce::KeyPress::F3Key) out += "F3";
+    else if (code == juce::KeyPress::F4Key) out += "F4";
+    else if (code == juce::KeyPress::F5Key) out += "F5";
+    else if (code == juce::KeyPress::F6Key) out += "F6";
+    else if (code == juce::KeyPress::F7Key) out += "F7";
+    else if (code == juce::KeyPress::F8Key) out += "F8";
+    else if (code == juce::KeyPress::F9Key) out += "F9";
+    else if (code == juce::KeyPress::F10Key) out += "F10";
+    else if (code == juce::KeyPress::F11Key) out += "F11";
+    else if (code == juce::KeyPress::F12Key) out += "F12";
+    else if (code >= 'a' && code <= 'z') out.push_back(static_cast<char>(code - 'a' + 'A'));
+    else if (code >= 'A' && code <= 'Z') out.push_back(static_cast<char>(code));
+    else if (code >= '0' && code <= '9') out.push_back(static_cast<char>(code));
+    else if (code == '!' && shift) return ctrl ? "Ctrl+Shift+1" : (alt ? "Alt+Shift+1" : "Shift+1");
+    else if (code == '@' && shift) return ctrl ? "Ctrl+Shift+2" : (alt ? "Alt+Shift+2" : "Shift+2");
+    else if (code == '#' && shift) return ctrl ? "Ctrl+Shift+3" : (alt ? "Alt+Shift+3" : "Shift+3");
+    else if (code == '$' && shift) return ctrl ? "Ctrl+Shift+4" : (alt ? "Alt+Shift+4" : "Shift+4");
+    else {
+        const auto desc = k.getTextDescription().toUpperCase().toStdString();
+        if (desc.empty()) return {};
+        return desc;
+    }
+    return out;
+}
+
+std::string cmdIdToKey(stable::CommandId id) {
+    return "cmd_" + std::to_string(static_cast<int>(id));
+}
+
+bool isToggleOrActionCommand(stable::CommandId id) {
+    return id != stable::CommandId::Count;
+}
+
 } // namespace
 
 // ---------------- DetailsContent ----------------
 void MainComponent::DetailsContent::paint(juce::Graphics& g) {
     g.fillAll(col::paperLight());
-    // Clean horizontal dividers between Rhythm / Sound / Sensitivity sections
     g.setColour(col::ink());
     if (showRhythm && rhythmHdr.isVisible()) {
         g.fillRect(10, soundHdr.getY() - 8, getWidth() - 20, 2);
@@ -112,19 +221,27 @@ void MainComponent::DetailsContent::resized() {
 MainComponent::MainComponent(const LaunchOptions& opts) : launchOpts_(opts) {
     setLookAndFeel(&look_);
 
+    // Per-instance unique temp drag cache directory (never collides across multiple app instances!)
+    const auto instId = juce::Uuid().toString().substring(0, 12);
     tempDragDir_ = toFsPath(juce::File::getSpecialLocation(juce::File::tempDirectory)
-                                .getChildFile("drumulizer_v2_drag"));
+                                .getChildFile("drumulizer_v2_drag_" + instId));
     std::error_code ec;
     std::filesystem::create_directories(tempDragDir_, ec);
     lastExportDir_ = toFsPath(juce::File::getSpecialLocation(juce::File::userDesktopDirectory));
 
-    // Read saved locale BEFORE initial catalog/status messages! (START_HERE.md 6)
-    loadLocalePreference(opts.langOverride);
+    // Create managed workers (1 input, 1 replaceable render, 1 aux) — zero detached threads!
+    inputWorker_ = std::make_unique<ManagedWorker>(false);
+    renderWorker_ = std::make_unique<ManagedWorker>(true);
+    auxWorker_ = std::make_unique<ManagedWorker>(false);
+
+    // Load saved locale, shortcuts, recent files, swap mode BEFORE UI messages.
+    loadPreferences(opts.langOverride);
 
     if (opts.modeOverride.equalsIgnoreCase("resynth")) mode_ = core::Mode::Resynth;
     else mode_ = core::Mode::Drumulize;
 
     setupControls();
+    setupOverlayControls();
     loadCatalog();
     initAudioDevice(opts.noAudioDevice);
 
@@ -143,90 +260,236 @@ MainComponent::MainComponent(const LaunchOptions& opts) : launchOpts_(opts) {
     setSize(initW, initH);
     startTimerHz(25);
 
-    // Optional automated launch arguments for real QA testing & screenshot capture (no mock states!)
     if (opts.simulateErrorCode.equalsIgnoreCase("catalog")) {
         catalogLoaded_ = false;
         setMessage(v1::Key::CatalogMissing, StatusBadge::Error, "Catalog file missing (QA check)",
                    core::ErrorCode::CatalogMissing);
     }
     if (opts.initialTarget.isNotEmpty()) {
-        requestLoadTarget(toFsPath(juce::File(opts.initialTarget)), 0, -1, false);
+        requestLoadTarget(toFsPath(juce::File(opts.initialTarget)), 0, -1, false, false);
     }
     if (opts.initialSource.isNotEmpty()) {
-        requestLoadSource(toFsPath(juce::File(opts.initialSource)), 0, -1, false);
+        requestLoadSource(toFsPath(juce::File(opts.initialSource)), 0, -1, false, false);
     }
     if (opts.openDetails) {
         detailsOpen_ = true;
         updateLayoutAndVisibility();
     }
+    if (opts.openShortcuts) {
+        openOverlay(OverlayKind::Shortcuts);
+    } else if (opts.openAudioModal) {
+        openOverlay(OverlayKind::AudioOutput);
+    }
     if (opts.capturePngPath.isNotEmpty()) {
         captureScheduled_ = true;
-        captureCountdown_ = 12;
+        captureCountdown_ = 14;
     }
 }
 
 MainComponent::~MainComponent() {
+    // Fixed deterministic shutdown order (P0 §2.3):
+    // 1. Mark shutting down & stop UI timer / keyboard listener
     shuttingDown_.store(true, std::memory_order_release);
     stopTimer();
     removeKeyListener(this);
+    juce::PopupMenu::dismissAllActiveMenus();
+
+    // 2. Remove audio callback & close device BEFORE stopping workers/freeing buffers
+    deviceManager_.removeAudioCallback(this);
+    deviceManager_.closeAudioDevice();
+
+    // 3. Cancel every active token
     {
         std::lock_guard<std::mutex> lock(cancelMutex_);
         if (sourceCancel_) sourceCancel_->cancel();
         if (targetCancel_) targetCancel_->cancel();
         if (renderCancel_) renderCancel_->cancel();
-    }
-    deviceManager_.removeAudioCallback(this);
-    deviceManager_.closeAudioDevice();
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (activeWorkers_.load(std::memory_order_acquire) > 0 &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (dragCancel_) dragCancel_->cancel();
+        if (exportCancel_) exportCancel_->cancel();
+        if (rangeCancel_) rangeCancel_->cancel();
     }
 
-    // Must detach LookAndFeel before destroying children (START_HERE.md 4).
+    // 4. Join all managed worker threads cleanly (NO detach, NO 3s sleep!)
+    inputWorker_.reset();
+    renderWorker_.reset();
+    auxWorker_.reset();
+    fileChooser_.reset();
+
+    // 5. Clean up only our own instance's temporary drag cache directory
+    std::error_code ec;
+    if (!tempDragDir_.empty()) std::filesystem::remove_all(tempDragDir_, ec);
+
+    // 6. Detach LookAndFeel before child destruction
     setLookAndFeel(nullptr);
+}
+
+bool MainComponent::requestClose() {
+    if (!dirty_) return true;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    promptUnsavedAction([safe] {
+        if (!safe) return;
+        safe->dirty_ = false;
+        juce::JUCEApplication::getInstance()->systemRequestedQuit();
+    });
+    return false;
 }
 
 juce::String MainComponent::textFor(v1::Key key) const {
     return u8(v1::tr(locale_, key));
 }
 
-void MainComponent::loadLocalePreference(const juce::String& overrideStr) {
-    std::string saved;
-    if (overrideStr.isNotEmpty()) {
-        saved = overrideStr.toLowerCase().toStdString();
-    } else {
-        const auto pf = prefsFile();
-        if (pf.existsAsFile()) {
-            juce::StringArray lines;
-            pf.readLines(lines);
-            for (const auto& line : lines) {
-                if (line.startsWith("drumulizer.preference.locale=")) {
-                    saved = line.fromFirstOccurrenceOf("=", false, false).trim().toLowerCase().toStdString();
+juce::String MainComponent::paramLabel(stable::EditParam p) const {
+    using K = v1::Key;
+    switch (p) {
+    case stable::EditParam::Identity: return textFor(K::Identity);
+    case stable::EditParam::Fidelity: return textFor(K::Fidelity);
+    case stable::EditParam::Character: return textFor(K::Character);
+    case stable::EditParam::Punch: return textFor(K::Punch);
+    case stable::EditParam::Decay: return textFor(K::Decay);
+    case stable::EditParam::Dirt: return textFor(K::Dirt);
+    case stable::EditParam::Material: return textFor(K::Material);
+    case stable::EditParam::Bpm: return textFor(K::Bpm);
+    case stable::EditParam::Bars: return textFor(K::Bars);
+    case stable::EditParam::Seed: return textFor(K::Seed);
+    case stable::EditParam::Sensitivity: return textFor(K::Sensitivity);
+    case stable::EditParam::Rhythm: return textFor(K::Rhythm);
+    case stable::EditParam::Kit: return textFor(K::Kit);
+    case stable::EditParam::Slot0: return textFor(K::Kick);
+    case stable::EditParam::Slot1: return textFor(K::Snare);
+    case stable::EditParam::Slot2: return textFor(K::Hat);
+    case stable::EditParam::Slot3: return textFor(K::Texture);
+    case stable::EditParam::Restore: return textFor(K::Undo);
+    default: return textFor(K::Sound);
+    }
+}
+
+juce::String MainComponent::commandLabel(stable::CommandId id) const {
+    using C = stable::CommandId;
+    using K = v1::Key;
+    switch (id) {
+    case C::PlayPause: return textFor(K::Play) + " / " + textFor(K::Pause);
+    case C::PlayFromStart: return textFor(K::PlayFromStart);
+    case C::CloseOrCancel: return textFor(K::Close) + " / " + textFor(K::Cancel);
+    case C::OpenSource: return textFor(K::OpenSource);
+    case C::OpenTarget: return textFor(K::OpenTarget);
+    case C::OpenSession: return textFor(K::OpenSession);
+    case C::SaveSession: return textFor(K::SaveSession);
+    case C::SaveSessionAs: return textFor(K::SaveSessionAs);
+    case C::Export: return textFor(K::Export);
+    case C::Undo: return textFor(K::Undo);
+    case C::Redo: return textFor(K::Redo);
+    case C::Vary: return textFor(K::NewLoop);
+    case C::NewRhythm: return textFor(K::NewRhythm);
+    case C::NewKit: return textFor(K::NewKit);
+    case C::PreviewPad1: return textFor(K::Kick) + " " + textFor(K::Listen);
+    case C::PreviewPad2: return textFor(K::Snare) + " " + textFor(K::Listen);
+    case C::PreviewPad3: return textFor(K::Hat) + " " + textFor(K::Listen);
+    case C::PreviewPad4: return textFor(K::Texture) + " " + textFor(K::Listen);
+    case C::ReplacePad1: return textFor(K::Kick) + " " + textFor(K::Replace);
+    case C::ReplacePad2: return textFor(K::Snare) + " " + textFor(K::Replace);
+    case C::ReplacePad3: return textFor(K::Hat) + " " + textFor(K::Replace);
+    case C::ReplacePad4: return textFor(K::Texture) + " " + textFor(K::Replace);
+    case C::ToggleLockPad1: return textFor(K::Kick) + " " + textFor(K::Lock);
+    case C::ToggleLockPad2: return textFor(K::Snare) + " " + textFor(K::Lock);
+    case C::ToggleLockPad3: return textFor(K::Hat) + " " + textFor(K::Lock);
+    case C::ToggleLockPad4: return textFor(K::Texture) + " " + textFor(K::Lock);
+    case C::ToggleLoop: return textFor(K::Loop);
+    case C::ToggleDetails: return textFor(K::Detail);
+    case C::RecallA: return textFor(K::CompareA);
+    case C::RecallB: return textFor(K::CompareB);
+    case C::StoreA: return textFor(K::StoreA);
+    case C::StoreB: return textFor(K::StoreB);
+    case C::ShortcutsHelp: return textFor(K::Shortcuts);
+    default: return {};
+    }
+}
+
+juce::String MainComponent::commandScope(stable::CommandId id) const {
+    using C = stable::CommandId;
+    using K = v1::Key;
+    switch (id) {
+    case C::CloseOrCancel: return textFor(K::ScopeGlobal);
+    case C::OpenTarget: return textFor(K::ScopeResynth);
+    case C::Vary:
+    case C::NewRhythm:
+    case C::NewKit:
+    case C::PreviewPad1: case C::PreviewPad2: case C::PreviewPad3: case C::PreviewPad4:
+    case C::ReplacePad1: case C::ReplacePad2: case C::ReplacePad3: case C::ReplacePad4:
+    case C::ToggleLockPad1: case C::ToggleLockPad2: case C::ToggleLockPad3: case C::ToggleLockPad4:
+        return textFor(K::ScopeDrum);
+    default: return textFor(K::ScopeBoth);
+    }
+}
+
+void MainComponent::loadPreferences(const juce::String& langOverride) {
+    std::string savedLocale;
+    const auto pf = prefsFile();
+    if (pf.existsAsFile()) {
+        juce::StringArray lines;
+        pf.readLines(lines);
+        for (const auto& line : lines) {
+            if (line.startsWith("drumulizer.preference.locale=")) {
+                savedLocale = line.fromFirstOccurrenceOf("=", false, false).trim().toLowerCase().toStdString();
+            } else if (line.startsWith("drumulizer.preference.swap=")) {
+                const auto v = line.fromFirstOccurrenceOf("=", false, false).trim().toLowerCase();
+                swapMode_ = (v == "loopend") ? stable::SwapMode::LoopEnd : stable::SwapMode::Immediate;
+            } else if (line.startsWith("drumulizer.shortcut.")) {
+                const auto rest = line.fromFirstOccurrenceOf("drumulizer.shortcut.", false, false);
+                const auto k = rest.upToFirstOccurrenceOf("=", false, false).trim();
+                const auto v = rest.fromFirstOccurrenceOf("=", false, false).trim();
+                if (k.startsWith("cmd_")) {
+                    const int idx = k.substring(4).getIntValue();
+                    if (idx >= 0 && idx < static_cast<int>(stable::CommandId::Count)) {
+                        shortcuts_.setRaw(static_cast<stable::CommandId>(idx), v.toStdString());
+                    }
+                }
+            } else if (line.startsWith("drumulizer.recent=")) {
+                const auto parts = juce::StringArray::fromTokens(
+                    line.fromFirstOccurrenceOf("=", false, false), "\t", "");
+                if (parts.size() >= 4) {
+                    stable::RecentFileEntry e;
+                    e.role = (parts[0] == "target") ? core::Role::Target : core::Role::Source;
+                    e.firstFrame = parts[1].getLargeIntValue();
+                    e.endFrame = parts[2].getLargeIntValue();
+                    e.pathUtf8 = parts[3].toStdString();
+                    if (!e.pathUtf8.empty()) recentFiles_.push(e);
                 }
             }
         }
     }
+    if (langOverride.isNotEmpty()) savedLocale = langOverride.toLowerCase().toStdString();
     const auto sysLower = juce::SystemStats::getDisplayLanguage().toLowerCase().toStdString();
-    locale_ = v1::resolve(saved, sysLower);
+    locale_ = v1::resolve(savedLocale, sysLower);
 }
 
-void MainComponent::saveLocalePreference() {
+void MainComponent::savePreferences() {
     const auto pf = prefsFile();
     pf.getParentDirectory().createDirectory();
-    const juce::String content =
-        juce::String("drumulizer.preference.locale=") + (locale_ == v1::Locale::En ? "en\n" : "ko\n");
-    pf.replaceWithText(content, false, false, "\n");
+    juce::String out;
+    out << "drumulizer.preference.locale=" << (locale_ == v1::Locale::En ? "en\n" : "ko\n");
+    out << "drumulizer.preference.swap=" << (swapMode_ == stable::SwapMode::LoopEnd ? "loopend\n" : "immediate\n");
+    for (const auto& b : shortcuts_.all()) {
+        if (b.keyText != b.defaultKeyText) {
+            out << "drumulizer.shortcut." << cmdIdToKey(b.id) << "=" << b.keyText << "\n";
+        }
+    }
+    // Save recent files in oldest->newest order so load restores exact order
+    const auto& rf = recentFiles_.items();
+    for (auto it = rf.rbegin(); it != rf.rend(); ++it) {
+        out << "drumulizer.recent=" << (it->role == core::Role::Target ? "target" : "source")
+            << "\t" << it->firstFrame << "\t" << it->endFrame << "\t" << u8(it->pathUtf8) << "\n";
+    }
+    pf.replaceWithText(out, false, false, "\n");
 }
 
 void MainComponent::setLocale(v1::Locale lang, bool persist) {
     if (locale_ == lang) return;
     juce::PopupMenu::dismissAllActiveMenus();
     locale_ = lang;
-    if (persist) saveLocalePreference();
-    // Zero reanalysis, zero Undo entry, zero device restart (START_HERE.md 6)!
+    if (persist) savePreferences();
+    // Zero reanalysis, zero Undo entry, zero device restart!
     refreshLanguage();
+    if (overlayKind_ == OverlayKind::Shortcuts) rebuildShortcutsList();
 }
 
 void MainComponent::setMessage(v1::Key key, StatusBadge badge, const std::string& techDetail,
@@ -236,28 +499,72 @@ void MainComponent::setMessage(v1::Key key, StatusBadge badge, const std::string
     lastErrorCode_ = code;
     lastTechDetail_ = techDetail;
     hasCustomStatus_ = false;
+    hasActiveError_ = (badge == StatusBadge::Error);
     statusLineLbl_.setText(textFor(key), juce::dontSendNotification);
     statusLineLbl_.setColour(juce::Label::textColourId,
                              badge == StatusBadge::Error ? col::danger() : col::ink());
 
     const bool showAction = (badge == StatusBadge::Error) &&
                             (!techDetail.empty() || code == core::ErrorCode::DeviceLost);
-    const bool visChanged = (statusDetailBtn_.isVisible() != showAction);
     statusDetailBtn_.setVisible(showAction);
     statusDetailBtn_.setButtonText(
         textFor(code == core::ErrorCode::DeviceLost ? v1::Key::AudioOutput : v1::Key::DetailsError));
-    if (visChanged) resized();
+    cancelWorkBtn_.setVisible(isBusy() && !showAction);
+    applyNowBtn_.setVisible(player_.hasPendingBoundarySwap());
+    resized();
     repaint(headerArea_);
 }
 
-void MainComponent::setStatusRaw(const juce::String& line, StatusBadge badge) {
+void MainComponent::setStatusRaw(const juce::String& line, StatusBadge badge, bool preserveError) {
+    if (preserveError && hasActiveError_ && badge != StatusBadge::Error) return;
     badge_ = badge;
     hasCustomStatus_ = true;
+    if (badge == StatusBadge::Error) hasActiveError_ = true;
     statusLineLbl_.setText(line, juce::dontSendNotification);
     statusLineLbl_.setColour(juce::Label::textColourId,
                              badge == StatusBadge::Error ? col::danger() : col::ink());
-    statusDetailBtn_.setVisible(false);
+    statusDetailBtn_.setVisible(badge == StatusBadge::Error && !lastTechDetail_.empty());
+    cancelWorkBtn_.setVisible(isBusy() && badge == StatusBadge::Working);
+    applyNowBtn_.setVisible(player_.hasPendingBoundarySwap());
+    resized();
     repaint(headerArea_);
+}
+
+void MainComponent::updateBusyStatusText() {
+    if (!isBusy()) return;
+    const auto elapsedSec = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - workStartTime_).count();
+    juce::String msg;
+    if (sourceInFlight_.load(std::memory_order_acquire) > 0) {
+        msg = textFor(v1::Key::LoadingSource);
+    } else if (targetInFlight_.load(std::memory_order_acquire) > 0) {
+        msg = textFor(v1::Key::LoadingTarget);
+    } else {
+        const auto& items = pendingChanges_.items();
+        if (items.size() == 1) {
+            msg = textFor(v1::Key::ApplyingOne).replace("{a}", paramLabel(items[0]));
+        } else if (items.size() == 2) {
+            msg = textFor(v1::Key::ApplyingTwo)
+                      .replace("{a}", paramLabel(items[0]))
+                      .replace("{b}", paramLabel(items[1]));
+        } else if (items.size() >= 3) {
+            msg = textFor(v1::Key::ApplyingMany)
+                      .replace("{a}", paramLabel(items[0]))
+                      .replace("{b}", paramLabel(items[1]))
+                      .replace("{n}", juce::String(static_cast<int>(items.size() - 2)));
+        } else {
+            msg = textFor(v1::Key::Rendering);
+        }
+    }
+    if (elapsedSec >= 0.5) {
+        msg = textFor(v1::Key::WorkingStage)
+                  .replace("{a}", msg)
+                  .replace("{t}", juce::String(elapsedSec, 1));
+    }
+    setStatusRaw(msg, StatusBadge::Working, false);
+    if (waveformView_.isVisible() && !hasReadyResult()) {
+        waveformView_.setProcessingMessage(msg);
+    }
 }
 
 bool MainComponent::hasReadyResult() const {
@@ -266,6 +573,20 @@ bool MainComponent::hasReadyResult() const {
     }
     return lastResynth_ != nullptr && lastResynth_->ok &&
            lastResynth_->status == core::ErrorCode::Ok && !lastResynth_->pcm.empty();
+}
+
+stable::Token MainComponent::currentToken() const {
+    stable::Token t;
+    t.session = sessionEpoch_;
+    t.stamp.mode = mode_;
+    t.stamp.source = sourceRev_;
+    t.stamp.target = targetRev_;
+    t.stamp.kit = kitVersion_;
+    t.stamp.rhythm = rhythmVersion_;
+    t.stamp.controls = controlsVersion_;
+    t.stamp.format = 0; // format is intentionally NOT part of acoustic render identity!
+    t.stamp.serial = renderSerialCounter_;
+    return t;
 }
 
 v1::State MainComponent::currentActionState() const {
@@ -286,6 +607,75 @@ void MainComponent::applyVariationUi(v1::State s) {
     }
 }
 
+void MainComponent::markDirty() { dirty_ = true; }
+
+void MainComponent::clearTransportForMissingModeInput() {
+    player_.clearLoop();
+    handoff_.resetForDeviceEpoch();
+    retryDelivery_.reset();
+    waveformView_.setPeaks({}, mode_ == core::Mode::Resynth);
+    waveformView_.setDragEnabled(false);
+    waveformView_.setPendingBadge({});
+    applyNowBtn_.setVisible(false);
+    lastTimerFrame_ = std::numeric_limits<std::size_t>::max();
+    lastTimerTotal_ = std::numeric_limits<std::size_t>::max();
+}
+
+void MainComponent::onMacroGestureStart(stable::EditParam p) {
+    if (suppressCallbacks_) return;
+    if (!gestureActive_) {
+        gestureActive_ = true;
+        gestureParam_ = p;
+        gestureUndoSnap_ = captureUndo();
+        gestureChanged_ = false;
+        previewPending_ = false;
+        previewRenderedSameAsEnd_ = false;
+        lastPreviewTime_ = std::chrono::steady_clock::now() - std::chrono::milliseconds(100);
+    }
+}
+
+void MainComponent::onMacroGestureValue(stable::EditParam p, bool valueChanged) {
+    if (suppressCallbacks_ || !valueChanged) return;
+    if (!gestureActive_) {
+        onMacroGestureStart(p);
+    }
+    gestureChanged_ = true;
+    previewRenderedSameAsEnd_ = false;
+    pendingChanges_.add(p);
+    const auto now = std::chrono::steady_clock::now();
+    const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPreviewTime_).count();
+    if (sinceMs >= 75) {
+        lastPreviewTime_ = now;
+        previewPending_ = false;
+        requestRender(true, false, p);
+    } else {
+        previewPending_ = true;
+    }
+}
+
+void MainComponent::onMacroGestureEnd(stable::EditParam p) {
+    if (suppressCallbacks_) return;
+    const bool changed = gestureChanged_;
+    const auto undoSnap = gestureUndoSnap_;
+    gestureActive_ = false;
+    gestureChanged_ = false;
+    previewPending_ = false;
+    gestureParam_ = stable::EditParam::None;
+    if (!changed) return;
+
+    // Push exactly ONE Undo entry per completed gesture!
+    pushUndo(undoSnap);
+    markDirty();
+
+    // Avoid duplicate re-render if preview already rendered the exact same final signature.
+    const auto curSig = macroSignature(mode_, bpmMilli_, bars_, macros_, fidelity_,
+                                       rhythmSeed_, kitSeed_, rhythmId_);
+    if (previewRenderedSameAsEnd_ && curSig == lastPreviewSignature_) {
+        return;
+    }
+    requestRender(false, false, p);
+}
+
 void MainComponent::setupControls() {
     auto styleLbl = [&](juce::Label& l, float sz = 16.0f, juce::Colour c = col::ink()) {
         l.setFont(look_.font(sz));
@@ -296,10 +686,22 @@ void MainComponent::setupControls() {
     // Header
     styleLbl(statusLineLbl_, 15.0f, col::inkSoft());
     statusLineLbl_.setJustificationType(juce::Justification::centredLeft);
+
     addChildComponent(statusDetailBtn_);
     statusDetailBtn_.onClick = [this] {
         if (lastErrorCode_ == core::ErrorCode::DeviceLost) openOverlay(OverlayKind::AudioOutput);
         else openOverlay(OverlayKind::ErrorDetails);
+    };
+
+    addChildComponent(cancelWorkBtn_);
+    cancelWorkBtn_.onClick = [this] { cancelLatestActiveWork(); };
+
+    addChildComponent(applyNowBtn_);
+    applyNowBtn_.onClick = [this] {
+        player_.applyPendingNow();
+        applyNowBtn_.setVisible(false);
+        waveformView_.setPendingBadge({});
+        resized();
     };
 
     langKoBtn_.setButtonText(textFor(v1::Key::Ko));
@@ -322,17 +724,21 @@ void MainComponent::setupControls() {
     modeDrumBtn_.onClick = [this] {
         if (mode_ == core::Mode::Drumulize) return;
         mode_ = core::Mode::Drumulize;
+        ++controlsVersion_;
         refreshLanguage();
         updateLayoutAndVisibility();
-        if (sourceReader_ && sourceIndex_ && !lastLoop_) requestRender(false);
-        else if (lastLoop_ && lastLoop_->ok) {
-            submitBufferToPlayer(lastLoop_->loopPcm, lastLoop_->sampleRate, resultVersion_, true);
+        if (sourceReader_ && sourceIndex_ && lastLoop_ && lastLoop_->ok) {
+            committedToken_ = currentToken();
             waveformView_.setPeaks(buildWaveformPeaks(lastLoop_->loopPcm), false);
+            waveformView_.setProcessingMessage({});
+            queueBufferSubmission(lastLoop_->loopPcm, lastLoop_->sampleRate, committedToken_, false);
+            prepareDragCacheAsync();
             setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
-        } else if (sourceReader_) {
-            setMessage(catalogLoaded_ ? v1::Key::Rendering : v1::Key::ReadyKit,
-                       catalogLoaded_ ? StatusBadge::Working : StatusBadge::Error);
+        } else if (sourceReader_ && sourceIndex_) {
+            clearTransportForMissingModeInput();
+            requestRender(false, false);
         } else {
+            clearTransportForMissingModeInput();
             setMessage(v1::Key::NeedSource, StatusBadge::Ready);
         }
     };
@@ -342,19 +748,26 @@ void MainComponent::setupControls() {
     modeResynthBtn_.onClick = [this] {
         if (mode_ == core::Mode::Resynth) return;
         mode_ = core::Mode::Resynth;
+        ++controlsVersion_;
         refreshLanguage();
         updateLayoutAndVisibility();
-        if (lastResynth_ && lastResynth_->ok && lastResynth_->status == core::ErrorCode::Ok) {
-            submitBufferToPlayer(lastResynth_->pcm, lastResynthHz_, resultVersion_, true);
+        if (sourceReader_ && targetAnalysis_ && lastResynth_ && lastResynth_->ok &&
+            lastResynth_->status == core::ErrorCode::Ok) {
+            committedToken_ = currentToken();
             waveformView_.setPeaks(buildWaveformPeaks(lastResynth_->pcm), true);
+            waveformView_.setProcessingMessage({});
+            queueBufferSubmission(lastResynth_->pcm, lastResynthHz_, committedToken_, false);
+            prepareDragCacheAsync();
             setMessage(v1::Key::ReadyResynth, StatusBadge::Ready);
         } else if (sourceReader_ && targetAnalysis_) {
-            requestRender(false);
-        } else if (!sourceReader_) {
-            setMessage(v1::Key::NeedSource, StatusBadge::Ready);
+            clearTransportForMissingModeInput();
+            waveformView_.setProcessingMessage(textFor(v1::Key::Rendering));
+            requestRender(false, false);
         } else {
-            setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
-            waveformView_.setPeaks({}, true);
+            // Immediately stop previous Drumulize audio & clear drag handle (P0 QA-04)!
+            clearTransportForMissingModeInput();
+            if (!sourceReader_) setMessage(v1::Key::NeedSource, StatusBadge::Ready);
+            else setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
         }
     };
 
@@ -363,36 +776,20 @@ void MainComponent::setupControls() {
 
     // Drop surfaces & slim rows
     addAndMakeVisible(sourceDrop_);
-    sourceDrop_.onClick = [this] {
-        fileChooser_ = std::make_unique<juce::FileChooser>(
-            textFor(v1::Key::OpenSource), juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
-        fileChooser_->launchAsync(juce::FileBrowserComponent::openMode |
-                                      juce::FileBrowserComponent::canSelectFiles,
-                                  [this](const juce::FileChooser& fc) {
-                                      const auto f = fc.getResult();
-                                      if (f.existsAsFile()) requestLoadSource(toFsPath(f));
-                                  });
-    };
+    sourceDrop_.onClick = [this] { executeCommand(stable::CommandId::OpenSource); };
 
     addAndMakeVisible(targetDrop_);
-    targetDrop_.onClick = [this] {
-        fileChooser_ = std::make_unique<juce::FileChooser>(
-            textFor(v1::Key::OpenTarget), juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
-        fileChooser_->launchAsync(juce::FileBrowserComponent::openMode |
-                                      juce::FileBrowserComponent::canSelectFiles,
-                                  [this](const juce::FileChooser& fc) {
-                                      const auto f = fc.getResult();
-                                      if (f.existsAsFile()) requestLoadTarget(toFsPath(f));
-                                  });
-    };
+    targetDrop_.onClick = [this] { executeCommand(stable::CommandId::OpenTarget); };
 
     addChildComponent(sourceRow_);
-    sourceRow_.onReplace = sourceDrop_.onClick;
+    sourceRow_.onReplace = [this] { executeCommand(stable::CommandId::OpenSource); };
     sourceRow_.onPreview = [this] { previewRawAudio(true); };
+    sourceRow_.onMoreMenu = [this] { showInputRowMenu(true); };
 
     addChildComponent(targetRow_);
-    targetRow_.onReplace = targetDrop_.onClick;
+    targetRow_.onReplace = [this] { executeCommand(stable::CommandId::OpenTarget); };
     targetRow_.onPreview = [this] { previewRawAudio(false); };
+    targetRow_.onMoreMenu = [this] { showInputRowMenu(false); };
 
     // Waveform view
     addChildComponent(waveformView_);
@@ -402,10 +799,7 @@ void MainComponent::setupControls() {
     addChildComponent(playBtn_);
     playBtn_.onClick = [this] { togglePlayPause(); };
     addChildComponent(stopBtn_);
-    stopBtn_.onClick = [this] {
-        player_.requestStop();
-        refreshLanguage();
-    };
+    stopBtn_.onClick = [this] { stopTransport(); };
     addChildComponent(loopToggle_);
     loopToggle_.setToggleState(true, juce::dontSendNotification);
     loopToggle_.onClick = [this] { player_.setLooping(loopToggle_.getToggleState()); };
@@ -419,6 +813,7 @@ void MainComponent::setupControls() {
     volumeSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
     volumeSlider_.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     volumeSlider_.onValueChange = [this] {
+        // Immediate gain only — zero reanalysis, zero render, zero Undo!
         player_.setMasterGain(static_cast<float>(volumeSlider_.getValue()));
     };
     addChildComponent(volumeSlider_);
@@ -432,12 +827,29 @@ void MainComponent::setupControls() {
     // Primary control row
     varyBtn_.getProperties().set(props::role, "primary");
     addChildComponent(varyBtn_);
-    varyBtn_.onClick = [this] {
-        const auto op = v1::variation(currentActionState());
-        if (op.enabled()) requestVariation(op.rhythm, op.kit);
-    };
+    varyBtn_.onClick = [this] { executeCommand(stable::CommandId::Vary); };
     varyMenuBtn_.onClick = [this] { showVariationMenu(); };
     addChildComponent(varyMenuBtn_);
+
+    auto wireContinuousSlider = [&](juce::Slider& s, stable::EditParam ep,
+                                    std::function<bool(double)> applyVal) {
+        s.onDragStart = [this, ep] { onMacroGestureStart(ep); };
+        s.onValueChange = [this, ep, applyVal, &s] {
+            if (suppressCallbacks_) return;
+            const bool changed = applyVal(s.getValue());
+            if (!changed) return;
+            // Handle non-drag changes (wheel, keyboard arrows, numeric Enter, double-click) too!
+            if (s.isMouseButtonDown()) {
+                onMacroGestureValue(ep, true);
+            } else {
+                onMacroGestureStart(ep);
+                gestureChanged_ = true;
+                pendingChanges_.add(ep);
+                onMacroGestureEnd(ep);
+            }
+        };
+        s.onDragEnd = [this, ep] { onMacroGestureEnd(ep); };
+    };
 
     bpmLbl_.setFont(look_.font(15.0f));
     addChildComponent(bpmLbl_);
@@ -446,14 +858,12 @@ void MainComponent::setupControls() {
     bpmSlider_.setDoubleClickReturnValue(true, 120.0);
     bpmSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
     bpmSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 62, 28);
-    bpmSlider_.onDragStart = [this] { pushUndo(captureUndo()); };
-    bpmSlider_.onValueChange = [this] {
-        if (suppressCallbacks_) return;
-        bpmMilli_ = static_cast<int>(std::llround(bpmSlider_.getValue() * 1000.0));
-    };
-    bpmSlider_.onDragEnd = [this] {
-        if (mode_ == core::Mode::Drumulize && sourceReader_) requestRender(true);
-    };
+    wireContinuousSlider(bpmSlider_, stable::EditParam::Bpm, [this](double v) {
+        const int nm = static_cast<int>(std::llround(v * 1000.0));
+        if (nm == bpmMilli_) return false;
+        bpmMilli_ = nm;
+        return true;
+    });
     addChildComponent(bpmSlider_);
 
     barsLbl_.setFont(look_.font(15.0f));
@@ -464,7 +874,11 @@ void MainComponent::setupControls() {
         if (nextBars <= 0 || nextBars == bars_) return;
         pushUndo(captureUndo());
         bars_ = nextBars;
-        if (mode_ == core::Mode::Drumulize && sourceReader_) requestRender(true);
+        markDirty();
+        pendingChanges_.add(stable::EditParam::Bars);
+        if (mode_ == core::Mode::Drumulize && sourceReader_) {
+            requestRender(false, swapMode_ == stable::SwapMode::LoopEnd, stable::EditParam::Bars);
+        }
     };
     addChildComponent(barsCombo_);
 
@@ -476,12 +890,12 @@ void MainComponent::setupControls() {
     identityKnob_.setDoubleClickReturnValue(true, 55.0);
     identityKnob_.setSliderStyle(juce::Slider::RotaryVerticalDrag);
     identityKnob_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 48, 18);
-    identityKnob_.onDragStart = [this] { pushUndo(captureUndo()); };
-    identityKnob_.onValueChange = [this] {
-        if (suppressCallbacks_) return;
-        macros_.identity = identityKnob_.getValue() / 100.0;
-    };
-    identityKnob_.onDragEnd = [this] { requestRender(true); };
+    wireContinuousSlider(identityKnob_, stable::EditParam::Identity, [this](double v) {
+        const double nv = v / 100.0;
+        if (std::abs(nv - macros_.identity) < 1e-6) return false;
+        macros_.identity = nv;
+        return true;
+    });
     addChildComponent(identityKnob_);
 
     fidelityLbl_.setFont(look_.font(14.0f));
@@ -492,20 +906,16 @@ void MainComponent::setupControls() {
     fidelityKnob_.setDoubleClickReturnValue(true, 70.0);
     fidelityKnob_.setSliderStyle(juce::Slider::RotaryVerticalDrag);
     fidelityKnob_.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 48, 18);
-    fidelityKnob_.onDragStart = [this] { pushUndo(captureUndo()); };
-    fidelityKnob_.onValueChange = [this] {
-        if (suppressCallbacks_) return;
-        fidelity_ = fidelityKnob_.getValue() / 100.0;
-    };
-    fidelityKnob_.onDragEnd = [this] { requestRender(true); };
+    wireContinuousSlider(fidelityKnob_, stable::EditParam::Fidelity, [this](double v) {
+        const double nv = v / 100.0;
+        if (std::abs(nv - fidelity_) < 1e-6) return false;
+        fidelity_ = nv;
+        return true;
+    });
     addChildComponent(fidelityKnob_);
 
     addChildComponent(detailsToggleBtn_);
-    detailsToggleBtn_.onClick = [this] {
-        detailsOpener_ = &detailsToggleBtn_;
-        detailsOpen_ = !detailsOpen_;
-        updateLayoutAndVisibility();
-    };
+    detailsToggleBtn_.onClick = [this] { executeCommand(stable::CommandId::ToggleDetails); };
 
     // 4 Kit Role Pads
     for (int i = 0; i < app::kKitSlotCount; ++i) {
@@ -550,13 +960,16 @@ void MainComponent::setupControls() {
         if (txt.empty()) return;
         try {
             const auto nextSeed = std::stoull(txt);
+            if (nextSeed == rhythmSeed_ && nextSeed == kitSeed_) return;
             pushUndo(captureUndo());
             rhythmSeed_ = nextSeed;
             kitSeed_ = nextSeed;
+            markDirty();
             if (catalogLoaded_) {
                 rhythmId_ = catalog_.selectDeterministic(rhythmSeed_, rhythmRev_, bars_).id;
             }
-            requestRender(true);
+            pendingChanges_.add(stable::EditParam::Seed);
+            requestRender(false, swapMode_ == stable::SwapMode::LoopEnd, stable::EditParam::Seed);
         } catch (...) {
             setMessage(v1::Key::SeedInvalid, StatusBadge::Error);
         }
@@ -564,66 +977,101 @@ void MainComponent::setupControls() {
     detailsContent_.addAndMakeVisible(detailsContent_.seedEdit);
     detailsContent_.addAndMakeVisible(detailsContent_.importRhythmBtn);
     detailsContent_.importRhythmBtn.onClick = [this] {
+        juce::Component::SafePointer<MainComponent> safe(this);
         fileChooser_ = std::make_unique<juce::FileChooser>(
             textFor(v1::Key::ImportRhythm), juce::File{}, "*.json");
-        fileChooser_->launchAsync(juce::FileBrowserComponent::openMode |
-                                      juce::FileBrowserComponent::canSelectFiles,
-                                  [this](const juce::FileChooser& fc) {
-                                      const auto f = fc.getResult();
-                                      if (!f.existsAsFile()) return;
-                                      try {
-                                          catalog_.addUserPatternFromFile(toFsPath(f));
-                                          catalogLoaded_ = true;
-                                          setMessage(v1::Key::Imported, StatusBadge::Ready);
-                                          applyVariationUi(currentActionState());
-                                      } catch (const std::exception& e) {
-                                          setMessage(v1::Key::CatalogInvalid, StatusBadge::Error,
-                                                     e.what(), core::ErrorCode::CatalogInvalid);
-                                      }
-                                  });
+        fileChooser_->launchAsync(
+            juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safe](const juce::FileChooser& fc) {
+                if (!safe) return;
+                const auto f = fc.getResult();
+                if (!f.existsAsFile()) return;
+                try {
+                    safe->catalog_.addUserPatternFromFile(toFsPath(f));
+                    safe->catalogLoaded_ = true;
+                    safe->setMessage(v1::Key::Imported, StatusBadge::Ready);
+                    safe->applyVariationUi(safe->currentActionState());
+                } catch (const std::exception& e) {
+                    safe->setMessage(v1::Key::CatalogInvalid, StatusBadge::Error,
+                                     e.what(), core::ErrorCode::CatalogInvalid);
+                }
+            });
     };
 
     addDLabel(detailsContent_.soundHdr, 17.0f, col::tomato());
-    auto setupDSlider = [&](juce::Label& l, juce::Slider& s, double init, std::function<void(double)> setter) {
+    auto setupDSlider = [&](juce::Label& l, juce::Slider& s, double init,
+                            stable::EditParam ep, std::function<bool(double)> setter) {
         addDLabel(l, 15.0f);
         s.setRange(0.0, 100.0, 1.0);
         s.setValue(init, juce::dontSendNotification);
         s.setDoubleClickReturnValue(true, init);
         s.setSliderStyle(juce::Slider::LinearHorizontal);
         s.setTextBoxStyle(juce::Slider::TextBoxRight, false, 48, 22);
-        s.onDragStart = [this] { pushUndo(captureUndo()); };
-        s.onValueChange = [this, setter, &s] {
-            if (suppressCallbacks_) return;
-            setter(s.getValue());
-        };
-        s.onDragEnd = [this] { requestRender(true); };
+        wireContinuousSlider(s, ep, std::move(setter));
         detailsContent_.addAndMakeVisible(s);
     };
-    setupDSlider(detailsContent_.charLbl, detailsContent_.charSld, 50.0,
-                 [this](double v) { macros_.character = v / 100.0; });
-    setupDSlider(detailsContent_.punchLbl, detailsContent_.punchSld, 60.0,
-                 [this](double v) { macros_.punch = v / 100.0; });
-    setupDSlider(detailsContent_.decayLbl, detailsContent_.decaySld, 40.0,
-                 [this](double v) { macros_.decay = v / 100.0; });
-    setupDSlider(detailsContent_.dirtLbl, detailsContent_.dirtSld, 0.0,
-                 [this](double v) { macros_.dirt = v / 100.0; });
+    setupDSlider(detailsContent_.charLbl, detailsContent_.charSld, 50.0, stable::EditParam::Character,
+                 [this](double v) {
+                     const double nv = v / 100.0;
+                     if (std::abs(nv - macros_.character) < 1e-6) return false;
+                     macros_.character = nv;
+                     return true;
+                 });
+    setupDSlider(detailsContent_.punchLbl, detailsContent_.punchSld, 60.0, stable::EditParam::Punch,
+                 [this](double v) {
+                     const double nv = v / 100.0;
+                     if (std::abs(nv - macros_.punch) < 1e-6) return false;
+                     macros_.punch = nv;
+                     return true;
+                 });
+    setupDSlider(detailsContent_.decayLbl, detailsContent_.decaySld, 40.0, stable::EditParam::Decay,
+                 [this](double v) {
+                     const double nv = v / 100.0;
+                     if (std::abs(nv - macros_.decay) < 1e-6) return false;
+                     macros_.decay = nv;
+                     return true;
+                 });
+    setupDSlider(detailsContent_.dirtLbl, detailsContent_.dirtSld, 0.0, stable::EditParam::Dirt,
+                 [this](double v) {
+                     const double nv = v / 100.0;
+                     if (std::abs(nv - macros_.dirt) < 1e-6) return false;
+                     macros_.dirt = nv;
+                     return true;
+                 });
 
     addDLabel(detailsContent_.matLbl, 15.0f);
     detailsContent_.addAndMakeVisible(detailsContent_.materialPad);
+    detailsContent_.materialPad.onGestureStart = [this] { onMacroGestureStart(stable::EditParam::Material); };
     detailsContent_.materialPad.onChange = [this](double x, double y, bool commit) {
-        if (commit) {
-            if (std::abs(macros_.materialX - x) > 1e-4 || std::abs(macros_.materialY - y) > 1e-4) {
-                pushUndo(captureUndo());
-                macros_.materialX = x;
-                macros_.materialY = y;
-                requestRender(true);
-            }
+        const bool diff = std::abs(macros_.materialX - x) > 1e-4 || std::abs(macros_.materialY - y) > 1e-4;
+        if (diff) {
+            macros_.materialX = x;
+            macros_.materialY = y;
         }
+        if (commit) onMacroGestureEnd(stable::EditParam::Material);
+        else onMacroGestureValue(stable::EditParam::Material, diff);
     };
 
-    setupDSlider(detailsContent_.sensLbl, detailsContent_.sensSld, 50.0,
-                 [this](double v) { sensitivity_ = v; });
+    // Sensitivity triggers re-analysis keeping the EXACT current [first, end) range!
+    addDLabel(detailsContent_.sensLbl, 15.0f);
+    detailsContent_.sensSld.setRange(0.0, 100.0, 1.0);
+    detailsContent_.sensSld.setValue(50.0, juce::dontSendNotification);
+    detailsContent_.sensSld.setDoubleClickReturnValue(true, 50.0);
+    detailsContent_.sensSld.setSliderStyle(juce::Slider::LinearHorizontal);
+    detailsContent_.sensSld.setTextBoxStyle(juce::Slider::TextBoxRight, false, 48, 22);
+    detailsContent_.sensSld.onDragStart = [this] { onMacroGestureStart(stable::EditParam::Sensitivity); };
+    detailsContent_.sensSld.onValueChange = [this] {
+        if (suppressCallbacks_) return;
+        const double nv = detailsContent_.sensSld.getValue();
+        if (std::abs(nv - sensitivity_) < 1e-6) return;
+        sensitivity_ = nv;
+        gestureChanged_ = true;
+    };
     detailsContent_.sensSld.onDragEnd = [this] {
+        if (!gestureChanged_) { gestureActive_ = false; return; }
+        gestureActive_ = false;
+        gestureChanged_ = false;
+        pushUndo(gestureUndoSnap_);
         std::string sp;
         core::Frame f0 = 0, f1 = -1;
         {
@@ -632,19 +1080,105 @@ void MainComponent::setupControls() {
             f0 = sourceFirst_;
             f1 = sourceEnd_;
         }
-        if (!sp.empty()) requestLoadSource(utf8ToFs(sp), f0, f1, false);
+        if (!sp.empty()) requestLoadSource(utf8ToFs(sp), f0, f1, false, false);
     };
+    detailsContent_.addAndMakeVisible(detailsContent_.sensSld);
     addDLabel(detailsContent_.sensHintLbl, 14.0f, col::inkSoft());
     detailsContent_.sensHintLbl.setJustificationType(juce::Justification::topLeft);
+}
 
-    // Inline modal overlay controls
+void MainComponent::setupOverlayControls() {
+    // Dedicated top-layer OverlayHost (ALWAYS last z-order, independent of body empty state!)
+    addChildComponent(overlayHost_);
+    overlayHost_.onBackgroundClick = [this] {
+        if (overlayKind_ != OverlayKind::UnsavedConfirm && !rebindingCmd_) closeOverlay();
+    };
+    overlayHost_.onLayoutCard = [this](juce::Rectangle<int> card) {
+        if (overlayKind_ == OverlayKind::None || card.isEmpty()) return;
+        const int cw = card.getWidth();
+        overlayTitleLbl_.setBounds(card.getX() + 14, card.getY() + 8, cw - 110, 28);
+        overlayCloseBtn_.setBounds(card.getRight() - 88, card.getY() + 7, 74, 28);
+        auto inner = card.withTrimmedTop(50).reduced(16, 10);
+
+        if (overlayKind_ == OverlayKind::AudioOutput) {
+            deviceCombo_.setBounds(inner.removeFromTop(38));
+            inner.removeFromTop(12);
+            auto srRow = inner.removeFromTop(34);
+            swapModeLbl_.setBounds(srRow.removeFromLeft(110));
+            swapModeCombo_.setBounds(srRow);
+            inner.removeFromTop(16);
+            overlayActionBtn_.setBounds(inner.removeFromTop(38).withWidth(170));
+        } else if (overlayKind_ == OverlayKind::About || overlayKind_ == OverlayKind::ErrorDetails) {
+            overlayText_.setBounds(inner);
+        } else if (overlayKind_ == OverlayKind::RangeTrim) {
+            rangeHintLbl_.setBounds(inner.removeFromTop(24));
+            inner.removeFromTop(6);
+            rangeCanvas_.setBounds(inner.removeFromTop(std::max(100, inner.getHeight() - 122)));
+            inner.removeFromTop(8);
+            auto r1 = inner.removeFromTop(32);
+            rangeStartLbl_.setBounds(r1.removeFromLeft(46));
+            rangeStartEdit_.setBounds(r1.removeFromLeft(96));
+            r1.removeFromLeft(12);
+            rangeEndLbl_.setBounds(r1.removeFromLeft(46));
+            rangeEndEdit_.setBounds(r1.removeFromLeft(96));
+            r1.removeFromLeft(12);
+            rangeLenLbl_.setBounds(r1);
+            inner.removeFromTop(10);
+            auto r2 = inner.removeFromTop(36);
+            rangePreviewBtn_.setBounds(r2.removeFromLeft(156));
+            overlayActionBtn_.setBounds(r2.removeFromRight(130));
+        } else if (overlayKind_ == OverlayKind::Shortcuts) {
+            auto bot = inner.removeFromBottom(38);
+            overlayActionBtn_.setBounds(bot.removeFromRight(150));
+            rangeHintLbl_.setBounds(bot);
+            inner.removeFromBottom(8);
+            shortcutsViewport_.setBounds(inner);
+            shortcutsListComp_.setSize(std::max(200, inner.getWidth() - 18),
+                                       std::max(100, static_cast<int>(shortcutRowLabels_.size()) * 32 + 8));
+            int ry = 4;
+            for (std::size_t i = 0; i < shortcutRowLabels_.size(); ++i) {
+                const int rw = shortcutsListComp_.getWidth();
+                shortcutRowLabels_[i]->setBounds(6, ry, rw - 154, 26);
+                shortcutRebindBtns_[i]->setBounds(rw - 144, ry, 136, 26);
+                ry += 32;
+            }
+        } else if (overlayKind_ == OverlayKind::FolderPicker) {
+            folderHintLbl_.setBounds(inner.removeFromTop(24));
+            inner.removeFromTop(6);
+            auto topRow = inner.removeFromTop(32);
+            folderSearchEdit_.setBounds(topRow.removeFromLeft(std::max(140, topRow.getWidth() - 165)));
+            topRow.removeFromLeft(8);
+            folderSubdirToggle_.setBounds(topRow);
+            inner.removeFromTop(8);
+            folderListCombo_.setBounds(inner.removeFromTop(34));
+            inner.removeFromTop(10);
+            auto nav = inner.removeFromTop(36);
+            folderPrevBtn_.setBounds(nav.removeFromLeft(82));
+            nav.removeFromLeft(6);
+            folderNextBtn_.setBounds(nav.removeFromLeft(82));
+            nav.removeFromLeft(10);
+            folderPreviewBtn_.setBounds(nav.removeFromLeft(126));
+            overlayActionBtn_.setBounds(nav.removeFromRight(146));
+        } else if (overlayKind_ == OverlayKind::UnsavedConfirm) {
+            overlayText_.setBounds(inner.removeFromTop(std::max(60, inner.getHeight() - 50)));
+            inner.removeFromTop(10);
+            auto btns = inner.removeFromTop(38);
+            overlayActionBtn_.setBounds(btns.removeFromLeft(130));
+            btns.removeFromLeft(10);
+            overlayAltBtn_.setBounds(btns.removeFromLeft(130));
+        }
+    };
+
     overlayTitleLbl_.setFont(look_.font(20.0f));
-    addChildComponent(overlayTitleLbl_);
-    addChildComponent(overlayCloseBtn_);
+    overlayHost_.addChildComponent(overlayTitleLbl_);
+    overlayHost_.addChildComponent(overlayCloseBtn_);
     overlayCloseBtn_.onClick = [this] { closeOverlay(); };
+
     overlayActionBtn_.getProperties().set(props::role, "primary");
-    addChildComponent(overlayActionBtn_);
-    addChildComponent(deviceCombo_);
+    overlayHost_.addChildComponent(overlayActionBtn_);
+    overlayHost_.addChildComponent(overlayAltBtn_);
+
+    overlayHost_.addChildComponent(deviceCombo_);
     deviceCombo_.onChange = [this] {
         if (suppressCallbacks_) return;
         const auto name = deviceCombo_.getText();
@@ -659,31 +1193,135 @@ void MainComponent::setupControls() {
                        core::ErrorCode::DeviceLost);
         } else {
             audioDeviceOk_ = true;
+            hasActiveError_ = false;
+            rescheduleDeviceResample();
             setMessage(hasReadyResult()
                            ? (mode_ == core::Mode::Resynth ? v1::Key::ReadyResynth : v1::Key::ReadyLoop)
                            : v1::Key::NeedSource,
                        StatusBadge::Ready);
         }
     };
+
+    swapModeLbl_.setFont(look_.font(15.0f));
+    overlayHost_.addChildComponent(swapModeLbl_);
+    overlayHost_.addChildComponent(swapModeCombo_);
+    swapModeCombo_.onChange = [this] {
+        if (suppressCallbacks_) return;
+        const int id = swapModeCombo_.getSelectedId();
+        swapMode_ = (id == 2) ? stable::SwapMode::LoopEnd : stable::SwapMode::Immediate;
+        savePreferences();
+        if (swapMode_ == stable::SwapMode::Immediate && player_.hasPendingBoundarySwap()) {
+            player_.applyPendingNow();
+        }
+    };
+
     overlayText_.setMultiLine(true);
     overlayText_.setReadOnly(true);
     overlayText_.setScrollbarsShown(true);
     overlayText_.setFont(look_.font(15.0f));
-    addChildComponent(overlayText_);
+    overlayHost_.addChildComponent(overlayText_);
 
-    rangeStartLbl_.setFont(look_.font(15.0f));
-    rangeEndLbl_.setFont(look_.font(15.0f));
+    // Range editor controls
+    overlayHost_.addChildComponent(rangeCanvas_);
+    rangeCanvas_.onRangeChanged = [this](std::int64_t f0, std::int64_t f1) {
+        pendingRangeFirst_ = f0;
+        pendingRangeEnd_ = f1;
+        const double sr = static_cast<double>(std::max(1, pendingRangeHz_));
+        juce::ScopedValueSetter<bool> guard(suppressCallbacks_, true);
+        rangeStartEdit_.setText(juce::String(static_cast<double>(f0) / sr, 3), false);
+        rangeEndEdit_.setText(juce::String(static_cast<double>(f1) / sr, 3), false);
+        rangeLenLbl_.setText(textFor(v1::Key::RangeLength) + ": " +
+                                 juce::String(static_cast<double>(f1 - f0) / sr, 2) + "s",
+                             juce::dontSendNotification);
+    };
+
+    rangeStartLbl_.setFont(look_.font(14.0f));
+    rangeEndLbl_.setFont(look_.font(14.0f));
+    rangeLenLbl_.setFont(look_.font(14.0f));
     rangeHintLbl_.setFont(look_.font(14.0f));
     rangeHintLbl_.setColour(juce::Label::textColourId, col::inkSoft());
-    rangeStartEdit_.setFont(look_.font(15.0f));
-    rangeEndEdit_.setFont(look_.font(15.0f));
-    rangeStartEdit_.setInputRestrictions(12, "0123456789.");
-    rangeEndEdit_.setInputRestrictions(12, "0123456789.");
-    addChildComponent(rangeStartLbl_);
-    addChildComponent(rangeEndLbl_);
-    addChildComponent(rangeHintLbl_);
-    addChildComponent(rangeStartEdit_);
-    addChildComponent(rangeEndEdit_);
+    rangeStartEdit_.setFont(look_.font(14.0f));
+    rangeEndEdit_.setFont(look_.font(14.0f));
+    rangeStartEdit_.setInputRestrictions(14, "0123456789.");
+    rangeEndEdit_.setInputRestrictions(14, "0123456789.");
+    auto syncEditsToCanvas = [this] {
+        if (suppressCallbacks_) return;
+        const double sr = static_cast<double>(std::max(1, pendingRangeHz_));
+        const core::Frame f0 = std::clamp<core::Frame>(
+            static_cast<core::Frame>(std::llround(rangeStartEdit_.getText().getDoubleValue() * sr)),
+            0, pendingRangeTotal_);
+        const core::Frame f1 = std::clamp<core::Frame>(
+            static_cast<core::Frame>(std::llround(rangeEndEdit_.getText().getDoubleValue() * sr)),
+            f0, pendingRangeTotal_);
+        pendingRangeFirst_ = f0;
+        pendingRangeEnd_ = f1;
+        rangeCanvas_.setSelection(f0, f1);
+        rangeLenLbl_.setText(textFor(v1::Key::RangeLength) + ": " +
+                                 juce::String(static_cast<double>(f1 - f0) / sr, 2) + "s",
+                             juce::dontSendNotification);
+    };
+    rangeStartEdit_.onTextChange = syncEditsToCanvas;
+    rangeEndEdit_.onTextChange = syncEditsToCanvas;
+    rangePreviewBtn_.onClick = [this] { previewRangeSlice(); };
+    overlayHost_.addChildComponent(rangeStartLbl_);
+    overlayHost_.addChildComponent(rangeEndLbl_);
+    overlayHost_.addChildComponent(rangeLenLbl_);
+    overlayHost_.addChildComponent(rangeHintLbl_);
+    overlayHost_.addChildComponent(rangeStartEdit_);
+    overlayHost_.addChildComponent(rangeEndEdit_);
+    overlayHost_.addChildComponent(rangePreviewBtn_);
+
+    // Shortcuts F1 modal
+    shortcutsViewport_.setViewedComponent(&shortcutsListComp_, false);
+    shortcutsViewport_.setScrollBarsShown(true, false);
+    overlayHost_.addChildComponent(shortcutsViewport_);
+
+    // Folder picker modal
+    folderHintLbl_.setFont(look_.font(14.0f));
+    folderHintLbl_.setColour(juce::Label::textColourId, col::inkSoft());
+    folderSearchEdit_.setFont(look_.font(14.0f));
+    folderSearchEdit_.onTextChange = [this] { rebuildFolderPickerList(); };
+    folderSubdirToggle_.onClick = [this] {
+        if (!folderRootDir_.empty()) {
+            folderAllFiles_ = scanFolderAudio(folderRootDir_, folderSubdirToggle_.getToggleState());
+            rebuildFolderPickerList();
+        }
+    };
+    folderPrevBtn_.onClick = [this] {
+        const int cur = folderListCombo_.getSelectedItemIndex();
+        if (cur > 0) folderListCombo_.setSelectedItemIndex(cur - 1, juce::dontSendNotification);
+    };
+    folderNextBtn_.onClick = [this] {
+        const int cur = folderListCombo_.getSelectedItemIndex();
+        if (cur >= 0 && cur + 1 < folderListCombo_.getNumItems()) {
+            folderListCombo_.setSelectedItemIndex(cur + 1, juce::dontSendNotification);
+        }
+    };
+    folderPreviewBtn_.onClick = [this] {
+        const int idx = folderListCombo_.getSelectedItemIndex();
+        if (idx < 0 || static_cast<std::size_t>(idx) >= folderFilteredFiles_.size()) return;
+        const auto p = folderFilteredFiles_[static_cast<std::size_t>(idx)];
+        const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
+        juce::Component::SafePointer<MainComponent> safe(this);
+        auxWorker_->post([safe, p, devHz] {
+            int sHz = 48000;
+            auto slice = readPreviewSlice(p, 0, 48000 * 4, sHz, nullptr);
+            if (slice.empty()) return;
+            auto conv = std::make_shared<stable::DeviceStereoBuffer>(
+                stable::resampleStereoForDevice(slice, sHz, devHz, device::LoopPlaybackEngine::kMaxPreviewFrames));
+            juce::MessageManager::callAsync([safe, conv] {
+                if (!safe || conv->left.empty()) return;
+                safe->player_.triggerPreview(conv->left.data(), conv->right.data(), conv->left.size());
+            });
+        });
+    };
+    overlayHost_.addChildComponent(folderHintLbl_);
+    overlayHost_.addChildComponent(folderSearchEdit_);
+    overlayHost_.addChildComponent(folderSubdirToggle_);
+    overlayHost_.addChildComponent(folderListCombo_);
+    overlayHost_.addChildComponent(folderPrevBtn_);
+    overlayHost_.addChildComponent(folderNextBtn_);
+    overlayHost_.addChildComponent(folderPreviewBtn_);
 }
 
 void MainComponent::loadCatalog() {
@@ -707,10 +1345,14 @@ void MainComponent::loadCatalog() {
 }
 
 void MainComponent::initAudioDevice(bool skipOpen) {
+    audioDeviceDisabledByFlag_ = skipOpen;
     if (skipOpen) {
         audioDeviceOk_ = false;
+        setMessage(v1::Key::NoDeviceExportOk, StatusBadge::Ready);
         return;
     }
+    // Always remove before re-adding to guarantee single callback registration across reconnects!
+    deviceManager_.removeAudioCallback(this);
     const auto err = deviceManager_.initialise(0, 2, nullptr, true);
     if (err.isNotEmpty()) {
         audioDeviceOk_ = false;
@@ -718,8 +1360,8 @@ void MainComponent::initAudioDevice(bool skipOpen) {
                    core::ErrorCode::DeviceLost);
     } else {
         audioDeviceOk_ = true;
+        deviceManager_.addAudioCallback(this);
     }
-    deviceManager_.addAudioCallback(this);
     populateDeviceCombo();
 }
 
@@ -729,7 +1371,8 @@ void MainComponent::populateDeviceCombo() {
     juce::String activeName;
     if (auto* dev = deviceManager_.getCurrentAudioDevice()) {
         activeName = dev->getName();
-        currentDeviceRate_ = static_cast<int>(dev->getCurrentSampleRate());
+        const int sr = static_cast<int>(dev->getCurrentSampleRate());
+        if (sr > 0) currentDeviceRate_.store(sr, std::memory_order_release);
     }
     int id = 1, activeId = 0;
     if (auto* type = deviceManager_.getCurrentDeviceTypeObject()) {
@@ -740,6 +1383,30 @@ void MainComponent::populateDeviceCombo() {
         }
     }
     if (activeId > 0) deviceCombo_.setSelectedId(activeId, juce::dontSendNotification);
+
+    swapModeCombo_.clear(juce::dontSendNotification);
+    swapModeCombo_.addItem(textFor(v1::Key::SwapImmediate), 1);
+    swapModeCombo_.addItem(textFor(v1::Key::SwapLoopEnd), 2);
+    swapModeCombo_.setSelectedId(swapMode_ == stable::SwapMode::LoopEnd ? 2 : 1,
+                                 juce::dontSendNotification);
+}
+
+void MainComponent::rescheduleDeviceResample() {
+    std::shared_ptr<app::LoopRenderResult> lp;
+    std::shared_ptr<rendering::ResynthResult> rs;
+    int rHz = 48000;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lp = lastLoop_;
+        rs = lastResynth_;
+        rHz = lastResynthHz_;
+    }
+    const auto tok = committedToken_.stamp.serial > 0 ? committedToken_ : currentToken();
+    if (mode_ == core::Mode::Drumulize && lp && lp->ok) {
+        queueBufferSubmission(lp->loopPcm, lp->sampleRate, tok, false);
+    } else if (mode_ == core::Mode::Resynth && rs && rs->ok) {
+        queueBufferSubmission(rs->pcm, rHz, tok, false);
+    }
 }
 
 void MainComponent::refreshLanguage() {
@@ -751,6 +1418,8 @@ void MainComponent::refreshLanguage() {
     langKoBtn_.getProperties().set(props::selected, locale_ == v1::Locale::Ko);
     langEnBtn_.getProperties().set(props::selected, locale_ == v1::Locale::En);
     menuBtn_.setButtonText(textFor(K::Menu));
+    cancelWorkBtn_.setButtonText(textFor(K::Cancel));
+    applyNowBtn_.setButtonText(textFor(K::ApplyNow));
 
     modeDrumBtn_.setButtonText(textFor(K::Drumulize));
     modeResynthBtn_.setButtonText(textFor(K::Resynth));
@@ -765,15 +1434,16 @@ void MainComponent::refreshLanguage() {
                            u8("WAV / MP3 / FLAC  \xc2\xb7  max 30s"), true);
     if (!sourceDisplayName_.empty()) {
         sourceRow_.setData(textFor(K::Source), u8(sourceDisplayName_), u8(sourcePath_),
-                           textFor(K::Change), textFor(K::Listen), false);
+                           textFor(K::Change), textFor(K::Listen), false, textFor(K::More));
     }
     if (!targetDisplayName_.empty()) {
         targetRow_.setData(textFor(K::Target), u8(targetDisplayName_), u8(targetPath_),
-                           textFor(K::Change), textFor(K::Listen), true);
+                           textFor(K::Change), textFor(K::Listen), true, textFor(K::More));
     }
 
     // Waveform & Transport
     waveformView_.setHeaderText(textFor(K::Result), textFor(K::DragWav), textFor(K::DragHint));
+    waveformView_.setPreparingWav(dragCachePreparing_, textFor(K::PreparingWav));
     playBtn_.setButtonText(textFor(player_.isPlaying() ? K::Pause : K::Play));
     stopBtn_.setButtonText(textFor(K::Stop));
     loopToggle_.setButtonText(textFor(K::Loop));
@@ -821,14 +1491,21 @@ void MainComponent::refreshLanguage() {
     // Kit pads
     for (int i = 0; i < app::kKitSlotCount; ++i) {
         const auto& sl = activeKit_.slots[static_cast<std::size_t>(i)];
-        const bool dragReady = sl.filled && !cachedDragSlotPaths_[static_cast<std::size_t>(i)].empty();
+        const bool keyValid = cachedSlotKeys_[static_cast<std::size_t>(i)].valid() &&
+                              cachedSlotKeys_[static_cast<std::size_t>(i)].result == committedToken_ &&
+                              cachedSlotKeys_[static_cast<std::size_t>(i)].format ==
+                                  (exportFormat_ == io::WavFormat::Pcm24 ? 1u : 0u);
+        const bool dragReady = sl.filled && keyValid &&
+                               !cachedDragSlotPaths_[static_cast<std::size_t>(i)].empty();
         kitPads_[static_cast<std::size_t>(i)]->setData(
             textFor(roleKey(static_cast<rhythm::SlotRole>(i))), sl.filled,
             kitLocked_ || slotLocks_[static_cast<std::size_t>(i)], dragReady, textFor(K::More));
     }
 
-    // Status message refresh (unless custom raw string)
-    if (!hasCustomStatus_) {
+    // Status message refresh (keep live busy message localized immediately on language switch!)
+    if (isBusy()) {
+        updateBusyStatusText();
+    } else if (!hasCustomStatus_) {
         statusLineLbl_.setText(textFor(statusKey_), juce::dontSendNotification);
         statusDetailBtn_.setButtonText(
             textFor(lastErrorCode_ == core::ErrorCode::DeviceLost ? K::AudioOutput : K::DetailsError));
@@ -836,14 +1513,44 @@ void MainComponent::refreshLanguage() {
 
     // Overlay labels
     overlayCloseBtn_.setButtonText(textFor(K::Close));
+    swapModeLbl_.setText(textFor(K::SwapMode), juce::dontSendNotification);
     rangeStartLbl_.setText(textFor(K::Start), juce::dontSendNotification);
     rangeEndLbl_.setText(textFor(K::End), juce::dontSendNotification);
+    rangePreviewBtn_.setButtonText(textFor(K::RangePreview));
+    folderSubdirToggle_.setButtonText(textFor(K::IncludeSubfolders));
+    folderPrevBtn_.setButtonText(textFor(K::Prev));
+    folderNextBtn_.setButtonText(textFor(K::Next));
+    folderPreviewBtn_.setButtonText(textFor(K::Listen));
+    folderHintLbl_.setText(textFor(K::FolderHint), juce::dontSendNotification);
+    if (overlayKind_ == OverlayKind::AudioOutput) {
+        overlayTitleLbl_.setText(textFor(K::AudioOutput), juce::dontSendNotification);
+        overlayActionBtn_.setButtonText(textFor(K::Reconnect));
+        populateDeviceCombo();
+    } else if (overlayKind_ == OverlayKind::RangeTrim) {
+        overlayTitleLbl_.setText(textFor(K::EditRange), juce::dontSendNotification);
+        overlayActionBtn_.setButtonText(textFor(K::Apply));
+        rangeHintLbl_.setText(textFor(pendingRangeRole_ == core::Role::Source
+                                          ? K::SourceRange : K::TargetRange) +
+                                  "  (" + textFor(K::RangeZoomHint) + ")",
+                              juce::dontSendNotification);
+    } else if (overlayKind_ == OverlayKind::Shortcuts) {
+        overlayTitleLbl_.setText(textFor(K::Shortcuts), juce::dontSendNotification);
+        overlayActionBtn_.setButtonText(textFor(K::ShortcutReset));
+    } else if (overlayKind_ == OverlayKind::FolderPicker) {
+        overlayTitleLbl_.setText(textFor(K::FolderPicker), juce::dontSendNotification);
+        overlayActionBtn_.setButtonText(textFor(K::SelectOne));
+    }
 
     applyVariationUi(currentActionState());
     exportBtn_.setEnabled(mode_ == core::Mode::Resynth
                               ? v1::accepts(currentActionState(), v1::Output::Resynth)
                               : v1::accepts(currentActionState(), v1::Output::Loop));
-    waveformView_.setDragEnabled(hasReadyResult() && !cachedDragLoopPath_.empty());
+    const bool loopDragOk = hasReadyResult() && !dragCachePreparing_ &&
+                            cachedLoopKey_.valid() &&
+                            cachedLoopKey_.result == committedToken_ &&
+                            cachedLoopKey_.format == (exportFormat_ == io::WavFormat::Pcm24 ? 1u : 0u) &&
+                            !cachedDragLoopPath_.empty();
+    waveformView_.setDragEnabled(loopDragOk);
     repaint();
 }
 
@@ -852,12 +1559,15 @@ void MainComponent::updateLayoutAndVisibility() {
     const bool hasSrc = (sourceReader_ != nullptr);
     const bool hasTgt = (targetReader_ != nullptr);
     const bool ready = hasReadyResult();
-    const bool showResultArea = isResynth ? (hasSrc && hasTgt && ready) : (hasSrc && (ready || isBusy()));
+    // Transfer keeps waveform frame visible when BOTH inputs loaded & processing (P0 §4.1)!
+    const bool showResultArea = isResynth ? (hasSrc && hasTgt) : (hasSrc && (ready || isBusy()));
 
     sourceDrop_.setVisible(!hasSrc);
     sourceRow_.setVisible(hasSrc);
     targetDrop_.setVisible(isResynth && !hasTgt);
     targetRow_.setVisible(isResynth && hasTgt);
+    sourceRow_.setBusy(sourceInFlight_.load(std::memory_order_acquire) > 0);
+    targetRow_.setBusy(targetInFlight_.load(std::memory_order_acquire) > 0);
 
     waveformView_.setVisible(showResultArea);
     playBtn_.setVisible(showResultArea);
@@ -866,11 +1576,21 @@ void MainComponent::updateLayoutAndVisibility() {
     volumeLbl_.setVisible(showResultArea);
     volumeSlider_.setVisible(showResultArea);
     timeReadout_.setVisible(showResultArea);
-    playBtn_.setEnabled(ready);
+    playBtn_.setEnabled(ready && audioDeviceOk_);
     stopBtn_.setEnabled(ready);
-    waveformView_.setDragEnabled(ready && !cachedDragLoopPath_.empty());
+    if (!ready && showResultArea) {
+        waveformView_.setProcessingMessage(isBusy() ? statusLineLbl_.getText() : textFor(v1::Key::Rendering));
+    } else if (ready) {
+        waveformView_.setProcessingMessage({});
+    }
 
-    const bool showPrimary = showResultArea || (isResynth && hasSrc && hasTgt);
+    const bool loopDragOk = ready && !dragCachePreparing_ && cachedLoopKey_.valid() &&
+                            cachedLoopKey_.result == committedToken_ &&
+                            cachedLoopKey_.format == (exportFormat_ == io::WavFormat::Pcm24 ? 1u : 0u) &&
+                            !cachedDragLoopPath_.empty();
+    waveformView_.setDragEnabled(loopDragOk);
+
+    const bool showPrimary = showResultArea;
     bpmLbl_.setVisible(!isResynth && showPrimary);
     bpmSlider_.setVisible(!isResynth && showPrimary);
     barsLbl_.setVisible(!isResynth && showPrimary);
@@ -886,10 +1606,12 @@ void MainComponent::updateLayoutAndVisibility() {
     exportBtn_.setEnabled(isResynth ? v1::accepts(currentActionState(), v1::Output::Resynth)
                                     : v1::accepts(currentActionState(), v1::Output::Loop));
 
-    const bool showKitPads = (!isResynth && hasSrc && (ready || activeKit_.filledCount > 0));
+    // Unified compact/side-drawer layout decision (no mismatch between 1080 and bodyWidth-320!)
+    const bool sideDetails = detailsOpen_ && (getWidth() - 320 - 44 >= 640);
+    const bool showKitPads = (!isResynth && hasSrc && (ready || activeKit_.filledCount > 0)) &&
+                             !(detailsOpen_ && !sideDetails);
     for (int i = 0; i < app::kKitSlotCount; ++i) {
-        kitPads_[static_cast<std::size_t>(i)]->setVisible(showKitPads &&
-                                                          !(detailsOpen_ && getWidth() < 1080));
+        kitPads_[static_cast<std::size_t>(i)]->setVisible(showKitPads);
     }
 
     detailsHeaderLbl_.setVisible(detailsOpen_);
@@ -902,20 +1624,46 @@ void MainComponent::updateLayoutAndVisibility() {
     detailsContent_.seedEdit.setVisible(!isResynth);
     detailsContent_.importRhythmBtn.setVisible(!isResynth);
 
+    // OverlayHost visibility decoupled completely from body empty state!
     const bool hasOv = (overlayKind_ != OverlayKind::None);
+    overlayHost_.setVisible(hasOv);
+    if (hasOv) overlayHost_.toFront(false);
+
     overlayTitleLbl_.setVisible(hasOv);
     overlayCloseBtn_.setVisible(hasOv);
-    overlayActionBtn_.setVisible(hasOv && (overlayKind_ == OverlayKind::AudioOutput ||
-                                           overlayKind_ == OverlayKind::RangeTrim));
+    overlayActionBtn_.setVisible(hasOv && overlayKind_ != OverlayKind::About &&
+                                 overlayKind_ != OverlayKind::ErrorDetails);
+    overlayAltBtn_.setVisible(hasOv && overlayKind_ == OverlayKind::UnsavedConfirm);
     deviceCombo_.setVisible(overlayKind_ == OverlayKind::AudioOutput);
+    swapModeLbl_.setVisible(overlayKind_ == OverlayKind::AudioOutput);
+    swapModeCombo_.setVisible(overlayKind_ == OverlayKind::AudioOutput);
     overlayText_.setVisible(overlayKind_ == OverlayKind::About ||
-                            overlayKind_ == OverlayKind::ErrorDetails);
+                            overlayKind_ == OverlayKind::ErrorDetails ||
+                            overlayKind_ == OverlayKind::UnsavedConfirm);
+
     const bool isRng = (overlayKind_ == OverlayKind::RangeTrim);
+    rangeCanvas_.setVisible(isRng);
     rangeStartLbl_.setVisible(isRng);
     rangeEndLbl_.setVisible(isRng);
-    rangeHintLbl_.setVisible(isRng);
+    rangeLenLbl_.setVisible(isRng);
+    rangeHintLbl_.setVisible(isRng || overlayKind_ == OverlayKind::Shortcuts);
     rangeStartEdit_.setVisible(isRng);
     rangeEndEdit_.setVisible(isRng);
+    rangePreviewBtn_.setVisible(isRng);
+
+    shortcutsViewport_.setVisible(overlayKind_ == OverlayKind::Shortcuts);
+
+    const bool isFld = (overlayKind_ == OverlayKind::FolderPicker);
+    folderHintLbl_.setVisible(isFld);
+    folderSearchEdit_.setVisible(isFld);
+    folderSubdirToggle_.setVisible(isFld);
+    folderListCombo_.setVisible(isFld);
+    folderPrevBtn_.setVisible(isFld);
+    folderNextBtn_.setVisible(isFld);
+    folderPreviewBtn_.setVisible(isFld);
+
+    cancelWorkBtn_.setVisible(isBusy() && !statusDetailBtn_.isVisible());
+    applyNowBtn_.setVisible(player_.hasPendingBoundarySwap());
 
     resized();
     repaint();
@@ -939,7 +1687,7 @@ void MainComponent::paint(juce::Graphics& g) {
     g.setColour(col::ink());
     g.drawText(juce::String("DRUMULIZER / v") + JUCE_APPLICATION_VERSION_STRING,
                checkerArea_.getRight() + 16, headerArea_.getY() + (compact ? 6 : 12),
-               480, compact ? 32 : 40, juce::Justification::centredLeft, false);
+               440, compact ? 32 : 40, juce::Justification::centredLeft, false);
 
     // Non-interactive status badge
     juce::Colour bCol = col::success();
@@ -958,13 +1706,13 @@ void MainComponent::paint(juce::Graphics& g) {
     g.setColour(col::ink());
     g.fillRect(modeBarArea_.getX(), modeBarArea_.getBottom() - 2, modeBarArea_.getWidth(), 2);
 
-    // Transport strip box (when visible)
+    // Transport strip box
     if (playBtn_.isVisible() && !transportArea_.isEmpty()) {
         patterns::drawPanelBox(g, transportArea_.withTrimmedRight(3).withTrimmedBottom(3),
                                col::surfaceRaised(), false);
     }
 
-    // Primary control row box (when visible)
+    // Primary control row box
     if (identityKnob_.isVisible() && !primaryRowArea_.isEmpty()) {
         patterns::drawPanelBox(g, primaryRowArea_.withTrimmedRight(3).withTrimmedBottom(3),
                                col::paperLight(), false);
@@ -978,16 +1726,6 @@ void MainComponent::paint(juce::Graphics& g) {
         g.fillRect(detailsArea_.getX(), detailsArea_.getY() + 38,
                    detailsArea_.getWidth() - 4, 2);
     }
-
-    // Inline overlay modal dim + panel
-    if (overlayKind_ != OverlayKind::None && !overlayCardArea_.isEmpty()) {
-        g.setColour(col::ink().withAlpha(0.55f));
-        g.fillRect(getLocalBounds());
-        patterns::drawPanelBox(g, overlayCardArea_, col::paperLight(), true);
-        g.setColour(col::ink());
-        g.fillRect(overlayCardArea_.getX(), overlayCardArea_.getY() + 42,
-                   overlayCardArea_.getWidth(), 2);
-    }
 }
 
 void MainComponent::resized() {
@@ -998,7 +1736,7 @@ void MainComponent::resized() {
     const int hdrH = compact ? 72 : 92;
     const int markW = compact ? 72 : 96;
     const int modeH = compact ? 36 : 40;
-    const int rowH = compact ? 48 : 56;
+    const int rowH = compact ? 48 : 54;
     const int transH = compact ? 40 : 44;
 
     // 1. Header strip
@@ -1006,21 +1744,29 @@ void MainComponent::resized() {
     checkerArea_ = headerArea_.withWidth(markW);
     auto hdrRight = headerArea_.withTrimmedLeft(markW + 16 + 4).reduced(12, 8);
     menuBtn_.setBounds(hdrRight.removeFromRight(84).withSizeKeepingCentre(84, 36));
-    hdrRight.removeFromRight(8);
-    langEnBtn_.setBounds(hdrRight.removeFromRight(92).withSizeKeepingCentre(92, 36));
+    hdrRight.removeFromRight(6);
+    langEnBtn_.setBounds(hdrRight.removeFromRight(88).withSizeKeepingCentre(88, 36));
     hdrRight.removeFromRight(4);
-    langKoBtn_.setBounds(hdrRight.removeFromRight(92).withSizeKeepingCentre(92, 36));
-    hdrRight.removeFromRight(10);
-    statusBadgeArea_ = hdrRight.removeFromRight(92).withSizeKeepingCentre(92, 32);
+    langKoBtn_.setBounds(hdrRight.removeFromRight(88).withSizeKeepingCentre(88, 36));
+    hdrRight.removeFromRight(8);
+    statusBadgeArea_ = hdrRight.removeFromRight(88).withSizeKeepingCentre(88, 32);
 
-    // Status line sits directly under title
+    // Status line + optional inline action button (Error details / Cancel / Apply now)
     const int statusY = headerArea_.getY() + (compact ? 42 : 54);
-    const int statusW = std::max(120, hdrRight.getRight() - (checkerArea_.getRight() + 16) - 10);
-    int btnW = statusDetailBtn_.isVisible() ? 110 : 0;
+    const int statusAvail = std::max(140, hdrRight.getRight() - (checkerArea_.getRight() + 16) - 8);
+    int actionW = 0;
+    if (statusDetailBtn_.isVisible()) actionW = 104;
+    else if (applyNowBtn_.isVisible()) actionW = 104;
+    else if (cancelWorkBtn_.isVisible()) actionW = 76;
+
     statusLineLbl_.setBounds(checkerArea_.getRight() + 16, statusY,
-                             std::max(80, statusW - btnW - (btnW > 0 ? 8 : 0)), 26);
-    if (btnW > 0) {
-        statusDetailBtn_.setBounds(statusLineLbl_.getRight() + 8, statusY - 2, btnW, 30);
+                             std::max(80, statusAvail - actionW - (actionW > 0 ? 8 : 0)), 26);
+    if (statusDetailBtn_.isVisible()) {
+        statusDetailBtn_.setBounds(statusLineLbl_.getRight() + 8, statusY - 2, actionW, 28);
+    } else if (applyNowBtn_.isVisible()) {
+        applyNowBtn_.setBounds(statusLineLbl_.getRight() + 8, statusY - 2, actionW, 28);
+    } else if (cancelWorkBtn_.isVisible()) {
+        cancelWorkBtn_.setBounds(statusLineLbl_.getRight() + 8, statusY - 2, actionW, 28);
     }
 
     // 2. Mode bar
@@ -1033,8 +1779,9 @@ void MainComponent::resized() {
     auto body = area.reduced(margin, gap / 2);
     body.removeFromBottom(margin / 2);
 
+    const bool sideDetails = detailsOpen_ && (getWidth() - 320 - 44 >= 640);
     detailsArea_ = {};
-    if (detailsOpen_ && body.getWidth() - 320 - gap >= 680) {
+    if (sideDetails) {
         detailsArea_ = body.removeFromRight(320);
         body.removeFromRight(gap);
         detailsHeaderLbl_.setBounds(detailsArea_.getX() + 12, detailsArea_.getY() + 6, 200, 28);
@@ -1049,8 +1796,8 @@ void MainComponent::resized() {
     const bool hasTgt = (targetReader_ != nullptr);
     const bool showResult = waveformView_.isVisible();
 
-    // 4. Empty state fills entire body with large DropSurface(s)
-    if (!showResult && !(isResynth && hasSrc && hasTgt)) {
+    // 4. Empty or single-input Transfer state
+    if (!showResult) {
         if (!isResynth) {
             sourceArea_ = body;
             targetArea_ = {};
@@ -1067,154 +1814,354 @@ void MainComponent::resized() {
         transportArea_ = {};
         primaryRowArea_ = {};
         kitRowArea_ = {};
-        return;
-    }
-
-    // 5. Loaded state: slim input row(s) at top
-    if (!isResynth) {
-        sourceArea_ = body.removeFromTop(rowH);
-        targetArea_ = {};
-        sourceRow_.setBounds(sourceArea_);
     } else {
-        auto inRow = body.removeFromTop(rowH);
-        const int halfW = (inRow.getWidth() - gap) / 2;
-        sourceArea_ = inRow.withWidth(halfW);
-        targetArea_ = inRow.withTrimmedLeft(halfW + gap);
-        sourceRow_.setBounds(sourceArea_);
-        targetRow_.setBounds(targetArea_);
-    }
-    body.removeFromTop(gap);
-
-    // Bottom section: either Kit pads OR compact Details drawer
-    if (detailsOpen_ && detailsArea_.isEmpty()) {
-        const int drawH = std::clamp(body.getHeight() - 104 - transH - 84 - gap * 4, 180, 236);
-        detailsArea_ = body.removeFromBottom(drawH);
-        body.removeFromBottom(gap);
-        detailsHeaderLbl_.setBounds(detailsArea_.getX() + 12, detailsArea_.getY() + 6, 200, 28);
-        detailsCloseBtn_.setBounds(detailsArea_.getRight() - 84, detailsArea_.getY() + 6, 72, 26);
-        detailsViewport_.setBounds(detailsArea_.withTrimmedTop(42).reduced(2, 2).withTrimmedRight(4).withTrimmedBottom(4));
-        detailsContent_.setSize(detailsViewport_.getWidth() - 16, detailsContent_.getHeight());
-        detailsContent_.resized();
-        kitRowArea_ = {};
-    } else if (!isResynth && kitPads_[0]->isVisible()) {
-        const int padH = compact ? 64 : 78;
-        kitRowArea_ = body.removeFromBottom(padH);
-        body.removeFromBottom(gap);
-        const int pw = (kitRowArea_.getWidth() - gap * 3) / 4;
-        for (int i = 0; i < app::kKitSlotCount; ++i) {
-            kitPads_[static_cast<std::size_t>(i)]->setBounds(
-                kitRowArea_.getX() + i * (pw + gap), kitRowArea_.getY(), pw, padH);
-        }
-    } else {
-        kitRowArea_ = {};
-    }
-
-    // Primary control row
-    const int priH = compact ? 84 : 96;
-    primaryRowArea_ = body.removeFromBottom(priH);
-    body.removeFromBottom(gap);
-    {
-        auto pIn = primaryRowArea_.reduced(10, 8).withTrimmedRight(3).withTrimmedBottom(3);
-        detailsToggleBtn_.setBounds(pIn.removeFromRight(116).withSizeKeepingCentre(116, 40));
-        pIn.removeFromRight(10);
-
-        if (isResynth) {
-            auto fidCol = pIn.removeFromRight(92);
-            fidelityLbl_.setBounds(fidCol.removeFromTop(18));
-            fidelityKnob_.setBounds(fidCol);
-            pIn.removeFromRight(14);
-        }
-        auto idCol = pIn.removeFromRight(92);
-        identityLbl_.setBounds(idCol.removeFromTop(18));
-        identityKnob_.setBounds(idCol);
-        pIn.removeFromRight(14);
-
+        // 5. Loaded state: slim input row(s) at top
         if (!isResynth) {
-            const int varyW = compact ? 132 : 148;
-            auto vBtnRect = pIn.removeFromLeft(varyW).withSizeKeepingCentre(varyW, 44);
-            varyBtn_.setBounds(vBtnRect);
-            varyMenuBtn_.setBounds(pIn.removeFromLeft(34).withSizeKeepingCentre(34, 44));
-            pIn.removeFromLeft(14);
-
-            auto bpmRow = pIn.removeFromTop(pIn.getHeight() / 2);
-            bpmLbl_.setBounds(bpmRow.removeFromLeft(46).withSizeKeepingCentre(46, 26));
-            bpmSlider_.setBounds(bpmRow.withSizeKeepingCentre(std::max(120, bpmRow.getWidth() - 4), 30));
-
-            auto barRow = pIn;
-            barsLbl_.setBounds(barRow.removeFromLeft(46).withSizeKeepingCentre(46, 26));
-            barsCombo_.setBounds(barRow.removeFromLeft(126).withSizeKeepingCentre(126, 32));
+            sourceArea_ = body.removeFromTop(rowH);
+            targetArea_ = {};
+            sourceRow_.setBounds(sourceArea_);
+        } else {
+            auto inRow = body.removeFromTop(rowH);
+            const int halfW = (inRow.getWidth() - gap) / 2;
+            sourceArea_ = inRow.withWidth(halfW);
+            targetArea_ = inRow.withTrimmedLeft(halfW + gap);
+            sourceRow_.setBounds(sourceArea_);
+            targetRow_.setBounds(targetArea_);
         }
+        body.removeFromTop(gap);
+
+        // Bottom section: either Kit pads OR compact Details drawer
+        if (detailsOpen_ && !sideDetails) {
+            const int drawH = std::clamp(body.getHeight() - 104 - transH - 84 - gap * 4, 170, 232);
+            detailsArea_ = body.removeFromBottom(drawH);
+            body.removeFromBottom(gap);
+            detailsHeaderLbl_.setBounds(detailsArea_.getX() + 12, detailsArea_.getY() + 6, 200, 28);
+            detailsCloseBtn_.setBounds(detailsArea_.getRight() - 84, detailsArea_.getY() + 6, 72, 26);
+            detailsViewport_.setBounds(detailsArea_.withTrimmedTop(42).reduced(2, 2).withTrimmedRight(4).withTrimmedBottom(4));
+            detailsContent_.setSize(detailsViewport_.getWidth() - 16, detailsContent_.getHeight());
+            detailsContent_.resized();
+            kitRowArea_ = {};
+        } else if (!isResynth && kitPads_[0]->isVisible()) {
+            const int padH = compact ? 64 : 78;
+            kitRowArea_ = body.removeFromBottom(padH);
+            body.removeFromBottom(gap);
+            const int pw = (kitRowArea_.getWidth() - gap * 3) / 4;
+            for (int i = 0; i < app::kKitSlotCount; ++i) {
+                kitPads_[static_cast<std::size_t>(i)]->setBounds(
+                    kitRowArea_.getX() + i * (pw + gap), kitRowArea_.getY(), pw, padH);
+            }
+        } else {
+            kitRowArea_ = {};
+        }
+
+        // Primary control row
+        const int priH = compact ? 84 : 96;
+        primaryRowArea_ = body.removeFromBottom(priH);
+        body.removeFromBottom(gap);
+        {
+            auto pIn = primaryRowArea_.reduced(10, 8).withTrimmedRight(3).withTrimmedBottom(3);
+            detailsToggleBtn_.setBounds(pIn.removeFromRight(116).withSizeKeepingCentre(116, 40));
+            pIn.removeFromRight(10);
+
+            if (isResynth) {
+                auto fidCol = pIn.removeFromRight(92);
+                fidelityLbl_.setBounds(fidCol.removeFromTop(18));
+                fidelityKnob_.setBounds(fidCol);
+                pIn.removeFromRight(14);
+            }
+            auto idCol = pIn.removeFromRight(92);
+            identityLbl_.setBounds(idCol.removeFromTop(18));
+            identityKnob_.setBounds(idCol);
+            pIn.removeFromRight(14);
+
+            if (!isResynth) {
+                const int varyW = compact ? 132 : 148;
+                auto vBtnRect = pIn.removeFromLeft(varyW).withSizeKeepingCentre(varyW, 44);
+                varyBtn_.setBounds(vBtnRect);
+                varyMenuBtn_.setBounds(pIn.removeFromLeft(34).withSizeKeepingCentre(34, 44));
+                pIn.removeFromLeft(14);
+
+                auto bpmRow = pIn.removeFromTop(pIn.getHeight() / 2);
+                bpmLbl_.setBounds(bpmRow.removeFromLeft(46).withSizeKeepingCentre(46, 26));
+                bpmSlider_.setBounds(bpmRow.withSizeKeepingCentre(std::max(120, bpmRow.getWidth() - 4), 30));
+
+                auto barRow = pIn;
+                barsLbl_.setBounds(barRow.removeFromLeft(46).withSizeKeepingCentre(46, 26));
+                barsCombo_.setBounds(barRow.removeFromLeft(126).withSizeKeepingCentre(126, 32));
+            }
+        }
+
+        // Transport bar
+        transportArea_ = body.removeFromBottom(transH);
+        body.removeFromBottom(gap);
+        {
+            auto tIn = transportArea_.reduced(8, 4).withTrimmedRight(3).withTrimmedBottom(3);
+            playBtn_.setBounds(tIn.removeFromLeft(96)); tIn.removeFromLeft(6);
+            stopBtn_.setBounds(tIn.removeFromLeft(78)); tIn.removeFromLeft(10);
+            loopToggle_.setBounds(tIn.removeFromLeft(88)); tIn.removeFromLeft(8);
+            volumeLbl_.setBounds(tIn.removeFromLeft(48));
+            volumeSlider_.setBounds(tIn.removeFromLeft(116));
+            timeReadout_.setBounds(tIn);
+        }
+
+        waveformView_.setBounds(body);
     }
 
-    // Transport bar
-    transportArea_ = body.removeFromBottom(transH);
-    body.removeFromBottom(gap);
-    {
-        auto tIn = transportArea_.reduced(8, 4).withTrimmedRight(3).withTrimmedBottom(3);
-        playBtn_.setBounds(tIn.removeFromLeft(96)); tIn.removeFromLeft(6);
-        stopBtn_.setBounds(tIn.removeFromLeft(78)); tIn.removeFromLeft(10);
-        loopToggle_.setBounds(tIn.removeFromLeft(88)); tIn.removeFromLeft(8);
-        volumeLbl_.setBounds(tIn.removeFromLeft(48));
-        volumeSlider_.setBounds(tIn.removeFromLeft(116));
-        timeReadout_.setBounds(tIn);
-    }
-
-    // Result Waveform gets all remaining height!
-    waveformView_.setBounds(body);
-
-    // Inline overlay modal positioning
+    // 6. OverlayHost ALWAYS positioned last — NEVER skipped by empty/single-input Transfer states!
+    overlayHost_.setBounds(getLocalBounds());
     if (overlayKind_ != OverlayKind::None) {
-        const int cw = std::min(560, getWidth() - 40);
-        const int ch = (overlayKind_ == OverlayKind::About || overlayKind_ == OverlayKind::ErrorDetails) ? 340 : 220;
-        overlayCardArea_ = getLocalBounds().withSizeKeepingCentre(cw, ch);
-        overlayTitleLbl_.setBounds(overlayCardArea_.getX() + 14, overlayCardArea_.getY() + 8, cw - 110, 28);
-        overlayCloseBtn_.setBounds(overlayCardArea_.getRight() - 88, overlayCardArea_.getY() + 7, 74, 28);
-        auto inner = overlayCardArea_.withTrimmedTop(54).reduced(16, 10);
-        if (overlayKind_ == OverlayKind::AudioOutput) {
-            deviceCombo_.setBounds(inner.removeFromTop(38));
-            inner.removeFromTop(14);
-            overlayActionBtn_.setBounds(inner.removeFromTop(38).withWidth(160));
-        } else if (overlayKind_ == OverlayKind::About || overlayKind_ == OverlayKind::ErrorDetails) {
-            overlayText_.setBounds(inner);
-        } else if (overlayKind_ == OverlayKind::RangeTrim) {
-            rangeHintLbl_.setBounds(inner.removeFromTop(26));
-            inner.removeFromTop(8);
-            auto r1 = inner.removeFromTop(34);
-            rangeStartLbl_.setBounds(r1.removeFromLeft(72));
-            rangeStartEdit_.setBounds(r1.removeFromLeft(120));
-            r1.removeFromLeft(20);
-            rangeEndLbl_.setBounds(r1.removeFromLeft(72));
-            rangeEndEdit_.setBounds(r1.removeFromLeft(120));
-            inner.removeFromTop(16);
-            overlayActionBtn_.setBounds(inner.removeFromTop(38).withWidth(140));
-        }
+        int cw = std::min(580, getWidth() - 40);
+        int ch = 260;
+        if (overlayKind_ == OverlayKind::About || overlayKind_ == OverlayKind::ErrorDetails) ch = 350;
+        else if (overlayKind_ == OverlayKind::RangeTrim) { cw = std::min(720, getWidth() - 40); ch = std::min(430, getHeight() - 40); }
+        else if (overlayKind_ == OverlayKind::Shortcuts) { cw = std::min(640, getWidth() - 40); ch = std::min(520, getHeight() - 40); }
+        else if (overlayKind_ == OverlayKind::FolderPicker) { cw = std::min(620, getWidth() - 40); ch = 260; }
+        else if (overlayKind_ == OverlayKind::UnsavedConfirm) ch = 210;
+        overlayHost_.setCardBounds(getLocalBounds().withSizeKeepingCentre(cw, ch));
+        overlayHost_.toFront(false);
     } else {
-        overlayCardArea_ = {};
+        overlayHost_.setCardBounds({});
     }
+}
+
+bool MainComponent::canExecuteCommand(stable::CommandId id) const {
+    using C = stable::CommandId;
+    const auto s = currentActionState();
+    switch (id) {
+    case C::PlayPause:
+    case C::PlayFromStart: return s.ready && audioDeviceOk_;
+    case C::CloseOrCancel: return true;
+    case C::OpenSource: return true;
+    case C::OpenTarget: return s.resynth;
+    case C::OpenSession:
+    case C::SaveSession:
+    case C::SaveSessionAs: return true;
+    case C::Export: return s.resynth ? v1::accepts(s, v1::Output::Resynth) : v1::accepts(s, v1::Output::Loop);
+    case C::Undo: return !undoStack_.empty();
+    case C::Redo: return !redoStack_.empty();
+    case C::Vary: return v1::variation(s).enabled();
+    case C::NewRhythm: return !s.resynth && s.ready && !s.busy && s.catalog && !rhythmLocked_;
+    case C::NewKit: return !s.resynth && s.ready && !s.busy && !kitLocked_ &&
+                             !std::all_of(slotLocks_.begin(), slotLocks_.end(), [](bool b) { return b; });
+    case C::PreviewPad1: case C::PreviewPad2: case C::PreviewPad3: case C::PreviewPad4: {
+        const int idx = static_cast<int>(id) - static_cast<int>(C::PreviewPad1);
+        return !s.resynth && activeKit_.slots[static_cast<std::size_t>(idx)].filled;
+    }
+    case C::ReplacePad1: case C::ReplacePad2: case C::ReplacePad3: case C::ReplacePad4: {
+        const int idx = static_cast<int>(id) - static_cast<int>(C::ReplacePad1);
+        return !s.resynth && s.ready && !s.busy && !kitLocked_ && !slotLocks_[static_cast<std::size_t>(idx)];
+    }
+    case C::ToggleLockPad1: case C::ToggleLockPad2: case C::ToggleLockPad3: case C::ToggleLockPad4:
+        return !s.resynth && sourceReader_ != nullptr;
+    case C::ToggleLoop: return s.ready || sourceReader_ != nullptr;
+    case C::ToggleDetails: return sourceReader_ != nullptr;
+    case C::RecallA: case C::RecallB: return true; // shows empty-slot guidance if empty
+    case C::StoreA: case C::StoreB: return s.ready && !s.busy;
+    case C::ShortcutsHelp: return true;
+    default: return false;
+    }
+}
+
+void MainComponent::executeCommand(stable::CommandId id) {
+    using C = stable::CommandId;
+    if (!canExecuteCommand(id)) return;
+    juce::Component::SafePointer<MainComponent> safe(this);
+
+    switch (id) {
+    case C::PlayPause: togglePlayPause(); break;
+    case C::PlayFromStart: playFromStart(); break;
+    case C::CloseOrCancel: handleEscapeHierarchy(); break;
+    case C::OpenSource:
+        fileChooser_ = std::make_unique<juce::FileChooser>(
+            textFor(v1::Key::OpenSource), juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
+        fileChooser_->launchAsync(
+            juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safe](const juce::FileChooser& fc) {
+                if (!safe) return;
+                const auto f = fc.getResult();
+                if (f.existsAsFile()) safe->requestLoadSource(toFsPath(f));
+            });
+        break;
+    case C::OpenTarget:
+        fileChooser_ = std::make_unique<juce::FileChooser>(
+            textFor(v1::Key::OpenTarget), juce::File{}, "*.wav;*.wave;*.mp3;*.flac");
+        fileChooser_->launchAsync(
+            juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safe](const juce::FileChooser& fc) {
+                if (!safe) return;
+                const auto f = fc.getResult();
+                if (f.existsAsFile()) safe->requestLoadTarget(toFsPath(f));
+            });
+        break;
+    case C::OpenSession:
+        promptUnsavedAction([safe] { if (safe) safe->openSessionDialog(); });
+        break;
+    case C::SaveSession: saveSessionDialog(false); break;
+    case C::SaveSessionAs: saveSessionDialog(true); break;
+    case C::Export: showExportMenu(); break;
+    case C::Undo: performUndo(); break;
+    case C::Redo: performRedo(); break;
+    case C::Vary: {
+        const auto op = v1::variation(currentActionState());
+        if (op.enabled()) requestVariation(op.rhythm, op.kit);
+        break;
+    }
+    case C::NewRhythm: requestVariation(true, false); break;
+    case C::NewKit: requestVariation(false, true); break;
+    case C::PreviewPad1: case C::PreviewPad2: case C::PreviewPad3: case C::PreviewPad4:
+        previewKitSlot(static_cast<int>(id) - static_cast<int>(C::PreviewPad1));
+        break;
+    case C::ReplacePad1: case C::ReplacePad2: case C::ReplacePad3: case C::ReplacePad4:
+        requestVariation(false, false, static_cast<int>(id) - static_cast<int>(C::ReplacePad1));
+        break;
+    case C::ToggleLockPad1: case C::ToggleLockPad2: case C::ToggleLockPad3: case C::ToggleLockPad4: {
+        const int idx = static_cast<int>(id) - static_cast<int>(C::ToggleLockPad1);
+        pushUndo(captureUndo());
+        slotLocks_[static_cast<std::size_t>(idx)] = !slotLocks_[static_cast<std::size_t>(idx)];
+        markDirty();
+        refreshLanguage();
+        break;
+    }
+    case C::ToggleLoop:
+        loopToggle_.setToggleState(!loopToggle_.getToggleState(), juce::dontSendNotification);
+        player_.setLooping(loopToggle_.getToggleState());
+        break;
+    case C::ToggleDetails:
+        detailsOpener_ = &detailsToggleBtn_;
+        detailsOpen_ = !detailsOpen_;
+        updateLayoutAndVisibility();
+        break;
+    case C::RecallA: recallAB(0); break;
+    case C::RecallB: recallAB(1); break;
+    case C::StoreA: storeAB(0); break;
+    case C::StoreB: storeAB(1); break;
+    case C::ShortcutsHelp: openOverlay(OverlayKind::Shortcuts); break;
+    default: break;
+    }
+}
+
+bool MainComponent::handleEscapeHierarchy() {
+    // Esc hierarchy (SHORTCUTS.csv): popup -> rebind -> modal -> details -> cancel latest active work.
+    if (juce::PopupMenu::dismissAllActiveMenus()) return true;
+    if (rebindingCmd_) {
+        rebindingCmd_.reset();
+        rebuildShortcutsList();
+        return true;
+    }
+    if (overlayKind_ != OverlayKind::None) {
+        closeOverlay();
+        return true;
+    }
+    if (detailsOpen_) {
+        detailsOpen_ = false;
+        updateLayoutAndVisibility();
+        if (detailsOpener_) detailsOpener_->grabKeyboardFocus();
+        return true;
+    }
+    if (isBusy()) {
+        cancelLatestActiveWork();
+        return true;
+    }
+    return false;
 }
 
 void MainComponent::showMainMenu() {
     juce::PopupMenu m;
     m.setLookAndFeel(&look_);
-    m.addItem(1, textFor(v1::Key::OpenSession));
-    m.addItem(2, textFor(v1::Key::SaveSession));
+    auto sc = [&](stable::CommandId id) {
+        const auto k = shortcuts_.keyFor(id);
+        return k.empty() ? juce::String{} : ("  [" + u8(k) + "]");
+    };
+    m.addItem(1, textFor(v1::Key::OpenSession) + sc(stable::CommandId::OpenSession));
+    m.addItem(2, textFor(v1::Key::SaveSession) + sc(stable::CommandId::SaveSession));
+    m.addItem(3, textFor(v1::Key::SaveSessionAs) + sc(stable::CommandId::SaveSessionAs));
     m.addSeparator();
-    m.addItem(3, textFor(v1::Key::Undo), !undoStack_.empty());
-    m.addItem(4, textFor(v1::Key::Redo), !redoStack_.empty());
-    m.addSeparator();
-    m.addItem(5, textFor(v1::Key::AudioOutput));
-    m.addItem(6, textFor(v1::Key::About));
 
+    // Recent files submenu (no main-thread network probing!)
+    juce::PopupMenu recentFilesMenu;
+    recentFilesMenu.setLookAndFeel(&look_);
+    const auto& rf = recentFiles_.items();
+    if (rf.empty()) {
+        recentFilesMenu.addItem(9000, textFor(v1::Key::NoRecent), false);
+    } else {
+        for (std::size_t i = 0; i < rf.size(); ++i) {
+            const auto name = fromFsPath(utf8ToFs(rf[i].pathUtf8)).getFileName();
+            const auto tag = (rf[i].role == core::Role::Target) ? "[T] " : "[S] ";
+            recentFilesMenu.addItem(1000 + static_cast<int>(i), tag + elideFileNameMiddle(name, 34));
+        }
+        recentFilesMenu.addSeparator();
+        recentFilesMenu.addItem(1099, textFor(v1::Key::ClearRecent));
+    }
+    m.addSubMenu(textFor(v1::Key::RecentFiles), recentFilesMenu);
+
+    // Recent results submenu (max 10 metadata, LRU shared PCM)
+    juce::PopupMenu recentResMenu;
+    recentResMenu.setLookAndFeel(&look_);
+    const auto& rr = recentResults_.items();
+    if (rr.empty()) {
+        recentResMenu.addItem(9001, textFor(v1::Key::NoRecent), false);
+    } else {
+        for (std::size_t i = 0; i < rr.size(); ++i) {
+            const auto lbl = juce::String("#") + juce::String(rr[i].id) + "  " +
+                             (rr[i].meta.mode == core::Mode::Resynth ? textFor(v1::Key::Resynth)
+                                                                     : textFor(v1::Key::Drumulize)) +
+                             "  " + juce::String(rr[i].meta.bpmMilli / 1000.0, 1) + " BPM";
+            recentResMenu.addItem(2000 + static_cast<int>(i), lbl);
+        }
+    }
+    m.addSubMenu(textFor(v1::Key::RecentResults), recentResMenu);
+
+    m.addSeparator();
+    m.addItem(4, textFor(v1::Key::Undo) + sc(stable::CommandId::Undo), canExecuteCommand(stable::CommandId::Undo));
+    m.addItem(5, textFor(v1::Key::Redo) + sc(stable::CommandId::Redo), canExecuteCommand(stable::CommandId::Redo));
+    m.addSeparator();
+    m.addItem(10, textFor(v1::Key::StoreA) + sc(stable::CommandId::StoreA), canExecuteCommand(stable::CommandId::StoreA));
+    m.addItem(11, textFor(v1::Key::CompareA) + sc(stable::CommandId::RecallA));
+    m.addItem(12, textFor(v1::Key::StoreB) + sc(stable::CommandId::StoreB), canExecuteCommand(stable::CommandId::StoreB));
+    m.addItem(13, textFor(v1::Key::CompareB) + sc(stable::CommandId::RecallB));
+    m.addSeparator();
+    m.addItem(20, textFor(v1::Key::SwapImmediate), true, swapMode_ == stable::SwapMode::Immediate);
+    m.addItem(21, textFor(v1::Key::SwapLoopEnd), true, swapMode_ == stable::SwapMode::LoopEnd);
+    m.addSeparator();
+    m.addItem(30, textFor(v1::Key::AudioOutput));
+    m.addItem(31, textFor(v1::Key::Shortcuts) + sc(stable::CommandId::ShortcutsHelp));
+    m.addItem(32, textFor(v1::Key::About));
+
+    juce::Component::SafePointer<MainComponent> safe(this);
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuBtn_),
-                    [this](int res) {
-                        switch (res) {
-                        case 1: openSessionDialog(); break;
-                        case 2: saveSessionDialog(); break;
-                        case 3: performUndo(); break;
-                        case 4: performRedo(); break;
-                        case 5: openOverlay(OverlayKind::AudioOutput); break;
-                        case 6: openOverlay(OverlayKind::About); break;
-                        default: break;
+                    [safe](int res) {
+                        if (!safe) return;
+                        if (res == 1) safe->executeCommand(stable::CommandId::OpenSession);
+                        else if (res == 2) safe->executeCommand(stable::CommandId::SaveSession);
+                        else if (res == 3) safe->executeCommand(stable::CommandId::SaveSessionAs);
+                        else if (res == 4) safe->executeCommand(stable::CommandId::Undo);
+                        else if (res == 5) safe->executeCommand(stable::CommandId::Redo);
+                        else if (res == 10) safe->storeAB(0);
+                        else if (res == 11) safe->recallAB(0);
+                        else if (res == 12) safe->storeAB(1);
+                        else if (res == 13) safe->recallAB(1);
+                        else if (res == 20) { safe->swapMode_ = stable::SwapMode::Immediate; safe->savePreferences(); }
+                        else if (res == 21) { safe->swapMode_ = stable::SwapMode::LoopEnd; safe->savePreferences(); }
+                        else if (res == 30) safe->openOverlay(OverlayKind::AudioOutput);
+                        else if (res == 31) safe->openOverlay(OverlayKind::Shortcuts);
+                        else if (res == 32) safe->openOverlay(OverlayKind::About);
+                        else if (res == 1099) { safe->recentFiles_.clear(); safe->savePreferences(); }
+                        else if (res >= 1000 && res < 1099) {
+                            const auto idx = static_cast<std::size_t>(res - 1000);
+                            if (idx < safe->recentFiles_.items().size()) {
+                                const auto e = safe->recentFiles_.items()[idx];
+                                const auto p = utf8ToFs(e.pathUtf8);
+                                if (e.role == core::Role::Target) {
+                                    safe->requestLoadTarget(p, e.firstFrame, e.endFrame, false, true);
+                                } else {
+                                    safe->requestLoadSource(p, e.firstFrame, e.endFrame, false, true);
+                                }
+                            }
+                        } else if (res >= 2000 && res < 2050) {
+                            const auto idx = static_cast<std::size_t>(res - 2000);
+                            if (idx < safe->recentResults_.items().size()) {
+                                safe->recallRecentResult(safe->recentResults_.items()[idx].id);
+                            }
                         }
                     });
 }
@@ -1236,26 +2183,39 @@ void MainComponent::showExportMenu() {
     m.addItem(20, "WAV Float32", true, exportFormat_ == io::WavFormat::Float32);
     m.addItem(21, "WAV PCM24", true, exportFormat_ == io::WavFormat::Pcm24);
 
+    juce::Component::SafePointer<MainComponent> safe(this);
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&exportBtn_),
-                    [this](int res) {
-                        if (res == 20) { exportFormat_ = io::WavFormat::Float32; prepareDragCacheAsync(); return; }
-                        if (res == 21) { exportFormat_ = io::WavFormat::Pcm24; prepareDragCacheAsync(); return; }
-                        if (res == 10) { exportResynthAsync(exportFormat_); return; }
+                    [safe](int res) {
+                        if (!safe) return;
+                        if (res == 20) {
+                            safe->exportFormat_ = io::WavFormat::Float32;
+                            safe->prepareDragCacheAsync();
+                            return;
+                        }
+                        if (res == 21) {
+                            safe->exportFormat_ = io::WavFormat::Pcm24;
+                            safe->prepareDragCacheAsync();
+                            return;
+                        }
+                        const auto curState = safe->currentActionState();
+                        if (res == 10) {
+                            if (v1::accepts(curState, v1::Output::Resynth)) {
+                                safe->exportResynthAsync(safe->exportFormat_);
+                            }
+                            return;
+                        }
                         app::BundleExportOptions o;
-                        o.exportLoop = false;
-                        o.exportKit = false;
-                        o.exportStems = false;
-                        o.exportMidi = false;
+                        o.exportLoop = o.exportKit = o.exportStems = o.exportMidi = false;
                         o.exportManifest = true;
-                        o.format = exportFormat_;
-                        if (res == 1) o.exportLoop = true;
-                        else if (res == 2) o.exportKit = true;
-                        else if (res == 3) o.exportStems = true;
-                        else if (res == 4) o.exportMidi = true;
-                        else if (res == 5) {
+                        o.format = safe->exportFormat_;
+                        if (res == 1 && v1::accepts(curState, v1::Output::Loop)) o.exportLoop = true;
+                        else if (res == 2 && v1::accepts(curState, v1::Output::Kit)) o.exportKit = true;
+                        else if (res == 3 && v1::accepts(curState, v1::Output::Stems)) o.exportStems = true;
+                        else if (res == 4 && v1::accepts(curState, v1::Output::Midi)) o.exportMidi = true;
+                        else if (res == 5 && v1::accepts(curState, v1::Output::All)) {
                             o.exportLoop = o.exportKit = o.exportStems = o.exportMidi = true;
                         } else return;
-                        exportBundleAsync(o);
+                        safe->exportBundleAsync(o);
                     });
 }
 
@@ -1264,7 +2224,6 @@ void MainComponent::showVariationMenu() {
     const auto op = v1::variation(s);
     juce::PopupMenu m;
     m.setLookAndFeel(&look_);
-    // Hide exact duplicate of primary button when both unlocked
     if (!(op.rhythm && op.kit)) {
         m.addItem(1, textFor(v1::Key::NewLoop), s.ready && !s.busy && !rhythmLocked_ && !kitLocked_);
     }
@@ -1280,20 +2239,24 @@ void MainComponent::showVariationMenu() {
     m.addItem(10, textFor(v1::Key::LockRhythm), true, rhythmLocked_);
     m.addItem(11, textFor(v1::Key::LockKit), true, kitLocked_);
 
+    juce::Component::SafePointer<MainComponent> safe(this);
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&varyMenuBtn_),
-                    [this](int res) {
-                        if (res == 1) requestVariation(true, true);
-                        else if (res == 2) requestVariation(true, false);
-                        else if (res == 3) requestVariation(false, true);
+                    [safe](int res) {
+                        if (!safe) return;
+                        if (res == 1) safe->requestVariation(true, true);
+                        else if (res == 2) safe->requestVariation(true, false);
+                        else if (res == 3) safe->requestVariation(false, true);
                         else if (res == 10) {
-                            pushUndo(captureUndo());
-                            rhythmLocked_ = !rhythmLocked_;
-                            applyVariationUi(currentActionState());
+                            safe->pushUndo(safe->captureUndo());
+                            safe->rhythmLocked_ = !safe->rhythmLocked_;
+                            safe->markDirty();
+                            safe->applyVariationUi(safe->currentActionState());
                         } else if (res == 11) {
-                            pushUndo(captureUndo());
-                            kitLocked_ = !kitLocked_;
-                            applyVariationUi(currentActionState());
-                            refreshLanguage();
+                            safe->pushUndo(safe->captureUndo());
+                            safe->kitLocked_ = !safe->kitLocked_;
+                            safe->markDirty();
+                            safe->applyVariationUi(safe->currentActionState());
+                            safe->refreshLanguage();
                         }
                     });
 }
@@ -1302,27 +2265,86 @@ void MainComponent::showKitSlotMenu(int slotIdx) {
     const bool locked = slotLocks_[static_cast<std::size_t>(slotIdx)];
     juce::PopupMenu m;
     m.setLookAndFeel(&look_);
-    m.addItem(1, textFor(v1::Key::Replace), !kitLocked_ && !locked && !isBusy());
+    m.addItem(1, textFor(v1::Key::Replace), !kitLocked_ && !locked && !isBusy() && hasReadyResult());
     m.addItem(2, textFor(locked ? v1::Key::Unlock : v1::Key::Lock));
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(kitPads_[static_cast<std::size_t>(slotIdx)].get()),
-                    [this, slotIdx, locked](int res) {
-                        if (res == 1) requestVariation(false, false, slotIdx);
-                        else if (res == 2) {
-                            pushUndo(captureUndo());
-                            slotLocks_[static_cast<std::size_t>(slotIdx)] = !locked;
-                            refreshLanguage();
+
+    juce::Component::SafePointer<MainComponent> safe(this);
+    m.showMenuAsync(
+        juce::PopupMenu::Options().withTargetComponent(kitPads_[static_cast<std::size_t>(slotIdx)].get()),
+        [safe, slotIdx, locked](int res) {
+            if (!safe) return;
+            if (res == 1) safe->requestVariation(false, false, slotIdx);
+            else if (res == 2) {
+                safe->pushUndo(safe->captureUndo());
+                safe->slotLocks_[static_cast<std::size_t>(slotIdx)] = !locked;
+                safe->markDirty();
+                safe->refreshLanguage();
+            }
+        });
+}
+
+void MainComponent::showInputRowMenu(bool isSource) {
+    std::string pathStr;
+    core::Frame total = 0, f0 = 0, f1 = -1;
+    int hz = 48000;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        if (isSource && sourceReader_) {
+            pathStr = sourcePath_;
+            total = sourceTotalFrames_ > 0 ? sourceTotalFrames_ : sourceReader_->info().totalSourceFrames;
+            f0 = sourceFirst_;
+            f1 = sourceEnd_ >= 0 ? sourceEnd_ : total;
+            hz = sourceReader_->info().sourceHz;
+        } else if (!isSource && targetReader_) {
+            pathStr = targetPath_;
+            total = targetTotalFrames_ > 0 ? targetTotalFrames_ : targetReader_->info().totalSourceFrames;
+            f0 = targetFirst_;
+            f1 = targetEnd_ >= 0 ? targetEnd_ : total;
+            hz = targetReader_->info().sourceHz;
+        }
+    }
+    if (pathStr.empty()) return;
+
+    juce::PopupMenu m;
+    m.setLookAndFeel(&look_);
+    m.addItem(1, textFor(v1::Key::EditRange));
+    m.addItem(2, textFor(v1::Key::Change));
+    m.addItem(3, textFor(v1::Key::Listen));
+
+    juce::Component::SafePointer<MainComponent> safe(this);
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(isSource ? &sourceRow_ : &targetRow_),
+                    [safe, isSource, pathStr, hz, total, f0, f1](int res) {
+                        if (!safe) return;
+                        if (res == 1) {
+                            safe->showRangeTrimOverlay(utf8ToFs(pathStr),
+                                                       isSource ? core::Role::Source : core::Role::Target,
+                                                       hz, total, f0, f1, true);
+                        } else if (res == 2) {
+                            safe->executeCommand(isSource ? stable::CommandId::OpenSource
+                                                          : stable::CommandId::OpenTarget);
+                        } else if (res == 3) {
+                            safe->previewRawAudio(isSource);
                         }
                     });
 }
 
 void MainComponent::openOverlay(OverlayKind kind) {
+    if (overlayKind_ == OverlayKind::None) {
+        overlayOpener_ = juce::Component::getCurrentlyFocusedComponent();
+    }
     overlayKind_ = kind;
+    rebindingCmd_.reset();
     if (kind == OverlayKind::AudioOutput) {
         overlayTitleLbl_.setText(textFor(v1::Key::AudioOutput), juce::dontSendNotification);
         overlayActionBtn_.setButtonText(textFor(v1::Key::Reconnect));
         overlayActionBtn_.onClick = [this] {
             deviceManager_.closeAudioDevice();
             initAudioDevice(false);
+            if (audioDeviceOk_) {
+                deviceEpoch_.fetch_add(1, std::memory_order_acq_rel);
+                handoff_.resetForDeviceEpoch();
+                rescheduleDeviceResample();
+            }
         };
         populateDeviceCombo();
     } else if (kind == OverlayKind::About) {
@@ -1335,6 +2357,9 @@ void MainComponent::openOverlay(OverlayKind kind) {
             "Offline C++20 / JUCE 8 Standalone Windows x64\n\n" +
             fontInfo + "\n"
             "Audio Engine: Preserved Fuzzy STN baseline + Native WASAPI\n"
+            "Swap Mode: " + textFor(swapMode_ == stable::SwapMode::LoopEnd
+                                        ? v1::Key::SwapLoopEnd : v1::Key::SwapImmediate) + "\n"
+            "Device Sample Rate: " + juce::String(currentDeviceRate_.load()) + " Hz\n"
             "Network / Cloud / Telemetry: NONE (100% offline)\n\n"
             "Third-Party Licenses:\n"
             "- JUCE 8.0.9 (AGPLv3 / Commercial)\n"
@@ -1348,41 +2373,127 @@ void MainComponent::openOverlay(OverlayKind kind) {
             "Message: " + textFor(statusKey_) + "\n" +
             (lastTechDetail_.empty() ? "" : ("\nDiagnostic:\n" + u8(lastTechDetail_)));
         overlayText_.setText(detail, false);
+    } else if (kind == OverlayKind::Shortcuts) {
+        overlayTitleLbl_.setText(textFor(v1::Key::Shortcuts), juce::dontSendNotification);
+        overlayActionBtn_.setButtonText(textFor(v1::Key::ShortcutReset));
+        overlayActionBtn_.onClick = [this] {
+            shortcuts_.resetDefaults();
+            rebindingCmd_.reset();
+            savePreferences();
+            rebuildShortcutsList();
+        };
+        rebuildShortcutsList();
     }
     updateLayoutAndVisibility();
     overlayCloseBtn_.grabKeyboardFocus();
 }
 
 void MainComponent::closeOverlay() {
+    rebindingCmd_.reset();
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (rangeCancel_) rangeCancel_->cancel();
+    }
+    pendingUnsavedProceed_ = nullptr;
     overlayKind_ = OverlayKind::None;
     updateLayoutAndVisibility();
+    if (overlayOpener_ && overlayOpener_->isShowing()) {
+        overlayOpener_->grabKeyboardFocus();
+    } else {
+        grabKeyboardFocus();
+    }
+    overlayOpener_ = nullptr;
+}
+
+void MainComponent::rebuildShortcutsList() {
+    shortcutRowLabels_.clear();
+    shortcutRebindBtns_.clear();
+    shortcutsListComp_.removeAllChildren();
+
+    const auto& all = shortcuts_.all();
+    for (const auto& b : all) {
+        auto lbl = std::make_unique<juce::Label>();
+        lbl->setFont(look_.font(14.0f));
+        lbl->setColour(juce::Label::textColourId, col::ink());
+        lbl->setText(commandLabel(b.id) + "  (" + commandScope(b.id) + ")",
+                     juce::dontSendNotification);
+        shortcutsListComp_.addAndMakeVisible(*lbl);
+
+        auto btn = std::make_unique<juce::TextButton>();
+        const bool isRebind = (rebindingCmd_ && *rebindingCmd_ == b.id);
+        btn->setButtonText(isRebind ? textFor(v1::Key::ShortcutPressKey)
+                                    : (b.keyText.empty() ? "-" : u8(b.keyText)));
+        btn->getProperties().set(props::selected, isRebind);
+        const auto cid = b.id;
+        btn->onClick = [this, cid] {
+            rebindingCmd_ = cid;
+            rangeHintLbl_.setText(textFor(v1::Key::ShortcutPressKey), juce::dontSendNotification);
+            rebuildShortcutsList();
+        };
+        shortcutsListComp_.addAndMakeVisible(*btn);
+
+        shortcutRowLabels_.push_back(std::move(lbl));
+        shortcutRebindBtns_.push_back(std::move(btn));
+    }
+    if (!rebindingCmd_) {
+        rangeHintLbl_.setText(textFor(v1::Key::Shortcuts), juce::dontSendNotification);
+    }
+    resized();
 }
 
 void MainComponent::showRangeTrimOverlay(const std::filesystem::path& path, core::Role role,
-                                         int hz, core::Frame totalFrames) {
+                                         int hz, core::Frame totalFrames,
+                                         core::Frame initialFirst, core::Frame initialEnd,
+                                         bool fromExisting) {
     pendingRangePath_ = path;
     pendingRangeRole_ = role;
-    pendingRangeHz_ = hz;
-    pendingRangeTotal_ = totalFrames;
-    const double totalSec = static_cast<double>(totalFrames) / std::max(1, hz);
-    const double maxSec = (role == core::Role::Source) ? 600.0 : 30.0;
+    pendingRangeHz_ = std::max(1, hz);
+    pendingRangeTotal_ = std::max<core::Frame>(1, totalFrames);
+    pendingRangeFromExisting_ = fromExisting;
 
-    overlayKind_ = OverlayKind::RangeTrim;
-    overlayTitleLbl_.setText(textFor(v1::Key::Range), juce::dontSendNotification);
-    rangeHintLbl_.setText(textFor(role == core::Role::Source ? v1::Key::SourceRange : v1::Key::TargetRange),
-                          juce::dontSendNotification);
-    rangeStartEdit_.setText("0.00", false);
-    rangeEndEdit_.setText(juce::String(std::min(totalSec, maxSec), 2), false);
+    const double totalSec = static_cast<double>(pendingRangeTotal_) / pendingRangeHz_;
+    const double maxSec = (role == core::Role::Source) ? 600.0 : 30.0;
+    const core::Frame defEnd = (initialEnd > 0)
+                                   ? std::min(pendingRangeTotal_, initialEnd)
+                                   : std::min(pendingRangeTotal_,
+                                              static_cast<core::Frame>(std::llround(maxSec * pendingRangeHz_)));
+    pendingRangeFirst_ = std::clamp<core::Frame>(initialFirst, 0, std::max<core::Frame>(0, defEnd - 1));
+    pendingRangeEnd_ = std::clamp<core::Frame>(defEnd, pendingRangeFirst_ + 1, pendingRangeTotal_);
+
+    {
+        juce::ScopedValueSetter<bool> guard(suppressCallbacks_, true);
+        rangeStartEdit_.setText(juce::String(static_cast<double>(pendingRangeFirst_) / pendingRangeHz_, 3), false);
+        rangeEndEdit_.setText(juce::String(static_cast<double>(pendingRangeEnd_) / pendingRangeHz_, 3), false);
+        rangeLenLbl_.setText(textFor(v1::Key::RangeLength) + ": " +
+                                 juce::String(static_cast<double>(pendingRangeEnd_ - pendingRangeFirst_) /
+                                              pendingRangeHz_, 2) + "s",
+                             juce::dontSendNotification);
+        rangeHintLbl_.setText(textFor(role == core::Role::Source ? v1::Key::SourceRange
+                                                                 : v1::Key::TargetRange) +
+                                  "  (" + textFor(v1::Key::RangeZoomHint) + ")",
+                              juce::dontSendNotification);
+    }
+
+    rangeCanvas_.setOverview({}, {}, pendingRangeTotal_, pendingRangeFirst_, pendingRangeEnd_);
+    overlayTitleLbl_.setText(textFor(v1::Key::EditRange), juce::dontSendNotification);
     overlayActionBtn_.setButtonText(textFor(v1::Key::Apply));
     overlayActionBtn_.onClick = [this] {
+        // Use exact integer frames directly when edited by canvas; re-parse only valid textbox edits!
         const double sSec = rangeStartEdit_.getText().getDoubleValue();
         const double eSec = rangeEndEdit_.getText().getDoubleValue();
-        const core::Frame f0 = static_cast<core::Frame>(std::llround(sSec * pendingRangeHz_));
-        const core::Frame f1 = static_cast<core::Frame>(std::llround(eSec * pendingRangeHz_));
+        core::Frame f0 = pendingRangeFirst_;
+        core::Frame f1 = pendingRangeEnd_;
+        if (std::abs(sSec - static_cast<double>(f0) / pendingRangeHz_) > 0.002) {
+            f0 = static_cast<core::Frame>(std::llround(sSec * pendingRangeHz_));
+        }
+        if (std::abs(eSec - static_cast<double>(f1) / pendingRangeHz_) > 0.002) {
+            f1 = static_cast<core::Frame>(std::llround(eSec * pendingRangeHz_));
+        }
         const auto dec = core::decideRange(pendingRangeRole_, pendingRangeHz_, pendingRangeTotal_, f0, f1);
         if (dec != core::RangeDecision::Ready) {
-            setMessage(dec == core::RangeDecision::TooShort ? v1::Key::TooShort : v1::Key::RangeRequired,
-                       StatusBadge::Error);
+            rangeHintLbl_.setText(textFor(dec == core::RangeDecision::TooShort
+                                              ? v1::Key::TooShort : v1::Key::RangeInvalid),
+                                  juce::dontSendNotification);
             return;
         }
         const auto p = pendingRangePath_;
@@ -1391,8 +2502,121 @@ void MainComponent::showRangeTrimOverlay(const std::filesystem::path& path, core
         if (r == core::Role::Source) requestLoadSource(p, f0, f1, false);
         else requestLoadTarget(p, f0, f1, false);
     };
-    updateLayoutAndVisibility();
+
+    // Load min/max peak overview in background without keeping full file PCM in RAM!
+    auto rTok = std::make_shared<core::CancelToken>();
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (rangeCancel_) rangeCancel_->cancel();
+        rangeCancel_ = rTok;
+    }
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auxWorker_->post([safe, path, rTok] {
+        auto ov = buildFilePeakOverview(path, 1024, rTok.get());
+        if (rTok->isCancelled()) return;
+        juce::MessageManager::callAsync([safe, ov = std::move(ov), rTok] {
+            if (!safe || rTok->isCancelled() || safe->overlayKind_ != OverlayKind::RangeTrim) return;
+            if (ov.totalFrames > 0) {
+                safe->pendingRangeTotal_ = ov.totalFrames;
+                safe->rangeCanvas_.setOverview(ov.mins, ov.maxs, ov.totalFrames,
+                                               safe->pendingRangeFirst_, safe->pendingRangeEnd_);
+            }
+        });
+    });
+
+    (void)totalSec;
+    openOverlay(OverlayKind::RangeTrim);
     rangeStartEdit_.grabKeyboardFocus();
+}
+
+void MainComponent::previewRangeSlice() {
+    const auto p = pendingRangePath_;
+    const auto f0 = pendingRangeFirst_;
+    const auto f1 = pendingRangeEnd_;
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
+    if (f1 <= f0 || p.empty()) return;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auxWorker_->post([safe, p, f0, f1, devHz] {
+        int sHz = 48000;
+        auto slice = readPreviewSlice(p, f0, f1, sHz, nullptr);
+        if (slice.empty()) return;
+        auto conv = std::make_shared<stable::DeviceStereoBuffer>(
+            stable::resampleStereoForDevice(slice, sHz, devHz, device::LoopPlaybackEngine::kMaxPreviewFrames));
+        juce::MessageManager::callAsync([safe, conv] {
+            if (!safe || conv->left.empty()) return;
+            safe->player_.triggerPreview(conv->left.data(), conv->right.data(), conv->left.size());
+        });
+    });
+}
+
+void MainComponent::showFolderPicker(const std::vector<std::filesystem::path>& files,
+                                     core::Role role, const std::filesystem::path& rootDir) {
+    folderRole_ = role;
+    folderRootDir_ = rootDir;
+    folderAllFiles_ = files;
+    folderSearchEdit_.clear();
+    folderSubdirToggle_.setToggleState(false, juce::dontSendNotification);
+    folderSubdirToggle_.setEnabled(!rootDir.empty());
+    rebuildFolderPickerList();
+
+    overlayTitleLbl_.setText(textFor(v1::Key::FolderPicker), juce::dontSendNotification);
+    overlayActionBtn_.setButtonText(textFor(v1::Key::SelectOne));
+    overlayActionBtn_.onClick = [this] {
+        const int idx = folderListCombo_.getSelectedItemIndex();
+        if (idx < 0 || static_cast<std::size_t>(idx) >= folderFilteredFiles_.size()) return;
+        const auto p = folderFilteredFiles_[static_cast<std::size_t>(idx)];
+        const auto r = folderRole_;
+        closeOverlay();
+        if (r == core::Role::Source) requestLoadSource(p);
+        else requestLoadTarget(p);
+    };
+    openOverlay(OverlayKind::FolderPicker);
+    folderSearchEdit_.grabKeyboardFocus();
+}
+
+void MainComponent::rebuildFolderPickerList() {
+    const auto q = folderSearchEdit_.getText().trim().toLowerCase();
+    folderFilteredFiles_.clear();
+    folderListCombo_.clear(juce::dontSendNotification);
+    int id = 1;
+    for (const auto& p : folderAllFiles_) {
+        const auto name = fromFsPath(p).getFileName();
+        if (q.isEmpty() || name.toLowerCase().contains(q)) {
+            folderFilteredFiles_.push_back(p);
+            folderListCombo_.addItem(elideFileNameMiddle(name, 48), id++);
+        }
+    }
+    if (folderListCombo_.getNumItems() > 0) {
+        folderListCombo_.setSelectedItemIndex(0, juce::dontSendNotification);
+        overlayActionBtn_.setEnabled(true);
+    } else {
+        folderListCombo_.setText(textFor(v1::Key::FolderEmpty), juce::dontSendNotification);
+        overlayActionBtn_.setEnabled(false);
+    }
+}
+
+void MainComponent::promptUnsavedAction(std::function<void()> proceed) {
+    if (!dirty_) {
+        if (proceed) proceed();
+        return;
+    }
+    pendingUnsavedProceed_ = std::move(proceed);
+    overlayTitleLbl_.setText(textFor(v1::Key::UnsavedChanges), juce::dontSendNotification);
+    overlayText_.setText(textFor(v1::Key::UnsavedChanges), false);
+    overlayActionBtn_.setButtonText(textFor(v1::Key::SaveSession));
+    overlayAltBtn_.setButtonText(textFor(v1::Key::Discard));
+    overlayActionBtn_.onClick = [this] {
+        auto cb = std::move(pendingUnsavedProceed_);
+        closeOverlay();
+        saveSessionDialog(false, std::move(cb));
+    };
+    overlayAltBtn_.onClick = [this] {
+        auto cb = std::move(pendingUnsavedProceed_);
+        dirty_ = false;
+        closeOverlay();
+        if (cb) cb();
+    };
+    openOverlay(OverlayKind::UnsavedConfirm);
 }
 
 bool MainComponent::validateAudioPath(const std::filesystem::path& p, std::string& outErr) {
@@ -1402,45 +2626,24 @@ bool MainComponent::validateAudioPath(const std::filesystem::path& p, std::strin
     return inspectAudioMetadata(p, hz, ch, tot, fmt, outErr);
 }
 
-void MainComponent::runWorker(std::shared_ptr<core::CancelToken> cancel,
-                              std::function<void(std::shared_ptr<core::CancelToken>)> fn) {
-    if (shuttingDown_.load(std::memory_order_acquire)) return;
-    activeWorkers_.fetch_add(1, std::memory_order_acq_rel);
-    repaint(headerArea_);
-    std::thread([this, cancel, fn = std::move(fn)] {
-        try {
-            fn(cancel);
-        } catch (const core::EngineError& e) {
-            if (e.code() != core::ErrorCode::Cancelled && !shuttingDown_.load()) {
-                const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
-                const std::string detail = e.what();
-                const auto code = e.code();
-                juce::MessageManager::callAsync([this, key, detail, code] {
-                    setMessage(key, StatusBadge::Error, detail, code);
-                    updateLayoutAndVisibility();
-                });
-            }
-        } catch (const std::exception& e) {
-            if (!shuttingDown_.load()) {
-                const std::string detail = e.what();
-                juce::MessageManager::callAsync([this, detail] {
-                    setMessage(v1::Key::Unknown, StatusBadge::Error, detail, core::ErrorCode::InputInvalid);
-                    updateLayoutAndVisibility();
-                });
-            }
-        }
-        activeWorkers_.fetch_sub(1, std::memory_order_acq_rel);
-        if (!shuttingDown_.load()) {
-            juce::MessageManager::callAsync([this] {
-                applyVariationUi(currentActionState());
-                repaint(headerArea_);
-            });
-        }
-    }).detach();
+void MainComponent::cancelLatestActiveWork() {
+    bool cancelled = false;
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (renderInFlight_.load() > 0 && renderCancel_) { renderCancel_->cancel(); cancelled = true; }
+        else if (sourceInFlight_.load() > 0 && sourceCancel_) { sourceCancel_->cancel(); cancelled = true; }
+        else if (targetInFlight_.load() > 0 && targetCancel_) { targetCancel_->cancel(); cancelled = true; }
+        else if (exportCancel_) { exportCancel_->cancel(); cancelled = true; }
+    }
+    if (cancelled) {
+        pendingChanges_.clear();
+        setMessage(v1::Key::CancelChange, StatusBadge::Ready);
+        updateLayoutAndVisibility();
+    }
 }
 
 void MainComponent::requestLoadSource(const std::filesystem::path& path, core::Frame f0,
-                                      core::Frame f1, bool checkRange) {
+                                      core::Frame f1, bool checkRange, bool recordRecent) {
     if (checkRange) {
         int hz = 0, ch = 0;
         core::Frame tot = 0;
@@ -1464,6 +2667,13 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
         sourceCancel_ = cancel;
     }
 
+    // Increment render serial too so any in-flight render for the old source is discarded!
+    const auto myRenderSerial = ++renderSerial_;
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (renderCancel_) renderCancel_->cancel();
+    }
+
     const auto sens = sensitivity_;
     const auto macros = macros_;
     const auto kSeed = kitSeed_;
@@ -1476,81 +2686,153 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
     const auto mode = mode_;
+    const auto mySession = sessionEpoch_;
+    const auto devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
 
+    auto busyTok = std::make_shared<BusyToken>(sourceInFlight_, activeBusyCount_);
+    workStartTime_ = std::chrono::steady_clock::now();
+    hasActiveError_ = false;
     sourceDrop_.setBusyText(u8(fsToUtf8(path.filename())), textFor(v1::Key::LoadingSource));
-    setMessage(v1::Key::LoadingSource, StatusBadge::Working);
+    updateBusyStatusText();
+    updateLayoutAndVisibility();
 
-    runWorker(cancel, [this, path, f0, f1, mySerial, sens, macros, kSeed, kRev, rSeed, rRev,
-                       bars, bpmMilli, rId, catCopy, catOk, mode](auto tok) {
-        auto loaded = loadAudioFile(path, core::Role::Source, f0, f1, tok.get());
-        tok->throwIfCancelled();
+    juce::Component::SafePointer<MainComponent> safe(this);
+    inputWorker_->post([safe, path, f0, f1, mySerial, myRenderSerial, sens, macros, kSeed, kRev,
+                        rSeed, rRev, bars, bpmMilli, rId, catCopy, catOk, mode, mySession, devHz,
+                        recordRecent, cancel, busyTok] {
+        try {
+            if (!safe || safe->shuttingDown_.load()) return;
+            auto loaded = loadAudioFile(path, core::Role::Source, f0, f1, cancel.get());
+            cancel->throwIfCancelled();
 
-        auto idx = std::make_shared<analysis::SourceIndex>(
-            analysis::scanSource(*loaded.reader, {12, sens}, tok.get()));
-        tok->throwIfCancelled();
-        if (idx->silent) throw core::EngineError(core::ErrorCode::Silent, "Source is silent");
-        if (idx->candidates.empty()) throw core::EngineError(core::ErrorCode::NoCandidate, "No candidates");
+            auto idx = std::make_shared<analysis::SourceIndex>(
+                analysis::scanSource(*loaded.reader, {12, sens}, cancel.get()));
+            cancel->throwIfCancelled();
+            if (idx->silent) throw core::EngineError(core::ErrorCode::Silent, "Source is silent");
+            if (idx->candidates.empty()) throw core::EngineError(core::ErrorCode::NoCandidate, "No candidates");
 
-        auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, kSeed, kRev, nullptr, false, {}, {},
-                                       tok.get());
-        tok->throwIfCancelled();
-        if (mySerial != sourceSerial_.load(std::memory_order_acquire)) return;
+            auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, kSeed, kRev,
+                                           nullptr, false, {}, {}, cancel.get());
+            cancel->throwIfCancelled();
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
 
-        std::shared_ptr<app::LoopRenderResult> loopRes;
-        std::vector<float> peaks;
-        if (mode == core::Mode::Drumulize && catOk) {
-            const auto* pat = catCopy.findById(rId);
-            if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
-            loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
-                kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, tok.get()));
-            if (loopRes->ok) peaks = buildWaveformPeaks(loopRes->loopPcm);
-        }
-
-        tok->throwIfCancelled();
-        if (mySerial != sourceSerial_.load(std::memory_order_acquire)) return;
-
-        bool hasTargetReady = false;
-        std::uint64_t newVer = 0;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            sourceReader_ = loaded.reader;
-            sourceIndex_ = idx;
-            sourcePath_ = fsToUtf8(path);
-            sourceDisplayName_ = loaded.displayName;
-            sourceFirst_ = loaded.reader->info().firstSourceFrame;
-            sourceEnd_ = loaded.reader->info().endSourceFrame;
-            activeKit_ = kit;
-            lastLoop_ = loopRes;
-            lastResynth_.reset(); // invalidate old resynth for new source
-            newVer = ++resultVersion_;
-            hasTargetReady = (targetAnalysis_ != nullptr);
-        }
-
-        if (loopRes && loopRes->ok) {
-            submitBufferToPlayer(loopRes->loopPcm, loopRes->sampleRate, newVer, false);
-            prepareDragCacheAsync();
-        }
-
-        juce::MessageManager::callAsync([this, peaks, loopRes, catOk, hasTargetReady, mySerial] {
-            if (mySerial != sourceSerial_.load(std::memory_order_acquire)) return;
-            sourceDrop_.setBusyText({}, {});
-            if (!peaks.empty()) waveformView_.setPeaks(peaks, false);
-            if (mode_ == core::Mode::Resynth) {
-                if (hasTargetReady) requestRender(false);
-                else setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
-            } else if (loopRes && loopRes->ok) {
-                setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
-            } else if (!catOk) {
-                setMessage(v1::Key::ReadyKit, StatusBadge::Error, {}, core::ErrorCode::CatalogMissing);
+            std::shared_ptr<app::LoopRenderResult> loopRes;
+            std::vector<float> peaks;
+            if (mode == core::Mode::Drumulize && catOk) {
+                const auto* pat = catCopy.findById(rId);
+                if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
+                    kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, cancel.get()));
+                if (loopRes->ok) peaks = buildWaveformPeaks(loopRes->loopPcm);
             }
-            refreshLanguage();
-            updateLayoutAndVisibility();
-        });
+            cancel->throwIfCancelled();
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+
+            std::shared_ptr<stable::DeviceStereoBuffer> devBuf;
+            if (loopRes && loopRes->ok) {
+                devBuf = std::make_shared<stable::DeviceStereoBuffer>(
+                    stable::resampleStereoForDevice(loopRes->loopPcm, loopRes->sampleRate, devHz,
+                                                    device::LoopPlaybackEngine::kMaxLoopFrames));
+            }
+
+            juce::MessageManager::callAsync(
+                [safe, loaded, idx, kit, loopRes, peaks, devBuf, path, catOk, mySerial,
+                 myRenderSerial, mySession, recordRecent, mode] {
+                    if (!safe || safe->shuttingDown_.load()) return;
+                    if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire) ||
+                        mySession != safe->sessionEpoch_) return;
+
+                    safe->sourceDrop_.setBusyText({}, {});
+                    bool hasTargetReady = false;
+                    {
+                        std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                        safe->sourceReader_ = loaded.reader;
+                        safe->sourceIndex_ = idx;
+                        safe->sourcePath_ = fsToUtf8(path);
+                        safe->sourceDisplayName_ = loaded.displayName;
+                        safe->sourceTotalFrames_ = loaded.totalFrames;
+                        safe->sourceFirst_ = loaded.selectedFirstFrame;
+                        safe->sourceEnd_ = loaded.selectedEndFrame;
+                        safe->activeKit_ = kit;
+                        safe->lastLoop_ = loopRes;
+                        safe->lastResynth_.reset();
+                        safe->lastPeaks_ = peaks;
+                        hasTargetReady = (safe->targetAnalysis_ != nullptr);
+                    }
+                    ++safe->sourceRev_;
+                    ++safe->kitVersion_;
+                    safe->renderSerialCounter_ = myRenderSerial;
+                    safe->committedToken_ = safe->currentToken();
+                    safe->markDirty();
+
+                    if (recordRecent) {
+                        safe->recentFiles_.push({fsToUtf8(path), core::Role::Source,
+                                                 loaded.selectedFirstFrame, loaded.selectedEndFrame});
+                        safe->savePreferences();
+                    }
+
+                    if (safe->mode_ == core::Mode::Resynth) {
+                        if (hasTargetReady) {
+                            safe->clearTransportForMissingModeInput();
+                            safe->requestRender(false, false);
+                        } else {
+                            safe->clearTransportForMissingModeInput();
+                            safe->setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
+                        }
+                    } else if (loopRes && loopRes->ok && mode == core::Mode::Drumulize) {
+                        safe->waveformView_.setPeaks(peaks, false);
+                        safe->waveformView_.setProcessingMessage({});
+                        if (devBuf && !devBuf->left.empty()) {
+                            const auto ticket = ++safe->nextTicket_;
+                            stable::Delivery d{safe->committedToken_, safe->deviceEpoch_.load(), ticket};
+                            const bool ok = safe->player_.submitLoop(
+                                devBuf->left.data(), devBuf->right.data(), devBuf->left.size(),
+                                devBuf->deviceHz, ticket, false);
+                            if (!safe->handoff_.submitted(d, ok)) {
+                                safe->retryDelivery_ = ReadyDelivery{d, devBuf, false};
+                            }
+                        }
+                        safe->recordCurrentResultInHistory();
+                        safe->prepareDragCacheAsync();
+                        safe->setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
+                    } else if (!catOk) {
+                        safe->setMessage(v1::Key::ReadyKit, StatusBadge::Error, {},
+                                         core::ErrorCode::CatalogMissing);
+                    } else {
+                        safe->requestRender(false, false);
+                    }
+                    safe->refreshLanguage();
+                    safe->updateLayoutAndVisibility();
+                });
+        } catch (const core::EngineError& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+            if (e.code() == core::ErrorCode::Cancelled) return;
+            const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
+            const std::string detail = e.what();
+            const auto code = e.code();
+            juce::MessageManager::callAsync([safe, key, detail, code, mySerial] {
+                if (!safe || mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+                safe->sourceDrop_.setBusyText({}, {});
+                safe->setMessage(key, StatusBadge::Error, detail, code);
+                safe->updateLayoutAndVisibility();
+            });
+        } catch (const std::exception& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+            const std::string detail = e.what();
+            juce::MessageManager::callAsync([safe, detail, mySerial] {
+                if (!safe || mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+                safe->sourceDrop_.setBusyText({}, {});
+                safe->setMessage(v1::Key::Unknown, StatusBadge::Error, detail, core::ErrorCode::InputInvalid);
+                safe->updateLayoutAndVisibility();
+            });
+        }
     });
 }
 
 void MainComponent::requestLoadTarget(const std::filesystem::path& path, core::Frame f0,
-                                      core::Frame f1, bool checkRange) {
+                                      core::Frame f1, bool checkRange, bool recordRecent) {
     if (checkRange) {
         int hz = 0, ch = 0;
         core::Frame tot = 0;
@@ -1574,51 +2856,103 @@ void MainComponent::requestLoadTarget(const std::filesystem::path& path, core::F
         targetCancel_ = cancel;
     }
 
+    const auto mySession = sessionEpoch_;
+    auto busyTok = std::make_shared<BusyToken>(targetInFlight_, activeBusyCount_);
+    workStartTime_ = std::chrono::steady_clock::now();
+    hasActiveError_ = false;
     targetDrop_.setBusyText(u8(fsToUtf8(path.filename())), textFor(v1::Key::LoadingTarget));
-    setMessage(v1::Key::LoadingTarget, StatusBadge::Working);
+    updateBusyStatusText();
+    updateLayoutAndVisibility();
 
-    runWorker(cancel, [this, path, f0, f1, mySerial](auto tok) {
-        auto loaded = loadAudioFile(path, core::Role::Target, f0, f1, tok.get());
-        auto ta = std::make_shared<analysis::TargetAnalysis>(
-            analysis::analyzeTarget(*loaded.reader, tok.get()));
-        tok->throwIfCancelled();
-        if (mySerial != targetSerial_.load(std::memory_order_acquire)) return;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    inputWorker_->post([safe, path, f0, f1, mySerial, mySession, recordRecent, cancel, busyTok] {
+        try {
+            if (!safe || safe->shuttingDown_.load()) return;
+            auto loaded = loadAudioFile(path, core::Role::Target, f0, f1, cancel.get());
+            auto ta = std::make_shared<analysis::TargetAnalysis>(
+                analysis::analyzeTarget(*loaded.reader, cancel.get()));
+            cancel->throwIfCancelled();
+            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
 
-        bool hasSrc = false;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            targetReader_ = loaded.reader;
-            targetAnalysis_ = ta;
-            targetPath_ = fsToUtf8(path);
-            targetDisplayName_ = loaded.displayName;
-            targetFirst_ = loaded.reader->info().firstSourceFrame;
-            targetEnd_ = loaded.reader->info().endSourceFrame;
-            lastResynth_.reset();
-            hasSrc = (sourceReader_ != nullptr && sourceIndex_ != nullptr);
+            juce::MessageManager::callAsync(
+                [safe, loaded, ta, path, mySerial, mySession, recordRecent] {
+                    if (!safe || safe->shuttingDown_.load()) return;
+                    if (mySerial != safe->targetSerial_.load(std::memory_order_acquire) ||
+                        mySession != safe->sessionEpoch_) return;
+
+                    safe->targetDrop_.setBusyText({}, {});
+                    bool hasSrc = false;
+                    {
+                        std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                        safe->targetReader_ = loaded.reader;
+                        safe->targetAnalysis_ = ta;
+                        safe->targetPath_ = fsToUtf8(path);
+                        safe->targetDisplayName_ = loaded.displayName;
+                        safe->targetTotalFrames_ = loaded.totalFrames;
+                        safe->targetFirst_ = loaded.selectedFirstFrame;
+                        safe->targetEnd_ = loaded.selectedEndFrame;
+                        safe->lastResynth_.reset();
+                        hasSrc = (safe->sourceReader_ != nullptr && safe->sourceIndex_ != nullptr);
+                    }
+                    ++safe->targetRev_;
+                    safe->markDirty();
+
+                    if (recordRecent) {
+                        safe->recentFiles_.push({fsToUtf8(path), core::Role::Target,
+                                                 loaded.selectedFirstFrame, loaded.selectedEndFrame});
+                        safe->savePreferences();
+                    }
+
+                    safe->refreshLanguage();
+                    safe->updateLayoutAndVisibility();
+                    if (hasSrc && safe->mode_ == core::Mode::Resynth) {
+                        safe->requestRender(false, false);
+                    } else if (!hasSrc) {
+                        safe->setMessage(v1::Key::NeedSource, StatusBadge::Ready);
+                    }
+                });
+        } catch (const core::EngineError& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
+            if (e.code() == core::ErrorCode::Cancelled) return;
+            const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
+            const std::string detail = e.what();
+            const auto code = e.code();
+            juce::MessageManager::callAsync([safe, key, detail, code, mySerial] {
+                if (!safe || mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
+                safe->targetDrop_.setBusyText({}, {});
+                safe->setMessage(key, StatusBadge::Error, detail, code);
+                safe->updateLayoutAndVisibility();
+            });
+        } catch (const std::exception& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
+            const std::string detail = e.what();
+            juce::MessageManager::callAsync([safe, detail, mySerial] {
+                if (!safe || mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
+                safe->targetDrop_.setBusyText({}, {});
+                safe->setMessage(v1::Key::Unknown, StatusBadge::Error, detail, core::ErrorCode::InputInvalid);
+                safe->updateLayoutAndVisibility();
+            });
         }
-
-        juce::MessageManager::callAsync([this, hasSrc, mySerial] {
-            if (mySerial != targetSerial_.load(std::memory_order_acquire)) return;
-            targetDrop_.setBusyText({}, {});
-            refreshLanguage();
-            updateLayoutAndVisibility();
-            if (hasSrc && mode_ == core::Mode::Resynth) {
-                requestRender(false);
-            } else if (!hasSrc) {
-                setMessage(v1::Key::NeedSource, StatusBadge::Ready);
-            }
-        });
     });
 }
 
-void MainComponent::requestRender(bool swapAtBoundary) {
+void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::EditParam editParam) {
+    if (!sourceReader_ || !sourceIndex_) return;
     auto cancel = std::make_shared<core::CancelToken>();
     const auto mySerial = ++renderSerial_;
     {
         std::lock_guard<std::mutex> lock(cancelMutex_);
-        if (renderCancel_) renderCancel_->cancel();
+        if (renderCancel_ && !isPreview) renderCancel_->cancel();
         renderCancel_ = cancel;
     }
+
+    if (editParam != stable::EditParam::None) pendingChanges_.add(editParam);
+    ++controlsVersion_;
+    const auto myToken = currentToken();
+    const auto sig = macroSignature(mode_, bpmMilli_, bars_, macros_, fidelity_,
+                                    rhythmSeed_, kitSeed_, rhythmId_);
 
     const auto mode = mode_;
     const auto macros = macros_;
@@ -1632,111 +2966,192 @@ void MainComponent::requestRender(bool swapAtBoundary) {
     const auto rId = rhythmId_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
+    const bool waitBoundary = structuralSwap && (swapMode_ == stable::SwapMode::LoopEnd) &&
+                              player_.isPlaying() && player_.isLooping();
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
 
-    setMessage(v1::Key::Rendering, StatusBadge::Working);
+    std::shared_ptr<io::SourceReader> sr;
+    std::shared_ptr<analysis::SourceIndex> si;
+    std::shared_ptr<analysis::TargetAnalysis> ta;
+    app::ActiveKit prevKit;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        sr = sourceReader_;
+        si = sourceIndex_;
+        ta = targetAnalysis_;
+        prevKit = activeKit_;
+    }
 
-    runWorker(cancel, [this, swapAtBoundary, mySerial, mode, macros, fid, bpmMilli, bars,
-                       rSeed, rRev, kSeed, kRev, rId, catCopy, catOk](auto tok) {
-        std::shared_ptr<io::SourceReader> sr;
-        std::shared_ptr<analysis::SourceIndex> si;
-        std::shared_ptr<analysis::TargetAnalysis> ta;
-        app::ActiveKit prevKit;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            sr = sourceReader_;
-            si = sourceIndex_;
-            ta = targetAnalysis_;
-            prevKit = activeKit_;
-        }
-        if (!sr || !si) return;
+    auto busyTok = std::make_shared<BusyToken>(renderInFlight_, activeBusyCount_);
+    workStartTime_ = std::chrono::steady_clock::now();
+    hasActiveError_ = false;
+    updateBusyStatusText();
 
-        if (mode == core::Mode::Drumulize) {
-            if (!catOk) {
-                throw core::EngineError(core::ErrorCode::CatalogMissing, "Rhythm catalog missing");
-            }
-            const auto* pat = catCopy.findById(rId);
-            if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
-            std::vector<std::string> forcedIds;
-            for (const auto& sl : prevKit.slots) forcedIds.push_back(sl.candidateId);
-            auto kit = app::buildActiveKit(*sr, *si, macros, kSeed, kRev, &prevKit, true, {},
-                                           forcedIds, tok.get());
-            auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
-                kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, tok.get()));
-            tok->throwIfCancelled();
-            if (mySerial != renderSerial_.load(std::memory_order_acquire) || mode_ != mode) return;
+    juce::Component::SafePointer<MainComponent> safe(this);
+    renderWorker_->post([safe, cancel, mySerial, myToken, sig, isPreview, waitBoundary, mode, macros,
+                         fid, bpmMilli, bars, rSeed, rRev, kSeed, kRev, rId, catCopy, catOk, devHz,
+                         sr, si, ta, prevKit, busyTok] {
+        try {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (!isPreview && mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
 
-            std::uint64_t ver = 0;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                activeKit_ = kit;
-                lastLoop_ = lp;
-                ver = ++resultVersion_;
-            }
-            if (lp->ok) {
-                submitBufferToPlayer(lp->loopPcm, lp->sampleRate, ver, swapAtBoundary);
+            if (mode == core::Mode::Drumulize) {
+                if (!catOk) {
+                    throw core::EngineError(core::ErrorCode::CatalogMissing, "Rhythm catalog missing");
+                }
+                const auto* pat = catCopy.findById(rId);
+                if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                std::vector<std::string> forcedIds;
+                for (const auto& sl : prevKit.slots) forcedIds.push_back(sl.candidateId);
+                auto kit = app::buildActiveKit(*sr, *si, macros, kSeed, kRev, &prevKit, true, {},
+                                               forcedIds, cancel.get());
+                auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
+                    kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, cancel.get()));
+                cancel->throwIfCancelled();
+                if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                if (!lp->ok) throw core::EngineError(lp->status, lp->reason);
+
                 auto peaks = buildWaveformPeaks(lp->loopPcm);
-                prepareDragCacheAsync();
-                juce::MessageManager::callAsync([this, peaks, mySerial] {
-                    if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
-                    waveformView_.setPeaks(peaks, false);
-                    setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
-                    refreshLanguage();
-                    updateLayoutAndVisibility();
-                });
-            }
-        } else {
-            if (!ta) {
-                juce::MessageManager::callAsync([this] {
-                    setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
-                    updateLayoutAndVisibility();
-                });
-                return;
-            }
-            const int fs = sr->info().engineHz;
-            std::vector<rendering::SourceMaterial> pool;
-            for (const auto& c : si->candidates) {
-                tok->throwIfCancelled();
-                const auto win = analysis::gatherWindow(
-                    *sr, si->probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-                auto parts = core::ref::split(win.pcm, fs);
-                auto shot = std::make_shared<const rendering::PreparedShot>(
-                    rendering::prepareShot(c.id, sr->info().contentFingerprint, c.attack, win,
-                                           parts, fs, macros, c.timbre));
-                rendering::SourceMaterial sm;
-                sm.candidateId = c.id;
-                sm.sourceFingerprint = sr->info().contentFingerprint;
-                sm.impactFrame = win.base + win.hit;
-                sm.localHit = win.hit;
-                sm.attack = c.attack;
-                sm.parts = std::move(parts);
-                sm.timbre = c.timbre;
-                sm.prepared = std::move(shot);
-                pool.push_back(std::move(sm));
-            }
-            auto rs = std::make_shared<rendering::ResynthResult>(
-                rendering::renderResynth(*ta, pool, fs, fid, macros, tok.get()));
-            tok->throwIfCancelled();
-            if (mySerial != renderSerial_.load(std::memory_order_acquire) || mode_ != mode) return;
+                auto devBuf = std::make_shared<stable::DeviceStereoBuffer>(
+                    stable::resampleStereoForDevice(lp->loopPcm, lp->sampleRate, devHz,
+                                                    device::LoopPlaybackEngine::kMaxLoopFrames));
+                juce::MessageManager::callAsync(
+                    [safe, kit, lp, peaks, devBuf, mySerial, myToken, sig, isPreview, waitBoundary] {
+                        if (!safe || safe->shuttingDown_.load()) return;
+                        if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                        if (safe->mode_ != core::Mode::Drumulize) return;
 
-            if (!rs->ok || rs->status != core::ErrorCode::Ok) {
-                throw core::EngineError(rs->status, rs->reason);
+                        if (isPreview) {
+                            safe->lastPreviewSignature_ = sig;
+                            safe->previewRenderedSameAsEnd_ = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                            safe->activeKit_ = kit;
+                            safe->lastLoop_ = lp;
+                            safe->lastPeaks_ = peaks;
+                        }
+                        safe->committedToken_ = myToken;
+                        const auto ticket = ++safe->nextTicket_;
+                        stable::Delivery d{myToken, safe->deviceEpoch_.load(), ticket};
+                        const bool ok = safe->player_.submitLoop(
+                            devBuf->left.data(), devBuf->right.data(), devBuf->left.size(),
+                            devBuf->deviceHz, ticket, waitBoundary);
+                        if (!safe->handoff_.submitted(d, ok)) {
+                            safe->retryDelivery_ = ReadyDelivery{d, devBuf, waitBoundary};
+                        }
+                        safe->waveformView_.setPeaks(peaks, false);
+                        safe->waveformView_.setProcessingMessage({});
+                        if (!isPreview) {
+                            safe->pendingChanges_.clear();
+                            safe->recordCurrentResultInHistory();
+                            safe->prepareDragCacheAsync();
+                            safe->setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
+                        }
+                        safe->refreshLanguage();
+                        safe->updateLayoutAndVisibility();
+                    });
+            } else {
+                if (!ta) {
+                    juce::MessageManager::callAsync([safe] {
+                        if (!safe) return;
+                        safe->setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
+                        safe->updateLayoutAndVisibility();
+                    });
+                    return;
+                }
+                const int fs = sr->info().engineHz;
+                std::vector<rendering::SourceMaterial> pool;
+                for (const auto& c : si->candidates) {
+                    cancel->throwIfCancelled();
+                    const auto win = analysis::gatherWindow(
+                        *sr, si->probes[static_cast<std::size_t>(c.binIndex)], c.attack);
+                    auto parts = core::ref::split(win.pcm, fs);
+                    auto shot = std::make_shared<const rendering::PreparedShot>(
+                        rendering::prepareShot(c.id, sr->info().contentFingerprint, c.attack, win,
+                                               parts, fs, macros, c.timbre));
+                    rendering::SourceMaterial sm;
+                    sm.candidateId = c.id;
+                    sm.sourceFingerprint = sr->info().contentFingerprint;
+                    sm.impactFrame = win.base + win.hit;
+                    sm.localHit = win.hit;
+                    sm.attack = c.attack;
+                    sm.parts = std::move(parts);
+                    sm.timbre = c.timbre;
+                    sm.prepared = std::move(shot);
+                    pool.push_back(std::move(sm));
+                }
+                auto rs = std::make_shared<rendering::ResynthResult>(
+                    rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get()));
+                cancel->throwIfCancelled();
+                if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                if (!rs->ok || rs->status != core::ErrorCode::Ok) {
+                    throw core::EngineError(rs->status, rs->reason);
+                }
+
+                auto peaks = buildWaveformPeaks(rs->pcm);
+                auto devBuf = std::make_shared<stable::DeviceStereoBuffer>(
+                    stable::resampleStereoForDevice(rs->pcm, fs, devHz,
+                                                    device::LoopPlaybackEngine::kMaxLoopFrames));
+                juce::MessageManager::callAsync(
+                    [safe, rs, fs, peaks, devBuf, mySerial, myToken, sig, isPreview] {
+                        if (!safe || safe->shuttingDown_.load()) return;
+                        if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                        if (safe->mode_ != core::Mode::Resynth) return;
+
+                        if (isPreview) {
+                            safe->lastPreviewSignature_ = sig;
+                            safe->previewRenderedSameAsEnd_ = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                            safe->lastResynth_ = rs;
+                            safe->lastResynthHz_ = fs;
+                            safe->lastPeaks_ = peaks;
+                        }
+                        safe->committedToken_ = myToken;
+                        const auto ticket = ++safe->nextTicket_;
+                        stable::Delivery d{myToken, safe->deviceEpoch_.load(), ticket};
+                        const bool ok = safe->player_.submitLoop(
+                            devBuf->left.data(), devBuf->right.data(), devBuf->left.size(),
+                            devBuf->deviceHz, ticket, false);
+                        if (!safe->handoff_.submitted(d, ok)) {
+                            safe->retryDelivery_ = ReadyDelivery{d, devBuf, false};
+                        }
+                        safe->waveformView_.setPeaks(peaks, true);
+                        safe->waveformView_.setProcessingMessage({});
+                        if (!isPreview) {
+                            safe->pendingChanges_.clear();
+                            safe->recordCurrentResultInHistory();
+                            safe->prepareDragCacheAsync();
+                            safe->setMessage(v1::Key::ReadyResynth, StatusBadge::Ready);
+                        }
+                        safe->refreshLanguage();
+                        safe->updateLayoutAndVisibility();
+                    });
             }
-            std::uint64_t ver = 0;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                lastResynth_ = rs;
-                lastResynthHz_ = fs;
-                ver = ++resultVersion_;
-            }
-            submitBufferToPlayer(rs->pcm, fs, ver, swapAtBoundary);
-            auto peaks = buildWaveformPeaks(rs->pcm);
-            prepareDragCacheAsync();
-            juce::MessageManager::callAsync([this, peaks, mySerial] {
-                if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
-                waveformView_.setPeaks(peaks, true);
-                setMessage(v1::Key::ReadyResynth, StatusBadge::Ready);
-                refreshLanguage();
-                updateLayoutAndVisibility();
+        } catch (const core::EngineError& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+            if (e.code() == core::ErrorCode::Cancelled) return;
+            const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
+            const std::string detail = e.what();
+            const auto code = e.code();
+            juce::MessageManager::callAsync([safe, key, detail, code, mySerial] {
+                if (!safe || mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                safe->pendingChanges_.clear();
+                safe->setMessage(key, StatusBadge::Error, detail, code);
+                safe->updateLayoutAndVisibility();
+            });
+        } catch (const std::exception& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+            const std::string detail = e.what();
+            juce::MessageManager::callAsync([safe, detail, mySerial] {
+                if (!safe || mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                safe->pendingChanges_.clear();
+                safe->setMessage(v1::Key::Unknown, StatusBadge::Error, detail, core::ErrorCode::InputInvalid);
+                safe->updateLayoutAndVisibility();
             });
         }
     });
@@ -1746,7 +3161,8 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     if (!sourceReader_ || !sourceIndex_) return;
     const bool doRhythm = newRhythm && !rhythmLocked_ && catalogLoaded_;
     const bool doKit = newKit && !kitLocked_;
-    const bool doSlot = (singleSlot >= 0) && !kitLocked_ && !slotLocks_[static_cast<std::size_t>(singleSlot)];
+    const bool doSlot = (singleSlot >= 0) && !kitLocked_ &&
+                        !slotLocks_[static_cast<std::size_t>(singleSlot)];
     if (!doRhythm && !doKit && !doSlot) {
         setMessage(v1::Key::NoAlternative, StatusBadge::Error, {}, core::ErrorCode::NoAlternative);
         return;
@@ -1761,161 +3177,283 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
         renderCancel_ = cancel;
     }
 
+    // Record user intent IMMEDIATELY so subsequent macro edit never loses kit/rhythm change (P0 §2.1)!
+    if (doRhythm) {
+        ++rhythmRev_;
+        ++rhythmVersion_;
+        pendingChanges_.add(stable::EditParam::Rhythm);
+    }
+    if (doKit || doSlot) {
+        ++kitRev_;
+        ++kitVersion_;
+        pendingChanges_.add(doSlot ? static_cast<stable::EditParam>(
+                                         static_cast<int>(stable::EditParam::Slot0) + singleSlot)
+                                   : stable::EditParam::Kit);
+    }
+
     const auto prevRhythmId = rhythmId_;
     const auto rSeed = rhythmSeed_;
-    const auto nextRRev = doRhythm ? (rhythmRev_ + 1) : rhythmRev_;
+    const auto nextRRev = rhythmRev_;
     const auto kSeed = kitSeed_;
-    const auto nextKRev = (doKit || doSlot) ? (kitRev_ + 1) : kitRev_;
+    const auto nextKRev = kitRev_;
     const auto bars = bars_;
     const auto bpmMilli = bpmMilli_;
     const auto macros = macros_;
     const auto slotLocks = slotLocks_;
     const auto catCopy = catalog_;
+    const auto myToken = currentToken();
+    const bool waitBoundary = (swapMode_ == stable::SwapMode::LoopEnd) &&
+                              player_.isPlaying() && player_.isLooping();
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
 
-    setMessage(v1::Key::Rendering, StatusBadge::Working);
+    std::shared_ptr<io::SourceReader> sr;
+    std::shared_ptr<analysis::SourceIndex> si;
+    app::ActiveKit prevKit;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        sr = sourceReader_;
+        si = sourceIndex_;
+        prevKit = activeKit_;
+    }
 
-    // Move heavy buildActiveKit / replaceSingleKitSlot off UI thread (START_HERE.md 5.2)!
-    runWorker(cancel, [this, undoSnap, mySerial, doRhythm, doKit, doSlot, singleSlot, prevRhythmId,
-                       rSeed, nextRRev, kSeed, nextKRev, bars, bpmMilli, macros, slotLocks,
-                       catCopy](auto tok) {
-        std::shared_ptr<io::SourceReader> sr;
-        std::shared_ptr<analysis::SourceIndex> si;
-        app::ActiveKit prevKit;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            sr = sourceReader_;
-            si = sourceIndex_;
-            prevKit = activeKit_;
-        }
-        if (!sr || !si) return;
+    auto busyTok = std::make_shared<BusyToken>(renderInFlight_, activeBusyCount_);
+    workStartTime_ = std::chrono::steady_clock::now();
+    hasActiveError_ = false;
+    updateBusyStatusText();
 
-        std::string nextRhythmId = prevRhythmId;
-        if (doRhythm) {
-            const auto* prevPat = catCopy.findById(prevRhythmId);
-            const std::string prevHash = prevPat ? prevPat->timingHash : "";
-            const auto& nextPat = catCopy.selectDeterministic(rSeed, nextRRev, bars, prevHash);
-            if (nextPat.timingHash == prevHash && !doKit && !doSlot) {
-                throw core::EngineError(core::ErrorCode::NoAlternative, "No alternative rhythm pattern");
+    juce::Component::SafePointer<MainComponent> safe(this);
+    renderWorker_->post([safe, cancel, undoSnap, mySerial, myToken, waitBoundary, doRhythm, doKit,
+                         doSlot, singleSlot, prevRhythmId, rSeed, nextRRev, kSeed, nextKRev, bars,
+                         bpmMilli, macros, slotLocks, catCopy, devHz, sr, si, prevKit, busyTok] {
+        try {
+            if (!safe || safe->shuttingDown_.load()) return;
+
+            std::string nextRhythmId = prevRhythmId;
+            if (doRhythm) {
+                const auto* prevPat = catCopy.findById(prevRhythmId);
+                const std::string prevHash = prevPat ? prevPat->timingHash : "";
+                const auto& nextPat = catCopy.selectDeterministic(rSeed, nextRRev, bars, prevHash);
+                if (nextPat.timingHash == prevHash && !doKit && !doSlot) {
+                    throw core::EngineError(core::ErrorCode::NoAlternative, "No alternative rhythm pattern");
+                }
+                nextRhythmId = nextPat.id;
             }
-            nextRhythmId = nextPat.id;
-        }
 
-        app::ActiveKit nextKit = prevKit;
-        if (doSlot) {
-            core::ErrorCode code = core::ErrorCode::Ok;
-            std::string reason;
-            if (!app::replaceSingleKitSlot(*sr, *si, macros, kSeed, nextKRev,
-                                           static_cast<rhythm::SlotRole>(singleSlot), nextKit,
-                                           code, reason)) {
-                throw core::EngineError(code, reason);
+            app::ActiveKit nextKit = prevKit;
+            if (doSlot) {
+                core::ErrorCode code = core::ErrorCode::Ok;
+                std::string reason;
+                if (!app::replaceSingleKitSlot(*sr, *si, macros, kSeed, nextKRev,
+                                               static_cast<rhythm::SlotRole>(singleSlot), nextKit,
+                                               code, reason)) {
+                    throw core::EngineError(code, reason);
+                }
+            } else if (doKit) {
+                nextKit = app::buildActiveKit(*sr, *si, macros, kSeed, nextKRev, &prevKit, false,
+                                              slotLocks, {}, cancel.get());
             }
-        } else if (doKit) {
-            nextKit = app::buildActiveKit(*sr, *si, macros, kSeed, nextKRev, &prevKit, false,
-                                          slotLocks, {}, tok.get());
+
+            const auto* pat = catCopy.findById(nextRhythmId);
+            if (!pat) throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
+            auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
+                nextKit, *pat, catCopy.version(), bpmMilli, bars, rSeed, nextRRev, nextKRev, macros,
+                cancel.get()));
+            cancel->throwIfCancelled();
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+
+            auto peaks = buildWaveformPeaks(lp->loopPcm);
+            auto devBuf = std::make_shared<stable::DeviceStereoBuffer>(
+                stable::resampleStereoForDevice(lp->loopPcm, lp->sampleRate, devHz,
+                                                device::LoopPlaybackEngine::kMaxLoopFrames));
+
+            juce::MessageManager::callAsync(
+                [safe, undoSnap, nextRhythmId, nextKit, lp, peaks, devBuf, mySerial, myToken, waitBoundary] {
+                    if (!safe || safe->shuttingDown_.load()) return;
+                    if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                    safe->pushUndo(undoSnap);
+                    safe->rhythmId_ = nextRhythmId;
+                    safe->markDirty();
+                    {
+                        std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                        safe->activeKit_ = nextKit;
+                        safe->lastLoop_ = lp;
+                        safe->lastPeaks_ = peaks;
+                    }
+                    safe->committedToken_ = myToken;
+                    const auto ticket = ++safe->nextTicket_;
+                    stable::Delivery d{myToken, safe->deviceEpoch_.load(), ticket};
+                    const bool ok = safe->player_.submitLoop(
+                        devBuf->left.data(), devBuf->right.data(), devBuf->left.size(),
+                        devBuf->deviceHz, ticket, waitBoundary);
+                    if (!safe->handoff_.submitted(d, ok)) {
+                        safe->retryDelivery_ = ReadyDelivery{d, devBuf, waitBoundary};
+                    }
+                    safe->pendingChanges_.clear();
+                    safe->waveformView_.setPeaks(peaks, false);
+                    safe->recordCurrentResultInHistory();
+                    safe->prepareDragCacheAsync();
+                    safe->setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
+                    safe->refreshLanguage();
+                    safe->updateLayoutAndVisibility();
+                });
+        } catch (const core::EngineError& e) {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+            if (e.code() == core::ErrorCode::Cancelled) return;
+            const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
+            const std::string detail = e.what();
+            const auto code = e.code();
+            juce::MessageManager::callAsync([safe, undoSnap, key, detail, code, mySerial] {
+                if (!safe || mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                // Restore revision intent on failure!
+                safe->rhythmRev_ = undoSnap.rhythmRev;
+                safe->kitRev_ = undoSnap.kitRev;
+                safe->pendingChanges_.clear();
+                safe->setMessage(key, StatusBadge::Error, detail, code);
+                safe->updateLayoutAndVisibility();
+            });
         }
-
-        const auto* pat = catCopy.findById(nextRhythmId);
-        if (!pat) throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
-        auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
-            nextKit, *pat, catCopy.version(), bpmMilli, bars, rSeed, nextRRev, nextKRev, macros,
-            tok.get()));
-        tok->throwIfCancelled();
-        if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
-
-        std::uint64_t ver = 0;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            activeKit_ = nextKit;
-            lastLoop_ = lp;
-            ver = ++resultVersion_;
-        }
-        submitBufferToPlayer(lp->loopPcm, lp->sampleRate, ver, true);
-        auto peaks = buildWaveformPeaks(lp->loopPcm);
-        prepareDragCacheAsync();
-
-        juce::MessageManager::callAsync([this, undoSnap, nextRhythmId, nextRRev, nextKRev, peaks,
-                                         mySerial] {
-            if (mySerial != renderSerial_.load(std::memory_order_acquire)) return;
-            pushUndo(undoSnap);
-            rhythmId_ = nextRhythmId;
-            rhythmRev_ = nextRRev;
-            kitRev_ = nextKRev;
-            waveformView_.setPeaks(peaks, false);
-            setMessage(v1::Key::ReadyLoop, StatusBadge::Ready);
-            refreshLanguage();
-            updateLayoutAndVisibility();
-        });
     });
 }
 
 void MainComponent::prepareDragCacheAsync() {
+    auto cancel = std::make_shared<core::CancelToken>();
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        if (dragCancel_) dragCancel_->cancel();
+        dragCancel_ = cancel;
+    }
+
+    const unsigned fmtId = (exportFormat_ == io::WavFormat::Pcm24) ? 1u : 0u;
     const auto fmt = exportFormat_;
     const auto mode = mode_;
+    const auto tok = committedToken_;
+    const auto gen = dragGenCounter_.fetch_add(1, std::memory_order_acq_rel) + 1;
+
     std::shared_ptr<app::LoopRenderResult> lp;
     std::shared_ptr<rendering::ResynthResult> rs;
     app::ActiveKit kit;
-    std::uint64_t ver = 0;
     int rHz = 48000;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         lp = lastLoop_;
         rs = lastResynth_;
         kit = activeKit_;
-        ver = resultVersion_;
         rHz = lastResynthHz_;
     }
 
-    auto dir = tempDragDir_ / ("v" + std::to_string(ver));
-    std::thread([this, dir, fmt, mode, lp, rs, kit, ver, rHz] {
+    // Immediately invalidate previous handles so user can never drag a stale/wrong-format WAV!
+    dragCachePreparing_ = true;
+    dragCacheError_.clear();
+    cachedLoopKey_ = {};
+    cachedDragLoopPath_.clear();
+    for (int i = 0; i < app::kKitSlotCount; ++i) {
+        cachedSlotKeys_[static_cast<std::size_t>(i)] = {};
+        cachedDragSlotPaths_[static_cast<std::size_t>(i)].clear();
+    }
+    waveformView_.setPreparingWav(true, textFor(v1::Key::PreparingWav));
+    waveformView_.setDragEnabled(false);
+
+    // Unique per-generation directory — never overwrites an in-flight external drag file!
+    const auto dir = tempDragDir_ / ("g" + std::to_string(gen) + "_m" + std::to_string(static_cast<int>(mode)));
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auxWorker_->post([safe, cancel, dir, fmt, fmtId, mode, lp, rs, kit, rHz, tok, gen] {
         try {
             std::filesystem::create_directories(dir);
             std::string loopPath;
             std::array<std::string, app::kKitSlotCount> slotPaths{};
+
             if (mode == core::Mode::Drumulize && lp && lp->ok) {
+                cancel->throwIfCancelled();
                 const auto w = io::writeWavAtomic(dir / "drumulizer_loop.wav", lp->loopPcm,
                                                   lp->sampleRate, fmt, false);
                 loopPath = fsToUtf8(w.finalPath);
             } else if (mode == core::Mode::Resynth && rs && rs->ok) {
+                cancel->throwIfCancelled();
                 const auto w = io::writeWavAtomic(dir / "drumulizer_resynth.wav", rs->pcm, rHz, fmt, false);
                 loopPath = fsToUtf8(w.finalPath);
             }
-            for (int i = 0; i < app::kKitSlotCount; ++i) {
-                const auto& sl = kit.slots[static_cast<std::size_t>(i)];
-                if (sl.filled && sl.shot && !sl.shot->pcm.empty()) {
-                    const auto fname = app::sanitizeWindowsFileName(
-                        std::string(rhythm::slotRoleName(sl.role)) + "_" + sl.candidateId) + ".wav";
-                    const auto w = io::writeWavAtomic(dir / fname, sl.shot->pcm,
-                                                      sl.shot->sampleRate, fmt, false);
-                    slotPaths[static_cast<std::size_t>(i)] = fsToUtf8(w.finalPath);
+
+            if (mode == core::Mode::Drumulize) {
+                for (int i = 0; i < app::kKitSlotCount; ++i) {
+                    cancel->throwIfCancelled();
+                    const auto& sl = kit.slots[static_cast<std::size_t>(i)];
+                    if (sl.filled && sl.shot && !sl.shot->pcm.empty()) {
+                        const auto fname = app::sanitizeWindowsFileName(
+                            std::string(rhythm::slotRoleName(sl.role)) + "_" + sl.candidateId) + ".wav";
+                        const auto w = io::writeWavAtomic(dir / fname, sl.shot->pcm,
+                                                          sl.shot->sampleRate, fmt, false);
+                        slotPaths[static_cast<std::size_t>(i)] = fsToUtf8(w.finalPath);
+                    }
                 }
             }
-            if (!shuttingDown_.load()) {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                if (ver == resultVersion_) {
-                    cachedDragLoopPath_ = loopPath;
-                    cachedDragSlotPaths_ = slotPaths;
-                    cachedDragVersion_ = ver;
+
+            cancel->throwIfCancelled();
+            juce::MessageManager::callAsync([safe, loopPath, slotPaths, tok, fmtId, gen, mode] {
+                if (!safe || safe->shuttingDown_.load()) return;
+                // Strict DragKey verification: ignore late completions from older generations/formats!
+                if (gen != safe->dragGenCounter_.load(std::memory_order_acquire)) return;
+                if (tok != safe->committedToken_ || mode != safe->mode_) return;
+                if (fmtId != (safe->exportFormat_ == io::WavFormat::Pcm24 ? 1u : 0u)) return;
+
+                safe->dragCachePreparing_ = false;
+                safe->cachedDragLoopPath_ = loopPath;
+                safe->cachedLoopKey_ = stable::DragKey{tok, fmtId, -1, gen};
+                safe->cachedDragSlotPaths_ = slotPaths;
+                for (int i = 0; i < app::kKitSlotCount; ++i) {
+                    safe->cachedSlotKeys_[static_cast<std::size_t>(i)] =
+                        slotPaths[static_cast<std::size_t>(i)].empty()
+                            ? stable::DragKey{}
+                            : stable::DragKey{tok, fmtId, i, gen};
                 }
-                juce::MessageManager::callAsync([this] {
-                    waveformView_.setDragEnabled(hasReadyResult() && !cachedDragLoopPath_.empty());
-                    refreshLanguage();
-                });
-            }
-        } catch (...) {}
-    }).detach();
+                safe->waveformView_.setPreparingWav(false, safe->textFor(v1::Key::PreparingWav));
+                safe->refreshLanguage();
+            });
+        } catch (const core::EngineError& e) {
+            if (e.code() == core::ErrorCode::Cancelled) return;
+            const std::string err = e.what();
+            juce::MessageManager::callAsync([safe, err, gen] {
+                if (!safe || gen != safe->dragGenCounter_.load(std::memory_order_acquire)) return;
+                safe->dragCachePreparing_ = false;
+                safe->dragCacheError_ = err;
+                safe->waveformView_.setPreparingWav(false, safe->textFor(v1::Key::PreparingWav));
+                safe->setMessage(v1::Key::DragCacheError, StatusBadge::Error, err,
+                                 core::ErrorCode::ExportIo);
+            });
+        } catch (const std::exception& e) {
+            const std::string err = e.what();
+            juce::MessageManager::callAsync([safe, err, gen] {
+                if (!safe || gen != safe->dragGenCounter_.load(std::memory_order_acquire)) return;
+                safe->dragCachePreparing_ = false;
+                safe->dragCacheError_ = err;
+                safe->waveformView_.setPreparingWav(false, safe->textFor(v1::Key::PreparingWav));
+                safe->setMessage(v1::Key::DragCacheError, StatusBadge::Error, err,
+                                 core::ErrorCode::ExportIo);
+            });
+        }
+    });
 }
 
 juce::File MainComponent::getPreparedDragFile(int slotIdx) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (dragCachePreparing_) return {};
+    const unsigned curFmt = (exportFormat_ == io::WavFormat::Pcm24) ? 1u : 0u;
     if (slotIdx < 0) {
-        return cachedDragLoopPath_.empty() ? juce::File{} : fromFsPath(utf8ToFs(cachedDragLoopPath_));
+        if (!cachedLoopKey_.valid() || cachedLoopKey_.result != committedToken_ ||
+            cachedLoopKey_.format != curFmt || cachedDragLoopPath_.empty()) return {};
+        const auto f = fromFsPath(utf8ToFs(cachedDragLoopPath_));
+        return f.existsAsFile() ? f : juce::File{};
     }
+    if (slotIdx >= app::kKitSlotCount) return {};
+    const auto& k = cachedSlotKeys_[static_cast<std::size_t>(slotIdx)];
     const auto& s = cachedDragSlotPaths_[static_cast<std::size_t>(slotIdx)];
-    return s.empty() ? juce::File{} : fromFsPath(utf8ToFs(s));
+    if (!k.valid() || k.result != committedToken_ || k.format != curFmt || s.empty()) return {};
+    const auto f = fromFsPath(utf8ToFs(s));
+    return f.existsAsFile() ? f : juce::File{};
 }
 
 void MainComponent::exportBundleAsync(app::BundleExportOptions opts) {
-    const auto snapVer = resultVersion_;
+    const auto snapTok = committedToken_;
+    const auto snapFmt = exportFormat_;
     std::shared_ptr<app::LoopRenderResult> lp;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -1923,34 +3461,54 @@ void MainComponent::exportBundleAsync(app::BundleExportOptions opts) {
     }
     if (mode_ != core::Mode::Drumulize || !lp || !lp->ok) return;
 
+    juce::Component::SafePointer<MainComponent> safe(this);
     fileChooser_ = std::make_unique<juce::FileChooser>(
         textFor(v1::Key::ExportFolder), fromFsPath(lastExportDir_));
     fileChooser_->launchAsync(
         juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-        [this, opts, lp, snapVer](const juce::FileChooser& fc) {
+        [safe, opts, lp, snapTok, snapFmt](const juce::FileChooser& fc) {
+            if (!safe) return;
             const auto dir = fc.getResult();
             if (!dir.isDirectory()) return;
-            if (snapVer != resultVersion_) {
-                setMessage(v1::Key::StaleResult, StatusBadge::Error);
+            // Verify result & format did NOT change while folder dialog was open!
+            if (snapTok != safe->committedToken_ || snapFmt != safe->exportFormat_ ||
+                safe->mode_ != core::Mode::Drumulize) {
+                safe->setMessage(v1::Key::ResultChangedReselect, StatusBadge::Error);
                 return;
             }
-            lastExportDir_ = toFsPath(dir);
-            const auto outBase = lastExportDir_ / "Drumulizer_Export";
-            const auto macros = macros_;
-            setMessage(v1::Key::Exporting, StatusBadge::Working);
-            auto cancel = std::make_shared<core::CancelToken>();
-            runWorker(cancel, [this, outBase, lp, macros, opts](auto) {
-                const auto res = app::exportLoopBundle(outBase, *lp, macros, opts);
-                if (!res.ok) throw core::EngineError(core::ErrorCode::ExportIo, res.errorMessage);
-                juce::MessageManager::callAsync([this] {
-                    setMessage(v1::Key::Saved, StatusBadge::Ready);
-                });
+            safe->lastExportDir_ = toFsPath(dir);
+            const auto outBase = safe->lastExportDir_ / "Drumulizer_Export";
+            const auto macros = safe->macros_;
+            auto exTok = std::make_shared<core::CancelToken>();
+            {
+                std::lock_guard<std::mutex> lock(safe->cancelMutex_);
+                safe->exportCancel_ = exTok;
+            }
+            safe->setMessage(v1::Key::Exporting, StatusBadge::Working);
+            safe->auxWorker_->post([safe, outBase, lp, macros, opts, exTok] {
+                try {
+                    const auto res = app::exportLoopBundle(outBase, *lp, macros, opts);
+                    if (!res.ok) throw core::EngineError(core::ErrorCode::ExportIo, res.errorMessage);
+                    juce::MessageManager::callAsync([safe] {
+                        if (!safe) return;
+                        safe->hasActiveError_ = false;
+                        // Never overwrite active render status with Saved message!
+                        if (!safe->isBusy()) safe->setMessage(v1::Key::Saved, StatusBadge::Ready);
+                    });
+                } catch (const std::exception& e) {
+                    const std::string err = e.what();
+                    juce::MessageManager::callAsync([safe, err] {
+                        if (!safe) return;
+                        safe->setMessage(v1::Key::ExportIo, StatusBadge::Error, err,
+                                         core::ErrorCode::ExportIo);
+                    });
+                }
             });
         });
 }
 
 void MainComponent::exportResynthAsync(io::WavFormat fmt) {
-    const auto snapVer = resultVersion_;
+    const auto snapTok = committedToken_;
     std::shared_ptr<rendering::ResynthResult> rs;
     int rHz = 48000;
     {
@@ -1960,26 +3518,44 @@ void MainComponent::exportResynthAsync(io::WavFormat fmt) {
     }
     if (mode_ != core::Mode::Resynth || !rs || !rs->ok || rs->status != core::ErrorCode::Ok) return;
 
+    juce::Component::SafePointer<MainComponent> safe(this);
     fileChooser_ = std::make_unique<juce::FileChooser>(
         textFor(v1::Key::ExportFolder), fromFsPath(lastExportDir_));
     fileChooser_->launchAsync(
         juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-        [this, fmt, rs, rHz, snapVer](const juce::FileChooser& fc) {
+        [safe, fmt, rs, rHz, snapTok](const juce::FileChooser& fc) {
+            if (!safe) return;
             const auto dir = fc.getResult();
             if (!dir.isDirectory()) return;
-            if (snapVer != resultVersion_) {
-                setMessage(v1::Key::StaleResult, StatusBadge::Error);
+            if (snapTok != safe->committedToken_ || fmt != safe->exportFormat_ ||
+                safe->mode_ != core::Mode::Resynth) {
+                safe->setMessage(v1::Key::ResultChangedReselect, StatusBadge::Error);
                 return;
             }
-            lastExportDir_ = toFsPath(dir);
-            const auto outPath = lastExportDir_ / "drumulizer_resynth.wav";
-            setMessage(v1::Key::Exporting, StatusBadge::Working);
-            auto cancel = std::make_shared<core::CancelToken>();
-            runWorker(cancel, [this, outPath, rs, rHz, fmt](auto) {
-                io::writeWavAtomic(outPath, rs->pcm, rHz, fmt, true);
-                juce::MessageManager::callAsync([this] {
-                    setMessage(v1::Key::Saved, StatusBadge::Ready);
-                });
+            safe->lastExportDir_ = toFsPath(dir);
+            const auto outPath = safe->lastExportDir_ / "drumulizer_resynth.wav";
+            auto exTok = std::make_shared<core::CancelToken>();
+            {
+                std::lock_guard<std::mutex> lock(safe->cancelMutex_);
+                safe->exportCancel_ = exTok;
+            }
+            safe->setMessage(v1::Key::Exporting, StatusBadge::Working);
+            safe->auxWorker_->post([safe, outPath, rs, rHz, fmt] {
+                try {
+                    io::writeWavAtomic(outPath, rs->pcm, rHz, fmt, true);
+                    juce::MessageManager::callAsync([safe] {
+                        if (!safe) return;
+                        safe->hasActiveError_ = false;
+                        if (!safe->isBusy()) safe->setMessage(v1::Key::Saved, StatusBadge::Ready);
+                    });
+                } catch (const std::exception& e) {
+                    const std::string err = e.what();
+                    juce::MessageManager::callAsync([safe, err] {
+                        if (!safe) return;
+                        safe->setMessage(v1::Key::ExportIo, StatusBadge::Error, err,
+                                         core::ErrorCode::ExportIo);
+                    });
+                }
             });
         });
 }
@@ -2000,6 +3576,14 @@ MainComponent::UndoEntry MainComponent::captureUndo() const {
     u.macros = macros_;
     u.fidelity = fidelity_;
     u.sensitivity = sensitivity_;
+    u.resultId = activeResultId_;
+    u.kitSnapshot = activeKit_; // stores actual PreparedShot shared_ptrs!
+    u.sourceFirst = sourceFirst_;
+    u.sourceEnd = sourceEnd_;
+    u.targetFirst = targetFirst_;
+    u.targetEnd = targetEnd_;
+    if (sourceReader_) u.sourceFingerprint = sourceReader_->info().contentFingerprint;
+    if (targetReader_) u.targetFingerprint = targetReader_->info().contentFingerprint;
     for (int i = 0; i < app::kKitSlotCount; ++i) {
         u.candidateIds[static_cast<std::size_t>(i)] =
             activeKit_.slots[static_cast<std::size_t>(i)].candidateId;
@@ -2013,7 +3597,31 @@ void MainComponent::pushUndo(const UndoEntry& e) {
     redoStack_.clear();
 }
 
-void MainComponent::applyUndo(const UndoEntry& e) {
+void MainComponent::recordCurrentResultInHistory() {
+    auto payload = std::make_shared<CachedPayload>();
+    std::size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        payload->loop = lastLoop_;
+        payload->resynth = lastResynth_;
+        payload->resynthHz = lastResynthHz_;
+        payload->peaks = lastPeaks_;
+        if (lastLoop_ && !lastLoop_->loopPcm.empty()) {
+            bytes += lastLoop_->loopPcm.size() * lastLoop_->loopPcm[0].size() * sizeof(double);
+        }
+        if (lastResynth_ && !lastResynth_->pcm.empty()) {
+            bytes += lastResynth_->pcm.size() * lastResynth_->pcm[0].size() * sizeof(double);
+        }
+    }
+    activeResultId_ = ++resultIdCounter_;
+    auto meta = captureUndo();
+    meta.resultId = activeResultId_;
+    recentResults_.record(activeResultId_, std::move(meta), std::move(payload), bytes);
+}
+
+void MainComponent::applySnapshot(const UndoEntry& e, std::shared_ptr<const CachedPayload> cached,
+                                  bool isUndoRedo) {
+    (void)isUndoRedo;
     mode_ = e.mode;
     bpmMilli_ = e.bpmMilli;
     bars_ = e.bars;
@@ -2030,6 +3638,11 @@ void MainComponent::applyUndo(const UndoEntry& e) {
     sensitivity_ = e.sensitivity;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        // Restore BOTH candidate IDs AND actual PreparedShot PCMs atomically (P0 §4.3)!
+        if (e.kitSnapshot.filledCount > 0 ||
+            e.kitSnapshot.sourceFingerprint == (sourceReader_ ? sourceReader_->info().contentFingerprint : "")) {
+            activeKit_ = e.kitSnapshot;
+        }
         for (int i = 0; i < app::kKitSlotCount; ++i) {
             activeKit_.slots[static_cast<std::size_t>(i)].candidateId =
                 e.candidateIds[static_cast<std::size_t>(i)];
@@ -2038,7 +3651,31 @@ void MainComponent::applyUndo(const UndoEntry& e) {
     syncControlsFromState();
     refreshLanguage();
     updateLayoutAndVisibility();
-    requestRender(true);
+
+    if (cached && ((mode_ == core::Mode::Drumulize && cached->loop && cached->loop->ok) ||
+                   (mode_ == core::Mode::Resynth && cached->resynth && cached->resynth->ok))) {
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            if (mode_ == core::Mode::Drumulize) lastLoop_ = cached->loop;
+            else { lastResynth_ = cached->resynth; lastResynthHz_ = cached->resynthHz; }
+            lastPeaks_ = cached->peaks;
+        }
+        ++controlsVersion_;
+        committedToken_ = currentToken();
+        activeResultId_ = e.resultId;
+        waveformView_.setPeaks(cached->peaks, mode_ == core::Mode::Resynth);
+        if (mode_ == core::Mode::Drumulize) {
+            queueBufferSubmission(cached->loop->loopPcm, cached->loop->sampleRate, committedToken_, false);
+        } else {
+            queueBufferSubmission(cached->resynth->pcm, cached->resynthHz, committedToken_, false);
+        }
+        prepareDragCacheAsync();
+        setMessage(mode_ == core::Mode::Resynth ? v1::Key::ReadyResynth : v1::Key::ReadyLoop,
+                   StatusBadge::Ready);
+    } else {
+        setMessage(v1::Key::RestoringCache, StatusBadge::Working);
+        requestRender(false, false, stable::EditParam::Restore);
+    }
 }
 
 void MainComponent::performUndo() {
@@ -2046,7 +3683,11 @@ void MainComponent::performUndo() {
     redoStack_.push_back(captureUndo());
     const auto prev = undoStack_.back();
     undoStack_.pop_back();
-    applyUndo(prev);
+    std::shared_ptr<const CachedPayload> cached;
+    if (prev.resultId > 0) {
+        if (auto hit = recentResults_.get(prev.resultId)) cached = hit->pcm;
+    }
+    applySnapshot(prev, std::move(cached), true);
 }
 
 void MainComponent::performRedo() {
@@ -2054,7 +3695,54 @@ void MainComponent::performRedo() {
     undoStack_.push_back(captureUndo());
     const auto next = redoStack_.back();
     redoStack_.pop_back();
-    applyUndo(next);
+    std::shared_ptr<const CachedPayload> cached;
+    if (next.resultId > 0) {
+        if (auto hit = recentResults_.get(next.resultId)) cached = hit->pcm;
+    }
+    applySnapshot(next, std::move(cached), true);
+}
+
+void MainComponent::storeAB(int slot) {
+    if (slot < 0 || slot > 1 || !hasReadyResult()) return;
+    abSlots_[static_cast<std::size_t>(slot)] = captureUndo();
+    setMessage(v1::Key::SlotStored, StatusBadge::Ready);
+    setStatusRaw(textFor(v1::Key::SlotStored).replace("{s}", slot == 0 ? "A" : "B"),
+                 StatusBadge::Ready, true);
+}
+
+void MainComponent::recallAB(int slot) {
+    if (slot < 0 || slot > 1) return;
+    const auto sName = (slot == 0) ? "A" : "B";
+    const auto& entry = abSlots_[static_cast<std::size_t>(slot)];
+    if (!entry) {
+        setStatusRaw(textFor(v1::Key::SlotEmpty).replace("{s}", sName), StatusBadge::Ready, true);
+        return;
+    }
+    const std::string curSrcFp = sourceReader_ ? sourceReader_->info().contentFingerprint : "";
+    const std::string curTgtFp = targetReader_ ? targetReader_->info().contentFingerprint : "";
+    const bool match = (entry->mode == mode_ && entry->sourceFingerprint == curSrcFp &&
+                        entry->sourceFirst == sourceFirst_ && entry->sourceEnd == sourceEnd_ &&
+                        (mode_ != core::Mode::Resynth ||
+                         (entry->targetFingerprint == curTgtFp &&
+                          entry->targetFirst == targetFirst_ && entry->targetEnd == targetEnd_)));
+    if (!match) {
+        setStatusRaw(textFor(v1::Key::SlotMismatch).replace("{s}", sName), StatusBadge::Error, false);
+        return;
+    }
+    pushUndo(captureUndo());
+    std::shared_ptr<const CachedPayload> cached;
+    if (entry->resultId > 0) {
+        if (auto hit = recentResults_.get(entry->resultId)) cached = hit->pcm;
+    }
+    applySnapshot(*entry, std::move(cached), false);
+    setStatusRaw(textFor(v1::Key::SlotRecalled).replace("{s}", sName), StatusBadge::Ready, true);
+}
+
+void MainComponent::recallRecentResult(std::uint64_t id) {
+    auto hit = recentResults_.get(id);
+    if (!hit) return;
+    pushUndo(captureUndo());
+    applySnapshot(hit->meta, hit->pcm, false);
 }
 
 void MainComponent::syncControlsFromState() {
@@ -2073,9 +3761,20 @@ void MainComponent::syncControlsFromState() {
 }
 
 void MainComponent::togglePlayPause() {
-    if (!hasReadyResult()) return;
+    if (!hasReadyResult() || !audioDeviceOk_) return;
     player_.setPlaying(!player_.isPlaying());
     playBtn_.setButtonText(textFor(player_.isPlaying() ? v1::Key::Pause : v1::Key::Play));
+}
+
+void MainComponent::playFromStart() {
+    if (!hasReadyResult() || !audioDeviceOk_) return;
+    player_.playFromStart();
+    playBtn_.setButtonText(textFor(v1::Key::Pause));
+}
+
+void MainComponent::stopTransport() {
+    player_.requestStop();
+    playBtn_.setButtonText(textFor(v1::Key::Play));
 }
 
 void MainComponent::previewRawAudio(bool isSource) {
@@ -2085,47 +3784,85 @@ void MainComponent::previewRawAudio(bool isSource) {
         r = isSource ? sourceReader_ : targetReader_;
     }
     if (!r) return;
-    const auto& inf = r->info();
-    const core::Frame take = std::min<core::Frame>(inf.engineFrames,
-                                                   static_cast<core::Frame>(inf.engineHz) * 4);
-    drum::Channels buf(static_cast<std::size_t>(inf.channels),
-                       drum::Signal(static_cast<std::size_t>(take), 0.0));
-    r->read(0, take, buf, 0);
-    std::vector<float> l(static_cast<std::size_t>(take)), rCh(static_cast<std::size_t>(take));
-    for (core::Frame i = 0; i < take; ++i) {
-        l[static_cast<std::size_t>(i)] = static_cast<float>(buf[0][static_cast<std::size_t>(i)]);
-        rCh[static_cast<std::size_t>(i)] = static_cast<float>(
-            (buf.size() > 1) ? buf[1][static_cast<std::size_t>(i)] : buf[0][static_cast<std::size_t>(i)]);
-    }
-    player_.triggerPreview(l.data(), rCh.data(), static_cast<std::size_t>(take));
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auxWorker_->post([safe, r, devHz] {
+        const auto& inf = r->info();
+        const core::Frame take = std::min<core::Frame>(inf.engineFrames,
+                                                       static_cast<core::Frame>(inf.engineHz) * 4);
+        if (take <= 0) return;
+        drum::Channels buf(static_cast<std::size_t>(inf.channels),
+                           drum::Signal(static_cast<std::size_t>(take), 0.0));
+        r->read(0, take, buf, 0);
+        auto conv = std::make_shared<stable::DeviceStereoBuffer>(
+            stable::resampleStereoForDevice(buf, inf.engineHz, devHz,
+                                            device::LoopPlaybackEngine::kMaxPreviewFrames));
+        juce::MessageManager::callAsync([safe, conv] {
+            if (!safe || conv->left.empty()) return;
+            safe->player_.triggerPreview(conv->left.data(), conv->right.data(), conv->left.size());
+        });
+    });
 }
 
 void MainComponent::previewKitSlot(int slotIdx) {
+    if (slotIdx < 0 || slotIdx >= app::kKitSlotCount) return;
     std::shared_ptr<const rendering::PreparedShot> shot;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         shot = activeKit_.slots[static_cast<std::size_t>(slotIdx)].shot;
     }
     if (!shot || shot->pcm.empty() || shot->pcm[0].empty()) return;
-    const std::size_t n = shot->pcm[0].size();
-    std::vector<float> l(n), r(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        l[i] = static_cast<float>(shot->pcm[0][i]);
-        r[i] = static_cast<float>((shot->pcm.size() > 1) ? shot->pcm[1][i] : shot->pcm[0][i]);
-    }
-    player_.triggerPreview(l.data(), r.data(), n);
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auxWorker_->post([safe, shot, devHz] {
+        auto conv = std::make_shared<stable::DeviceStereoBuffer>(
+            stable::resampleStereoForDevice(shot->pcm, shot->sampleRate, devHz,
+                                            device::LoopPlaybackEngine::kMaxPreviewFrames));
+        juce::MessageManager::callAsync([safe, conv] {
+            if (!safe || conv->left.empty()) return;
+            safe->player_.triggerPreview(conv->left.data(), conv->right.data(), conv->left.size());
+        });
+    });
 }
 
-void MainComponent::submitBufferToPlayer(const drum::Channels& pcm, int fs, std::uint64_t rev,
-                                         bool swapAtBoundary) {
+void MainComponent::queueBufferSubmission(const drum::Channels& pcm, int renderHz,
+                                          stable::Token requestTok, bool swapAtBoundary) {
     if (pcm.empty() || pcm[0].empty()) return;
-    const std::size_t n = std::min(pcm[0].size(), device::LoopPlaybackEngine::kMaxLoopFrames);
-    std::vector<float> l(n), r(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        l[i] = static_cast<float>(pcm[0][i]);
-        r[i] = static_cast<float>((pcm.size() > 1) ? pcm[1][i] : pcm[0][i]);
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
+    const auto epoch = deviceEpoch_.load(std::memory_order_acquire);
+    juce::Component::SafePointer<MainComponent> safe(this);
+    auxWorker_->post([safe, pcm, renderHz, devHz, epoch, requestTok, swapAtBoundary] {
+        auto conv = std::make_shared<stable::DeviceStereoBuffer>(
+            stable::resampleStereoForDevice(pcm, renderHz, devHz,
+                                            device::LoopPlaybackEngine::kMaxLoopFrames));
+        juce::MessageManager::callAsync([safe, conv, epoch, requestTok, swapAtBoundary] {
+            if (!safe || safe->shuttingDown_.load()) return;
+            if (epoch != safe->deviceEpoch_.load(std::memory_order_acquire)) return;
+            if (conv->left.empty()) return;
+            const auto ticket = ++safe->nextTicket_;
+            stable::Delivery d{requestTok, epoch, ticket};
+            const bool ok = safe->player_.submitLoop(conv->left.data(), conv->right.data(),
+                                                     conv->left.size(), conv->deviceHz,
+                                                     ticket, swapAtBoundary);
+            if (!safe->handoff_.submitted(d, ok)) {
+                safe->retryDelivery_ = ReadyDelivery{d, conv, swapAtBoundary};
+            }
+        });
+    });
+}
+
+void MainComponent::flushRetrySubmission() {
+    if (!retryDelivery_) return;
+    const auto& r = *retryDelivery_;
+    if (r.delivery.deviceEpoch != deviceEpoch_.load(std::memory_order_acquire)) {
+        retryDelivery_.reset();
+        return;
     }
-    player_.submitLoop(l.data(), r.data(), n, fs, rev, swapAtBoundary);
+    const bool ok = player_.submitLoop(r.buf->left.data(), r.buf->right.data(), r.buf->left.size(),
+                                       r.buf->deviceHz, r.delivery.ticket, r.swapAtBoundary);
+    if (handoff_.submitted(r.delivery, ok)) {
+        retryDelivery_.reset();
+    }
 }
 
 std::vector<float> MainComponent::buildWaveformPeaks(const drum::Channels& pcm, int bins) {
@@ -2144,99 +3881,288 @@ std::vector<float> MainComponent::buildWaveformPeaks(const drum::Channels& pcm, 
     return peaks;
 }
 
-void MainComponent::saveSessionDialog() {
+void MainComponent::saveSessionDialog(bool saveAs, std::function<void()> afterSave) {
+    auto writeNow = [this](const std::filesystem::path& path) -> bool {
+        try {
+            app::SessionFileState s;
+            s.mode = mode_;
+            s.bpmMilli = bpmMilli_;
+            s.bars = bars_;
+            s.rhythmSeed = rhythmSeed_;
+            s.kitSeed = kitSeed_;
+            s.rhythmRevision = rhythmRev_;
+            s.kitRevision = kitRev_;
+            s.catalogVersion = catalog_.version();
+            s.rhythmId = rhythmId_;
+            s.rhythmLocked = rhythmLocked_;
+            s.kitLocked = kitLocked_;
+            s.slotLocks = slotLocks_;
+            s.macros = macros_;
+            s.fidelity = fidelity_;
+            s.sensitivity = sensitivity_;
+            s.exportFormat = (exportFormat_ == io::WavFormat::Pcm24) ? "pcm24" : "float32";
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                s.sourcePath = sourcePath_;
+                s.targetPath = targetPath_;
+                s.sourceFirstFrame = sourceFirst_;
+                s.sourceEndFrame = sourceEnd_;
+                s.targetFirstFrame = targetFirst_;
+                s.targetEndFrame = targetEnd_;
+                if (sourceReader_) {
+                    s.sampleRate = sourceReader_->info().engineHz;
+                    s.sourceFingerprint = sourceReader_->info().contentFingerprint;
+                }
+                if (targetReader_) s.targetFingerprint = targetReader_->info().contentFingerprint;
+                for (int i = 0; i < app::kKitSlotCount; ++i) {
+                    s.kitCandidateIds[static_cast<std::size_t>(i)] =
+                        activeKit_.slots[static_cast<std::size_t>(i)].candidateId;
+                }
+            }
+            app::saveSessionJson(path, s);
+            lastSessionPath_ = path;
+            dirty_ = false;
+            setMessage(v1::Key::Saved, StatusBadge::Ready);
+            return true;
+        } catch (const std::exception& e) {
+            setMessage(v1::Key::SessionError, StatusBadge::Error, e.what(), core::ErrorCode::ExportIo);
+            return false;
+        }
+    };
+
+    if (!saveAs && !lastSessionPath_.empty()) {
+        if (writeNow(lastSessionPath_) && afterSave) afterSave();
+        return;
+    }
+
+    juce::Component::SafePointer<MainComponent> safe(this);
     fileChooser_ = std::make_unique<juce::FileChooser>(
-        textFor(v1::Key::SaveSession), juce::File{}, "*.json");
+        textFor(saveAs ? v1::Key::SaveSessionAs : v1::Key::SaveSession),
+        lastSessionPath_.empty() ? juce::File{} : fromFsPath(lastSessionPath_), "*.json");
     fileChooser_->launchAsync(
-        juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles |
+            juce::FileBrowserComponent::warnAboutOverwriting,
+        [safe, writeNow, afterSave](const juce::FileChooser& fc) {
+            if (!safe) return;
             const auto f = fc.getResult();
             if (f == juce::File{}) return;
-            try {
-                app::SessionFileState s;
-                s.mode = mode_;
-                s.bpmMilli = bpmMilli_;
-                s.bars = bars_;
-                s.rhythmSeed = rhythmSeed_;
-                s.kitSeed = kitSeed_;
-                s.rhythmRevision = rhythmRev_;
-                s.kitRevision = kitRev_;
-                s.catalogVersion = catalog_.version();
-                s.rhythmId = rhythmId_;
-                s.rhythmLocked = rhythmLocked_;
-                s.kitLocked = kitLocked_;
-                s.slotLocks = slotLocks_;
-                s.macros = macros_;
-                s.fidelity = fidelity_;
-                s.sensitivity = sensitivity_;
-                s.exportFormat = (exportFormat_ == io::WavFormat::Pcm24) ? "pcm24" : "float32";
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex_);
-                    s.sourcePath = sourcePath_;
-                    s.targetPath = targetPath_;
-                    s.sourceFirstFrame = sourceFirst_;
-                    s.sourceEndFrame = sourceEnd_;
-                    s.targetFirstFrame = targetFirst_;
-                    s.targetEndFrame = targetEnd_;
-                    if (sourceReader_) s.sourceFingerprint = sourceReader_->info().contentFingerprint;
-                    if (targetReader_) s.targetFingerprint = targetReader_->info().contentFingerprint;
-                    for (int i = 0; i < app::kKitSlotCount; ++i) {
-                        s.kitCandidateIds[static_cast<std::size_t>(i)] =
-                            activeKit_.slots[static_cast<std::size_t>(i)].candidateId;
-                    }
-                }
-                app::saveSessionJson(toFsPath(f), s);
-                setMessage(v1::Key::Saved, StatusBadge::Ready);
-            } catch (const std::exception& e) {
-                setMessage(v1::Key::SessionError, StatusBadge::Error, e.what(), core::ErrorCode::ExportIo);
-            }
+            if (writeNow(toFsPath(f)) && afterSave) afterSave();
         });
 }
 
 void MainComponent::openSessionDialog() {
+    juce::Component::SafePointer<MainComponent> safe(this);
     fileChooser_ = std::make_unique<juce::FileChooser>(
         textFor(v1::Key::OpenSession), juce::File{}, "*.json");
     fileChooser_->launchAsync(
         juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc) {
+        [safe](const juce::FileChooser& fc) {
+            if (!safe) return;
             const auto f = fc.getResult();
             if (!f.existsAsFile()) return;
-            try {
-                const auto s = app::loadSessionJson(toFsPath(f));
-                mode_ = s.mode;
-                bpmMilli_ = s.bpmMilli;
-                bars_ = s.bars;
-                rhythmSeed_ = s.rhythmSeed;
-                kitSeed_ = s.kitSeed;
-                rhythmRev_ = s.rhythmRevision;
-                kitRev_ = s.kitRevision;
-                rhythmId_ = s.rhythmId;
-                rhythmLocked_ = s.rhythmLocked;
-                kitLocked_ = s.kitLocked;
-                slotLocks_ = s.slotLocks;
-                macros_ = s.macros;
-                fidelity_ = s.fidelity;
-                sensitivity_ = s.sensitivity;
-                exportFormat_ = (s.exportFormat == "pcm24") ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
-                syncControlsFromState();
-                setMessage(v1::Key::Restoring, StatusBadge::Working);
-                refreshLanguage();
-                updateLayoutAndVisibility();
-                // Role-separated loaders: neither cancels the other! (START_HERE.md 5.1)
-                if (!s.targetPath.empty()) {
-                    requestLoadTarget(utf8ToFs(s.targetPath), s.targetFirstFrame, s.targetEndFrame, false);
-                }
-                if (!s.sourcePath.empty()) {
-                    requestLoadSource(utf8ToFs(s.sourcePath), s.sourceFirstFrame, s.sourceEndFrame, false);
-                }
-            } catch (const std::exception& e) {
-                setMessage(v1::Key::SessionError, StatusBadge::Error, e.what(), core::ErrorCode::InputInvalid);
-            }
+            safe->performSessionLoad(toFsPath(f));
         });
 }
 
+void MainComponent::performSessionLoad(const std::filesystem::path& path) {
+    // Load & validate into temporary state FIRST — never mix old Source with new Target (P0 §4.3)!
+    const auto catCopy = catalog_;
+    const bool catOk = catalogLoaded_;
+    const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
+    setMessage(v1::Key::Restoring, StatusBadge::Working);
+
+    juce::Component::SafePointer<MainComponent> safe(this);
+    inputWorker_->post([safe, path, catCopy, catOk, devHz] {
+        try {
+            const auto s = app::loadSessionJson(path);
+
+            // Validate referenced files exist before touching active session state!
+            std::optional<LoadedAudio> newSrc, newTgt;
+            std::shared_ptr<analysis::SourceIndex> newIdx;
+            std::shared_ptr<analysis::TargetAnalysis> newTa;
+            app::ActiveKit newKit;
+            std::shared_ptr<app::LoopRenderResult> newLoop;
+            std::shared_ptr<rendering::ResynthResult> newRs;
+            std::vector<float> newPeaks;
+            bool fingerprintMismatch = false;
+
+            if (!s.sourcePath.empty()) {
+                const auto sp = utf8ToFs(s.sourcePath);
+                if (!std::filesystem::exists(sp)) {
+                    throw core::EngineError(core::ErrorCode::NotFound, "Session source missing: " + s.sourcePath);
+                }
+                newSrc = loadAudioFile(sp, core::Role::Source, s.sourceFirstFrame, s.sourceEndFrame, nullptr);
+                if (!s.sourceFingerprint.empty() &&
+                    newSrc->reader->info().contentFingerprint != s.sourceFingerprint) {
+                    fingerprintMismatch = true;
+                }
+                newIdx = std::make_shared<analysis::SourceIndex>(
+                    analysis::scanSource(*newSrc->reader, {12, s.sensitivity}, nullptr));
+                std::vector<std::string> forced;
+                for (const auto& cid : s.kitCandidateIds) forced.push_back(cid);
+                newKit = app::buildActiveKit(*newSrc->reader, *newIdx, s.macros, s.kitSeed,
+                                             s.kitRevision, nullptr, false, s.slotLocks, forced, nullptr);
+            }
+            if (!s.targetPath.empty()) {
+                const auto tp = utf8ToFs(s.targetPath);
+                if (!std::filesystem::exists(tp)) {
+                    throw core::EngineError(core::ErrorCode::NotFound, "Session target missing: " + s.targetPath);
+                }
+                newTgt = loadAudioFile(tp, core::Role::Target, s.targetFirstFrame, s.targetEndFrame, nullptr);
+                if (!s.targetFingerprint.empty() &&
+                    newTgt->reader->info().contentFingerprint != s.targetFingerprint) {
+                    fingerprintMismatch = true;
+                }
+                newTa = std::make_shared<analysis::TargetAnalysis>(
+                    analysis::analyzeTarget(*newTgt->reader, nullptr));
+            }
+
+            if (s.mode == core::Mode::Drumulize && newSrc && newIdx && catOk) {
+                const auto* pat = catCopy.findById(s.rhythmId);
+                if (!pat) pat = &catCopy.selectDeterministic(s.rhythmSeed, s.rhythmRevision, s.bars);
+                newLoop = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
+                    newKit, *pat, catCopy.version(), s.bpmMilli, s.bars, s.rhythmSeed,
+                    s.rhythmRevision, s.kitRevision, s.macros, nullptr));
+                if (newLoop->ok) newPeaks = buildWaveformPeaks(newLoop->loopPcm);
+            } else if (s.mode == core::Mode::Resynth && newSrc && newIdx && newTa) {
+                const int fs = newSrc->reader->info().engineHz;
+                std::vector<rendering::SourceMaterial> pool;
+                for (const auto& c : newIdx->candidates) {
+                    const auto win = analysis::gatherWindow(
+                        *newSrc->reader, newIdx->probes[static_cast<std::size_t>(c.binIndex)], c.attack);
+                    auto parts = core::ref::split(win.pcm, fs);
+                    auto shot = std::make_shared<const rendering::PreparedShot>(
+                        rendering::prepareShot(c.id, newSrc->reader->info().contentFingerprint,
+                                               c.attack, win, parts, fs, s.macros, c.timbre));
+                    rendering::SourceMaterial sm;
+                    sm.candidateId = c.id;
+                    sm.sourceFingerprint = newSrc->reader->info().contentFingerprint;
+                    sm.impactFrame = win.base + win.hit;
+                    sm.localHit = win.hit;
+                    sm.attack = c.attack;
+                    sm.parts = std::move(parts);
+                    sm.timbre = c.timbre;
+                    sm.prepared = std::move(shot);
+                    pool.push_back(std::move(sm));
+                }
+                newRs = std::make_shared<rendering::ResynthResult>(
+                    rendering::renderResynth(*newTa, pool, fs, s.fidelity, s.macros, nullptr));
+                if (newRs->ok) newPeaks = buildWaveformPeaks(newRs->pcm);
+            }
+
+            std::shared_ptr<stable::DeviceStereoBuffer> devBuf;
+            if (s.mode == core::Mode::Drumulize && newLoop && newLoop->ok) {
+                devBuf = std::make_shared<stable::DeviceStereoBuffer>(
+                    stable::resampleStereoForDevice(newLoop->loopPcm, newLoop->sampleRate, devHz,
+                                                    device::LoopPlaybackEngine::kMaxLoopFrames));
+            } else if (s.mode == core::Mode::Resynth && newRs && newRs->ok && newSrc) {
+                devBuf = std::make_shared<stable::DeviceStereoBuffer>(
+                    stable::resampleStereoForDevice(newRs->pcm, newSrc->reader->info().engineHz, devHz,
+                                                    device::LoopPlaybackEngine::kMaxLoopFrames));
+            }
+
+            // Atomic commit on message thread!
+            juce::MessageManager::callAsync(
+                [safe, path, s, newSrc, newTgt, newIdx, newTa, newKit, newLoop, newRs, newPeaks,
+                 devBuf, fingerprintMismatch] {
+                    if (!safe || safe->shuttingDown_.load()) return;
+                    ++safe->sessionEpoch_;
+                    safe->mode_ = s.mode;
+                    safe->bpmMilli_ = s.bpmMilli;
+                    safe->bars_ = s.bars;
+                    safe->rhythmSeed_ = s.rhythmSeed;
+                    safe->kitSeed_ = s.kitSeed;
+                    safe->rhythmRev_ = s.rhythmRevision;
+                    safe->kitRev_ = s.kitRevision;
+                    safe->rhythmId_ = s.rhythmId;
+                    safe->rhythmLocked_ = s.rhythmLocked;
+                    safe->kitLocked_ = s.kitLocked;
+                    safe->slotLocks_ = s.slotLocks;
+                    safe->macros_ = s.macros;
+                    safe->fidelity_ = s.fidelity;
+                    safe->sensitivity_ = s.sensitivity;
+                    safe->exportFormat_ = (s.exportFormat == "pcm24") ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
+                    safe->lastSessionPath_ = path;
+                    safe->dirty_ = false;
+                    safe->undoStack_.clear();
+                    safe->redoStack_.clear();
+                    safe->recentResults_.clear();
+                    safe->abSlots_ = {};
+
+                    {
+                        std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                        safe->sourceReader_ = newSrc ? newSrc->reader : nullptr;
+                        safe->sourceIndex_ = newIdx;
+                        safe->sourcePath_ = newSrc ? s.sourcePath : "";
+                        safe->sourceDisplayName_ = newSrc ? newSrc->displayName : "";
+                        safe->sourceTotalFrames_ = newSrc ? newSrc->totalFrames : 0;
+                        safe->sourceFirst_ = newSrc ? newSrc->selectedFirstFrame : 0;
+                        safe->sourceEnd_ = newSrc ? newSrc->selectedEndFrame : -1;
+
+                        safe->targetReader_ = newTgt ? newTgt->reader : nullptr;
+                        safe->targetAnalysis_ = newTa;
+                        safe->targetPath_ = newTgt ? s.targetPath : "";
+                        safe->targetDisplayName_ = newTgt ? newTgt->displayName : "";
+                        safe->targetTotalFrames_ = newTgt ? newTgt->totalFrames : 0;
+                        safe->targetFirst_ = newTgt ? newTgt->selectedFirstFrame : 0;
+                        safe->targetEnd_ = newTgt ? newTgt->selectedEndFrame : -1;
+
+                        safe->activeKit_ = newKit;
+                        safe->lastLoop_ = newLoop;
+                        safe->lastResynth_ = newRs;
+                        safe->lastResynthHz_ = newSrc ? newSrc->reader->info().engineHz : 48000;
+                        safe->lastPeaks_ = newPeaks;
+                    }
+
+                    safe->committedToken_ = safe->currentToken();
+                    safe->syncControlsFromState();
+                    if (devBuf && !devBuf->left.empty()) {
+                        const auto ticket = ++safe->nextTicket_;
+                        stable::Delivery d{safe->committedToken_, safe->deviceEpoch_.load(), ticket};
+                        const bool ok = safe->player_.submitLoop(
+                            devBuf->left.data(), devBuf->right.data(), devBuf->left.size(),
+                            devBuf->deviceHz, ticket, false);
+                        if (!safe->handoff_.submitted(d, ok)) {
+                            safe->retryDelivery_ = ReadyDelivery{d, devBuf, false};
+                        }
+                        safe->waveformView_.setPeaks(newPeaks, s.mode == core::Mode::Resynth);
+                        safe->recordCurrentResultInHistory();
+                        safe->prepareDragCacheAsync();
+                    } else {
+                        safe->clearTransportForMissingModeInput();
+                    }
+                    safe->setMessage(fingerprintMismatch ? v1::Key::SessionChangedFile
+                                                         : v1::Key::SessionRestored,
+                                     fingerprintMismatch ? StatusBadge::Error : StatusBadge::Ready);
+                    safe->refreshLanguage();
+                    safe->updateLayoutAndVisibility();
+                });
+        } catch (const std::exception& e) {
+            const std::string err = e.what();
+            juce::MessageManager::callAsync([safe, err] {
+                if (!safe) return;
+                // Keep previous working session untouched!
+                safe->setMessage(v1::Key::SessionError, StatusBadge::Error, err,
+                                 core::ErrorCode::InputInvalid);
+            });
+        }
+    });
+}
+
 void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice* device) {
-    if (device) currentDeviceRate_ = static_cast<int>(device->getCurrentSampleRate());
+    if (!device) return;
+    const int newSr = static_cast<int>(device->getCurrentSampleRate());
+    if (newSr > 0 && newSr != currentDeviceRate_.load(std::memory_order_acquire)) {
+        currentDeviceRate_.store(newSr, std::memory_order_release);
+        deviceEpoch_.fetch_add(1, std::memory_order_acq_rel);
+        handoff_.resetForDeviceEpoch();
+        // Reschedule device-only resampling of committed PCM on message thread!
+        juce::Component::SafePointer<MainComponent> safe(this);
+        juce::MessageManager::callAsync([safe] {
+            if (!safe || safe->shuttingDown_.load()) return;
+            safe->rescheduleDeviceResample();
+        });
+    }
 }
 
 void MainComponent::audioDeviceStopped() {}
@@ -2246,81 +4172,176 @@ void MainComponent::audioDeviceIOCallbackWithContext(const float* const*, int,
                                                      int numOutputChannels, int numSamples,
                                                      const juce::AudioIODeviceCallbackContext&) {
     if (numOutputChannels <= 0 || numSamples <= 0 || !outputChannelData[0]) return;
+    if (numOutputChannels == 1) {
+        // Explicit stereo->mono downmix in stack chunks (never pass same pointer for L & R!).
+        float* mono = outputChannelData[0];
+        float tmpL[256];
+        float tmpR[256];
+        int done = 0;
+        while (done < numSamples) {
+            const int take = std::min(256, numSamples - done);
+            player_.processBlock(tmpL, tmpR, static_cast<std::size_t>(take));
+            for (int i = 0; i < take; ++i) {
+                mono[done + i] = 0.5f * (tmpL[i] + tmpR[i]);
+            }
+            done += take;
+        }
+        return;
+    }
     float* outL = outputChannelData[0];
-    float* outR = (numOutputChannels >= 2 && outputChannelData[1]) ? outputChannelData[1] : outL;
+    float* outR = outputChannelData[1] ? outputChannelData[1] : outputChannelData[0];
     player_.processBlock(outL, outR, static_cast<std::size_t>(numSamples));
     for (int ch = 2; ch < numOutputChannels; ++ch) {
         if (outputChannelData[ch]) std::fill_n(outputChannelData[ch], numSamples, 0.0f);
     }
 }
 
+stable::Drop MainComponent::computeDropTargetAt(int x, int y) const {
+    // Reject drops when a modal overlay is active!
+    if (overlayKind_ != OverlayKind::None) return stable::Drop::Reject;
+
+    const bool isResynth = (mode_ == core::Mode::Resynth);
+    // 1. Explicit input row / drop surface hits take highest priority.
+    if (sourceArea_.contains(x, y) && !targetArea_.contains(x, y)) return stable::Drop::Source;
+    if (targetArea_.contains(x, y) && !sourceArea_.contains(x, y)) {
+        return isResynth ? stable::Drop::Target : stable::Drop::Reject;
+    }
+    // 2. Result waveform drop (P0/P1 §5.2): Drumulize = whole waveform Source; Resynth = L/R split incl midpoint!
+    if (waveformView_.isVisible() && waveformView_.getBounds().contains(x, y)) {
+        const auto wb = waveformView_.getBounds();
+        return stable::bodyDrop(isResynth, x - wb.getX(), wb.getWidth());
+    }
+    return stable::Drop::Reject;
+}
+
+void MainComponent::updateDropHoverVisuals(stable::Drop target, bool overWave) {
+    sourceDrop_.setDragHover(!overWave && target == stable::Drop::Source);
+    sourceRow_.setDragHover(!overWave && target == stable::Drop::Source);
+    targetDrop_.setDragHover(!overWave && target == stable::Drop::Target);
+    targetRow_.setDragHover(!overWave && target == stable::Drop::Target);
+
+    if (overWave && target != stable::Drop::Reject) {
+        waveformView_.setExternalDropHover(
+            target, mode_ == core::Mode::Resynth,
+            textFor(v1::Key::DropSourceReplace), u8(sourceDisplayName_),
+            textFor(v1::Key::DropTargetReplace), u8(targetDisplayName_));
+    } else {
+        waveformView_.clearExternalDropHover();
+    }
+}
+
 bool MainComponent::isInterestedInFileDrag(const juce::StringArray& files) {
+    if (overlayKind_ != OverlayKind::None) return false;
     for (const auto& f : files) {
-        const auto ext = juce::File(f).getFileExtension().toLowerCase();
-        if (ext == ".wav" || ext == ".wave" || ext == ".mp3" || ext == ".flac" || ext == ".json") {
-            return true;
-        }
+        const juce::File jf(f);
+        // Ignore our own temporary drag WAV files!
+        if (stable::isPathInsideDir(toFsPath(jf), tempDragDir_)) return false;
+        if (jf.isDirectory()) return true;
+        const auto ext = jf.getFileExtension().toStdString();
+        if (stable::isSupportedAudioExtension(ext)) return true;
     }
     return false;
 }
 
 void MainComponent::fileDragMove(const juce::StringArray&, int x, int y) {
-    const auto drop = v1::route(mode_ == core::Mode::Resynth,
-                                sourceArea_.contains(x, y), targetArea_.contains(x, y));
-    sourceDrop_.setDragHover(drop == v1::Drop::Source);
-    sourceRow_.setDragHover(drop == v1::Drop::Source);
-    targetDrop_.setDragHover(drop == v1::Drop::Target);
-    targetRow_.setDragHover(drop == v1::Drop::Target);
+    const auto target = computeDropTargetAt(x, y);
+    const bool overWave = waveformView_.isVisible() && waveformView_.getBounds().contains(x, y);
+    updateDropHoverVisuals(target, overWave);
 }
 
 void MainComponent::fileDragExit(const juce::StringArray&) {
-    sourceDrop_.setDragHover(false);
-    sourceRow_.setDragHover(false);
-    targetDrop_.setDragHover(false);
-    targetRow_.setDragHover(false);
+    updateDropHoverVisuals(stable::Drop::Reject, false);
 }
 
 void MainComponent::filesDropped(const juce::StringArray& files, int x, int y) {
     fileDragExit(files);
-    if (files.size() != 1) {
-        setMessage(v1::Key::SingleOnly, StatusBadge::Error);
+    if (overlayKind_ != OverlayKind::None) return;
+
+    const auto drop = computeDropTargetAt(x, y);
+    if (drop == stable::Drop::Reject) {
+        setMessage(v1::Key::WrongDrop, StatusBadge::Error);
         return;
     }
-    const juce::File f(files[0]);
-    const auto ext = f.getFileExtension().toLowerCase();
-    if (ext == ".json") {
-        if (mode_ == core::Mode::Drumulize) {
-            try {
-                catalog_.addUserPatternFromFile(toFsPath(f));
-                catalogLoaded_ = true;
-                setMessage(v1::Key::Imported, StatusBadge::Ready);
-                applyVariationUi(currentActionState());
-            } catch (const std::exception& e) {
-                setMessage(v1::Key::CatalogInvalid, StatusBadge::Error, e.what(),
-                           core::ErrorCode::CatalogInvalid);
-            }
-        } else {
-            setMessage(v1::Key::WrongDrop, StatusBadge::Error);
+    const core::Role role = (drop == stable::Drop::Target) ? core::Role::Target : core::Role::Source;
+
+    // Collect supported audio files, ignore self-drag temp files & JSON!
+    std::vector<std::filesystem::path> audioFiles;
+    std::filesystem::path droppedDir;
+    bool rejectedJson = false;
+    for (const auto& s : files) {
+        const juce::File jf(s);
+        const auto fp = toFsPath(jf);
+        if (stable::isPathInsideDir(fp, tempDragDir_)) continue;
+        if (jf.isDirectory()) {
+            droppedDir = fp;
+            audioFiles = scanFolderAudio(fp, false);
+            break;
         }
+        const auto ext = jf.getFileExtension().toLowerCase().toStdString();
+        if (ext == ".json") { rejectedJson = true; continue; }
+        if (stable::isSupportedAudioExtension(ext)) audioFiles.push_back(fp);
+    }
+
+    if (rejectedJson && audioFiles.empty()) {
+        setMessage(v1::Key::UnsupportedFormat, StatusBadge::Error);
         return;
     }
-    // Exact geometry routing via shared cached rectangles (START_HERE.md 5.1)!
-    const auto drop = v1::route(mode_ == core::Mode::Resynth,
-                                sourceArea_.contains(x, y), targetArea_.contains(x, y));
-    switch (drop) {
-    case v1::Drop::Source: requestLoadSource(toFsPath(f)); break;
-    case v1::Drop::Target: requestLoadTarget(toFsPath(f)); break;
-    case v1::Drop::Reject: setMessage(v1::Key::WrongDrop, StatusBadge::Error); break;
+    if (audioFiles.empty()) {
+        setMessage(v1::Key::FolderEmpty, StatusBadge::Error);
+        return;
     }
+
+    // Folder or multi-file drop opens explicit FolderPicker (never auto-replaces or batch-analyzes!).
+    if (!droppedDir.empty() || audioFiles.size() > 1) {
+        showFolderPicker(audioFiles, role, droppedDir);
+        return;
+    }
+
+    if (role == core::Role::Source) requestLoadSource(audioFiles[0]);
+    else requestLoadTarget(audioFiles[0]);
 }
 
 void MainComponent::timerCallback() {
     player_.reclaim();
+    flushRetrySubmission();
 
-    // V16: only update time/playhead when state actually changes (zero idle full-window repaints!)
+    // Check delayed throttled preview render during active slider drag
+    if (gestureActive_ && previewPending_) {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastPreviewTime_).count() >= 75) {
+            lastPreviewTime_ = now;
+            previewPending_ = false;
+            requestRender(true, false, gestureParam_);
+        }
+    }
+
+    // Acknowledge actual audible revision published by audio callback!
+    const auto activeRev = player_.activeRevision();
+    const auto epoch = deviceEpoch_.load(std::memory_order_acquire);
+    handoff_.acknowledge(epoch, activeRev);
+
+    // Update live elapsed status text while busy
+    if (isBusy()) updateBusyStatusText();
+
+    // Boundary wait countdown + Apply now button visibility
+    const bool bWait = player_.hasPendingBoundarySwap();
+    if (bWait) {
+        const int sr = std::max(1, currentDeviceRate_.load(std::memory_order_acquire));
+        const double remSec = static_cast<double>(player_.remainingBoundaryFrames()) / sr;
+        const auto badgeTxt = textFor(v1::Key::WaitingLoopEnd).replace("{s}", juce::String(remSec, 1));
+        waveformView_.setPendingBadge(badgeTxt);
+        if (!applyNowBtn_.isVisible()) { applyNowBtn_.setVisible(true); resized(); }
+    } else if (lastTimerBoundaryWait_) {
+        waveformView_.setPendingBadge({});
+        applyNowBtn_.setVisible(false);
+        resized();
+    }
+    lastTimerBoundaryWait_ = bWait;
+
+    // Only update time/playhead when state actually changes (zero idle repaints!)
     const std::size_t cur = player_.playheadFrame();
     std::size_t tot = player_.totalFrames();
-    int dispRate = std::max(1, currentDeviceRate_);
+    int dispRate = std::max(1, currentDeviceRate_.load(std::memory_order_acquire));
     if (tot == 0 && hasReadyResult()) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         if (mode_ == core::Mode::Drumulize && lastLoop_ && lastLoop_->ok) {
@@ -2349,7 +4370,7 @@ void MainComponent::timerCallback() {
         playBtn_.setButtonText(textFor(playing ? v1::Key::Pause : v1::Key::Play));
     }
 
-    // Real-window self-capture mode (strictly for automated QA screenshot verification)
+    // Real-window self-capture mode (QA screenshot verification)
     if (captureScheduled_ && !isBusy()) {
         if (--captureCountdown_ <= 0) {
             captureScheduled_ = false;
@@ -2368,29 +4389,83 @@ void MainComponent::timerCallback() {
 }
 
 bool MainComponent::keyPressed(const juce::KeyPress& key, juce::Component* orig) {
-    // Esc closes overlay or Details drawer and restores focus (START_HERE.md 2.3)
-    if (key == juce::KeyPress::escapeKey) {
-        if (overlayKind_ != OverlayKind::None) { closeOverlay(); return true; }
-        if (detailsOpen_) {
-            detailsOpen_ = false;
-            updateLayoutAndVisibility();
-            if (detailsOpener_) detailsOpener_->grabKeyboardFocus();
+    // 1. Live shortcut rebinding inside F1 modal
+    if (overlayKind_ == OverlayKind::Shortcuts && rebindingCmd_) {
+        if (key == juce::KeyPress::escapeKey) {
+            rebindingCmd_.reset();
+            rebuildShortcutsList();
             return true;
         }
-        return false;
+        const auto kStr = keyPressToString(key);
+        if (kStr.empty()) return false;
+        const auto targetCmd = *rebindingCmd_;
+        if (auto conflict = shortcuts_.findConflict(targetCmd, kStr)) {
+            juce::PopupMenu m;
+            m.setLookAndFeel(&look_);
+            m.addItem(1, textFor(v1::Key::ShortcutConflict)
+                             .replace("{a}", commandLabel(targetCmd))
+                             .replace("{b}", commandLabel(*conflict)),
+                      false);
+            m.addSeparator();
+            m.addItem(2, textFor(v1::Key::ShortcutSwap));
+            m.addItem(3, textFor(v1::Key::ShortcutUnbind));
+            m.addItem(4, textFor(v1::Key::Cancel));
+            juce::Component::SafePointer<MainComponent> safe(this);
+            m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&shortcutsViewport_),
+                            [safe, targetCmd, kStr](int res) {
+                                if (!safe) return;
+                                if (res == 2 || res == 3) {
+                                    safe->shortcuts_.rebind(targetCmd, kStr, res == 2);
+                                    safe->savePreferences();
+                                }
+                                safe->rebindingCmd_.reset();
+                                safe->rebuildShortcutsList();
+                            });
+            return true;
+        }
+        shortcuts_.rebind(targetCmd, kStr, false);
+        rebindingCmd_.reset();
+        savePreferences();
+        rebuildShortcutsList();
+        return true;
     }
 
-    // Yield Space / Ctrl+Z to TextEditor while typing (START_HERE.md 5.3)
+    // 2. Escape hierarchy always active (unless handled by IME/TextEditor below)
+    if (key == juce::KeyPress::escapeKey) {
+        return handleEscapeHierarchy();
+    }
+
+    // 3. Yield ALL typing/editing keys to TextEditor (including JUCE Slider internal editors!)
     if (dynamic_cast<juce::TextEditor*>(orig) != nullptr) return false;
+    if (auto* focused = juce::Component::getCurrentlyFocusedComponent()) {
+        if (dynamic_cast<juce::TextEditor*>(focused) != nullptr) return false;
+    }
 
-    if (key == juce::KeyPress::spaceKey) {
-        togglePlayPause();
+    // 4. While a modal overlay is open, block workspace shortcuts (allow Tab/Shift+Tab inside modal!)
+    if (overlayKind_ != OverlayKind::None) return false;
+
+    // 5. Match Ctrl+Y alias for Redo
+    if ((key.getModifiers().isCtrlDown() || key.getModifiers().isCommandDown()) &&
+        !key.getModifiers().isAltDown() && (key.getKeyCode() == 'Y' || key.getKeyCode() == 'y')) {
+        executeCommand(stable::CommandId::Redo);
         return true;
     }
-    if (key.getModifiers().isCommandDown() && key.getKeyCode() == 'Z') {
-        if (key.getModifiers().isShiftDown()) performRedo();
-        else performUndo();
-        return true;
+
+    // 6. Distinguish Space on focused Button (let Button handle it) vs workspace Play/Pause!
+    if (key == juce::KeyPress::spaceKey && !key.getModifiers().isAnyModifierKeyDown()) {
+        if (dynamic_cast<juce::Button*>(orig) != nullptr ||
+            dynamic_cast<KitPad*>(orig) != nullptr ||
+            dynamic_cast<DropSurface*>(orig) != nullptr) {
+            return false;
+        }
+    }
+
+    const auto kStr = keyPressToString(key);
+    if (auto cmd = shortcuts_.match(kStr)) {
+        if (isToggleOrActionCommand(*cmd) && canExecuteCommand(*cmd)) {
+            executeCommand(*cmd);
+            return true;
+        }
     }
     return false;
 }
