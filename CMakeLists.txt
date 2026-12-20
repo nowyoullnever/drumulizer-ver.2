@@ -59,7 +59,7 @@ target_link_libraries(d2_session PUBLIC d2_rendering)
 d2_configure_target(d2_session)
 
 # native/application: shared DRUMULIZE loop, ActiveKit, session JSON, bundle export
-add_library(d2_app STATIC native/application/app_service.cpp)
+add_library(d2_app STATIC native/application/app_service.cpp native/application/preparation.cpp)
 target_include_directories(d2_app PUBLIC native/application)
 target_link_libraries(d2_app PUBLIC d2_session d2_rhythm)
 d2_configure_target(d2_app)
@@ -109,6 +109,11 @@ target_link_libraries(stability_tests PRIVATE d2_app d2_device)
 d2_configure_target(stability_tests)
 add_test(NAME v2_stability_tests COMMAND stability_tests)
 
+add_executable(sound_p0_tests native/tests/sound_p0_tests.cpp)
+target_link_libraries(sound_p0_tests PRIVATE d2_app)
+d2_configure_target(sound_p0_tests)
+add_test(NAME v2_sound_p0 COMMAND sound_p0_tests)
+
 # Optional JUCE 8 Standalone Windows GUI Application (Drumulizer.exe)
 set(DRUMULIZER_JUCE_DIR "" CACHE PATH "Path to local JUCE 8 source checkout")
 if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
@@ -125,6 +130,11 @@ if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")
     NAMESPACE DrumAssets
     SOURCES design/fonts/DenkiChip.otf)
   target_compile_features(DrumAssets PRIVATE cxx_std_20)
+
+  option(DRUMULIZER_SOUND_P0_GUI_PROBE "Enable the opt-in SOUND-P0 slider latency measurement" OFF)
+  if(DRUMULIZER_SOUND_P0_GUI_PROBE)
+    set_source_files_properties(native/ui/Main.cpp PROPERTIES COMPILE_DEFINITIONS "D2_SOUND_P0_GUI_PROBE=1")
+  endif()
 
   target_sources(Drumulizer PRIVATE
     native/ui/Main.cpp

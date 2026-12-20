@@ -4,6 +4,7 @@
 #include "rendering.hpp"
 
 #include <list>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +17,8 @@ namespace d2::session {
 struct CachedComponent {
     std::vector<drum::Parts> parts;
     int hitFrame = 0;
+    core::Frame base = 0;
+    int head = 0, tail = 0, windowFrames = 0;
     std::size_t approxBytes = 0;
 };
 
@@ -30,17 +33,33 @@ public:
              const core::CancelToken* cancel = nullptr);
     void clear() noexcept;
 
-    std::size_t entryCount() const noexcept { return map_.size(); }
-    std::size_t currentBytes() const noexcept { return usedBytes_; }
-    std::uint64_t hits() const noexcept { return hits_; }
-    std::uint64_t misses() const noexcept { return misses_; }
-    std::uint64_t evictions() const noexcept { return evictions_; }
+    std::size_t entryCount() const noexcept {
+        std::lock_guard lock(mutex_);
+        return map_.size();
+    }
+    std::size_t currentBytes() const noexcept {
+        std::lock_guard lock(mutex_);
+        return usedBytes_;
+    }
+    std::uint64_t hits() const noexcept {
+        std::lock_guard lock(mutex_);
+        return hits_;
+    }
+    std::uint64_t misses() const noexcept {
+        std::lock_guard lock(mutex_);
+        return misses_;
+    }
+    std::uint64_t evictions() const noexcept {
+        std::lock_guard lock(mutex_);
+        return evictions_;
+    }
 
 private:
-    struct Node {
-        std::string keyStr;
-        std::shared_ptr<const CachedComponent> value;
-        std::size_t bytes = 0;
+  mutable std::mutex mutex_;
+  struct Node {
+      std::string keyStr;
+      std::shared_ptr<const CachedComponent> value;
+      std::size_t bytes = 0;
     };
 
     std::size_t maxBytes_;

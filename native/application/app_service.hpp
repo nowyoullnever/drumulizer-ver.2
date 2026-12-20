@@ -1,6 +1,6 @@
 #pragma once
 
-#include "analysis.hpp"
+#include "preparation.hpp"
 #include "core.hpp"
 #include "rendering.hpp"
 #include "rhythm.hpp"
@@ -41,20 +41,20 @@ struct ActiveKit {
 std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSettings& macros);
 
 // Build initial deterministic 4-role ActiveKit from SourceIndex + cached/fresh STN parts.
-ActiveKit buildActiveKit(const io::SourceReader& reader, const analysis::SourceIndex& idx,
-                         const rendering::MacroSettings& macros, std::uint64_t kitSeed,
-                         std::uint64_t kitRevision, const ActiveKit* previous = nullptr,
-                         bool kitLocked = false,
-                         const std::array<bool, kKitSlotCount>& slotLocks = {},
-                         const std::vector<std::string>& forcedCandidateIds = {},
-                         core::CancelToken* cancel = nullptr);
+ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                         std::uint64_t kitRevision, const ActiveKit *previous = nullptr,
+                         bool kitLocked = false, const std::array<bool, kKitSlotCount> &slotLocks = {},
+                         const std::vector<std::string> &forcedCandidateIds = {},
+                         core::CancelToken *cancel = nullptr, PreparationService *service = nullptr);
 
 // Replace a single unlocked slot with another valid candidate (RND-04).
 // Returns false with reason if locked or no alternative exists.
-bool replaceSingleKitSlot(const io::SourceReader& reader, const analysis::SourceIndex& idx,
-                          const rendering::MacroSettings& macros, std::uint64_t kitSeed,
-                          std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit& kit,
-                          core::ErrorCode& outCode, std::string& outReason);
+bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                          const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                          std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
+                          core::ErrorCode &outCode, std::string &outReason,
+                          PreparationService *service = nullptr, core::CancelToken *cancel = nullptr);
 
 struct LoopRenderTimings {
     double loadMs = 0.0;

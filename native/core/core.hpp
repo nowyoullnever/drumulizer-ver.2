@@ -13,7 +13,7 @@
 namespace d2::core {
 
 inline constexpr int kSchemaVersion = 1;
-inline constexpr std::string_view kEngineRevision = "d2-engine-0.1.0";
+inline constexpr std::string_view kEngineRevision = "d2-engine-sound-p0";
 inline constexpr std::string_view kAnalysisVersion = "stn-ref-v1";
 inline constexpr std::string_view kResamplerVersion = "sinc-kaiser-v1";
 inline constexpr std::string_view kRenderVersion = "abcd-material-v1";

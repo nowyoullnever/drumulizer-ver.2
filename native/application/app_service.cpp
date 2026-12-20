@@ -54,18 +54,6 @@ double roleScore(rhythm::SlotRole role, const analysis::CandidateEntry& c) noexc
     return 1.0;
 }
 
-std::shared_ptr<const rendering::PreparedShot> makeShotForCandidate(
-    const io::SourceReader& reader, const analysis::SourceIndex& idx,
-    const analysis::CandidateEntry& c, const rendering::MacroSettings& macros) {
-    const auto& inf = reader.info();
-    const auto win =
-        analysis::gatherWindow(reader, idx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-    const auto parts = core::ref::split(win.pcm, inf.engineHz);
-    auto shot = rendering::prepareShot(c.id, inf.contentFingerprint, c.attack, win, parts,
-                                       inf.engineHz, macros, c.timbre);
-    return std::make_shared<const rendering::PreparedShot>(std::move(shot));
-}
-
 // Simple strict JSON helpers for session persistence.
 struct SJson {
     enum Type { Null, Bool, Number, String, Array, Object };
@@ -247,12 +235,14 @@ std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSe
     return core::Sha256::hashString(os.str());
 }
 
-ActiveKit buildActiveKit(const io::SourceReader& reader, const analysis::SourceIndex& idx,
-                         const rendering::MacroSettings& macros, std::uint64_t kitSeed,
-                         std::uint64_t kitRevision, const ActiveKit* previous, bool kitLocked,
-                         const std::array<bool, kKitSlotCount>& slotLocks,
-                         const std::vector<std::string>& forcedCandidateIds,
-                         core::CancelToken* cancel) {
+ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                         std::uint64_t kitRevision, const ActiveKit *previous, bool kitLocked,
+                         const std::array<bool, kKitSlotCount> &slotLocks,
+                         const std::vector<std::string> &forcedCandidateIds, core::CancelToken *cancel,
+                         PreparationService *service) {
+    PreparationService local;
+    auto &preparation = service ? *service : local;
     ActiveKit kit;
     kit.sourceFingerprint = reader.info().contentFingerprint;
     kit.sampleRate = reader.info().engineHz;
@@ -288,14 +278,7 @@ ActiveKit buildActiveKit(const io::SourceReader& reader, const analysis::SourceI
         if (!keepId.empty() && idToIdx.contains(keepId)) {
             const auto& c = idx.candidates[idToIdx[keepId]];
             slot.candidateId = c.id;
-            if (previous && previous->slots[static_cast<std::size_t>(s)].shot &&
-                previous->slots[static_cast<std::size_t>(s)].candidateId == keepId &&
-                previous->slots[static_cast<std::size_t>(s)].shot->settingsHash == macros.hash() &&
-                previous->slots[static_cast<std::size_t>(s)].shot->sampleRate == kit.sampleRate) {
-                slot.shot = previous->slots[static_cast<std::size_t>(s)].shot;
-            } else {
-                slot.shot = makeShotForCandidate(reader, idx, c, macros);
-            }
+            slot.shot = preparation.prepare(reader, idx, c, macros, cancel);
             slot.filled = (slot.shot && slot.shot->peak > 1e-8);
             usedIds.insert(c.id);
             continue;
@@ -343,7 +326,7 @@ ActiveKit buildActiveKit(const io::SourceReader& reader, const analysis::SourceI
 
         const auto& c = idx.candidates[chosen];
         slot.candidateId = c.id;
-        slot.shot = makeShotForCandidate(reader, idx, c, macros);
+        slot.shot = preparation.prepare(reader, idx, c, macros, cancel);
         slot.filled = (slot.shot && slot.shot->peak > 1e-8);
         usedIds.insert(c.id);
     }
@@ -357,10 +340,13 @@ ActiveKit buildActiveKit(const io::SourceReader& reader, const analysis::SourceI
     return kit;
 }
 
-bool replaceSingleKitSlot(const io::SourceReader& reader, const analysis::SourceIndex& idx,
-                          const rendering::MacroSettings& macros, std::uint64_t kitSeed,
-                          std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit& kit,
-                          core::ErrorCode& outCode, std::string& outReason) {
+bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                          const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                          std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
+                          core::ErrorCode &outCode, std::string &outReason, PreparationService *service,
+                          core::CancelToken *cancel) {
+    PreparationService local;
+    auto &preparation = service ? *service : local;
     const int sIdx = static_cast<int>(role);
     auto& slot = kit.slots[static_cast<std::size_t>(sIdx)];
     if (slot.locked) {
@@ -387,8 +373,8 @@ bool replaceSingleKitSlot(const io::SourceReader& reader, const analysis::Source
     });
     const std::uint64_t h = splitmix64(kitSeed ^ splitmix64(kitRevision * 53ULL + static_cast<std::uint64_t>(sIdx) * 97ULL));
     const auto& chosen = idx.candidates[alts[static_cast<std::size_t>(h % alts.size())]];
+    slot.shot = preparation.prepare(reader, idx, chosen, macros, cancel);
     slot.candidateId = chosen.id;
-    slot.shot = makeShotForCandidate(reader, idx, chosen, macros);
     slot.filled = (slot.shot && slot.shot->peak > 1e-8);
     int filled = 0;
     for (const auto& s : kit.slots) if (s.filled) ++filled;
@@ -535,16 +521,25 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
     }
     js << "],\n";
     js << "  \"macros\": {\n";
-    js << "    \"identity\": " << core::json::number(st.macros.identity) << ",\n";
-    js << "    \"punch\": " << core::json::number(st.macros.punch) << ",\n";
-    js << "    \"decay\": " << core::json::number(st.macros.decay) << ",\n";
-    js << "    \"character\": " << core::json::number(st.macros.character) << ",\n";
-    js << "    \"dirt\": " << core::json::number(st.macros.dirt) << ",\n";
-    js << "    \"materialX\": " << core::json::number(st.macros.materialX) << ",\n";
-    js << "    \"materialY\": " << core::json::number(st.macros.materialY) << "\n";
+    js << "    \"identity\": "
+       << core::json::number(st.macros.identity, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "    \"punch\": "
+       << core::json::number(st.macros.punch, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "    \"decay\": "
+       << core::json::number(st.macros.decay, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "    \"character\": "
+       << core::json::number(st.macros.character, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "    \"dirt\": "
+       << core::json::number(st.macros.dirt, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "    \"materialX\": "
+       << core::json::number(st.macros.materialX, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "    \"materialY\": "
+       << core::json::number(st.macros.materialY, std::numeric_limits<double>::max_digits10) << "\n";
     js << "  },\n";
-    js << "  \"fidelity\": " << core::json::number(st.fidelity) << ",\n";
-    js << "  \"sensitivity\": " << core::json::number(st.sensitivity) << ",\n";
+    js << "  \"fidelity\": "
+       << core::json::number(st.fidelity, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "  \"sensitivity\": "
+       << core::json::number(st.sensitivity, std::numeric_limits<double>::max_digits10) << ",\n";
     js << "  \"lastExportDir\": " << core::json::quote(st.lastExportDir) << ",\n";
     js << "  \"exportFormat\": " << core::json::quote(st.exportFormat) << "\n";
     js << "}\n";

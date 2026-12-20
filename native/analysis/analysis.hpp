@@ -46,6 +46,7 @@ struct SourceIndex {
     bool silent = false;
     double scanMs = 0.0;
     double shortlistMs = 0.0;
+    core::Frame decodedOrigin = 0;
 };
 
 struct IndexOptions {
@@ -97,9 +98,15 @@ struct TargetEvent {
     std::array<bool, 4> bandDecayMeasured{}; // false if observation window ended before reaching 1% power
     std::vector<std::array<double, 4>> bandEnvNorm; // 5ms-hop normalized per-band amplitude envelope (RES-03)
     double envHopMs = 5.0;
+    double observedMs = 0.0;
+    std::vector<std::array<double, 4>> bandPower;
     double totalEnergy = 0.0;
     double attackRatio = 0.0; // early vs tail energy
 };
+
+// Each row is centered on onset + n * hop. Samples outside the observation are zero padded.
+TargetEvent measureEvent(const drum::Channels &pcm, int fs, int onset, int length);
+TargetEvent limitObservation(const TargetEvent &event, double durationMs);
 
 struct TargetFrameBand {
     core::Frame startFrame = 0;

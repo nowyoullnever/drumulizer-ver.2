@@ -14,6 +14,7 @@ std::size_t estimateBytes(const CachedComponent& comp) noexcept {
 } // namespace
 
 std::shared_ptr<const CachedComponent> ComponentCache::get(const core::CacheKey& key) {
+    std::lock_guard lock(mutex_);
     const std::string keyStr = key.toString();
     auto it = map_.find(keyStr);
     if (it == map_.end()) {
@@ -30,6 +31,7 @@ bool ComponentCache::put(const core::CacheKey& key, std::shared_ptr<const Cached
     if (!value) return false;
     if (cancel && cancel->isCancelled()) return false;
 
+    std::lock_guard lock(mutex_);
     const std::string keyStr = key.toString();
     const std::size_t bytes =
         (value->approxBytes > 0) ? value->approxBytes : estimateBytes(*value);
@@ -57,6 +59,7 @@ bool ComponentCache::put(const core::CacheKey& key, std::shared_ptr<const Cached
 }
 
 void ComponentCache::clear() noexcept {
+    std::lock_guard lock(mutex_);
     lru_.clear();
     map_.clear();
     usedBytes_ = 0;

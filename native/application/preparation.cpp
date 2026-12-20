@@ -1,0 +1,191 @@
+#include "preparation.hpp"
+#include <bit>
+
+namespace d2::app {
+namespace {
+void checkpoint(core::CancelToken* cancel) {
+    if (cancel)
+        cancel->throwIfCancelled();
+}
+std::string inputKey(const io::SourceInfo& i, std::string id) {
+    core::CacheKey k;
+    k.contentFingerprint = i.contentFingerprint;
+    k.role = i.role;
+    k.firstFrame = i.decodedOrigin + i.firstSourceFrame;
+    k.endFrame = i.decodedOrigin + i.endSourceFrame;
+    k.sourceHz = i.sourceHz;
+    k.engineHz = i.engineHz;
+    k.channels = i.channels;
+    k.candidateId = std::move(id);
+    return k.toString() + "/" + std::to_string(std::bit_cast<uint64_t>(i.commonAttenuation));
+}
+class CountReader final : public io::SourceReader {
+public:
+    CountReader(const io::SourceReader& r, std::atomic<size_t>& calls, std::atomic<size_t>& frames)
+        : reader(r), calls_(calls), frames_(frames) {}
+    const io::SourceInfo& info() const noexcept override { return reader.info(); }
+    core::Frame read(core::Frame p, core::Frame n, drum::Channels& dest, int off) const override {
+        ++calls_;
+        auto got = reader.read(p, n, dest, off);
+        frames_ += got;
+        return got;
+    }
+
+private:
+    const io::SourceReader& reader;
+    std::atomic<size_t>& calls_;
+    std::atomic<size_t>& frames_;
+};
+}
+PreparationService::Value* PreparationService::find(const std::string& key) {
+    auto it = index_.find(key);
+    if (it == index_.end())
+        return nullptr;
+    entries_.splice(entries_.begin(), entries_, it->second);
+    return &it->second->value;
+}
+void PreparationService::insert(std::string key, Value value, size_t bytes) {
+    bytes += sizeof(Entry) + key.capacity() * 2;
+    if (bytes > budget_)
+        return;
+    while (stats.bytes > budget_ - bytes) {
+        auto& old = entries_.back();
+        if (std::holds_alternative<Shot>(old.value)) {
+            ++stats.shotEvictions;
+            stats.shotBytes -= old.bytes;
+        } else {
+            ++stats.componentEvictions;
+            stats.componentBytes -= old.bytes;
+        }
+        index_.erase(old.key);
+        stats.bytes -= old.bytes;
+        entries_.pop_back();
+        ++stats.evictions;
+    }
+    entries_.push_front({std::move(key), std::move(value), bytes});
+    index_[entries_.front().key] = entries_.begin();
+    (std::holds_alternative<Shot>(entries_.front().value) ? stats.shotBytes : stats.componentBytes) +=
+        bytes;
+    stats.bytes += bytes;
+}
+PreparationService::Shot PreparationService::prepare(const io::SourceReader& reader,
+                                                     const analysis::SourceIndex& idx,
+                                                     const analysis::CandidateEntry& c,
+                                                     const rendering::MacroSettings& m,
+                                                     core::CancelToken* cancel, int length) {
+    std::lock_guard owner(lane_);
+    checkpoint(cancel);
+    const auto& i = reader.info();
+    if (idx.decodedOrigin != i.decodedOrigin || idx.contentFingerprint != i.contentFingerprint ||
+        idx.firstSourceFrame != i.firstSourceFrame || idx.endSourceFrame != i.endSourceFrame ||
+        idx.engineHz != i.engineHz || idx.channels != i.channels || idx.sourceHz != i.sourceHz ||
+        i.role != core::Role::Source)
+        throw core::EngineError(core::ErrorCode::SourceChanged, "Candidate index differs from SOURCE");
+    const auto key = inputKey(i, c.id);
+    auto renderKey = key + "/render2/measure1/" + std::to_string(length);
+    for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY})
+        renderKey += "/" + std::to_string(std::bit_cast<uint64_t>(x));
+    if (auto hit = find(renderKey)) {
+        ++stats.shotHits;
+        return std::get<Shot>(*hit);
+    }
+    ++stats.shotMisses;
+    Component component;
+    analysis::CandidateWindow w;
+    size_t componentBytes = 0;
+    if (auto hit = find(key)) {
+        ++stats.componentHits;
+        component = std::get<Component>(*hit);
+    } else {
+        ++stats.componentMisses;
+        CountReader counted(reader, stats.reads, stats.frames);
+        w = analysis::gatherWindow(counted, idx.probes.at(c.binIndex), c.attack);
+        checkpoint(cancel);
+        auto v = std::make_shared<session::CachedComponent>();
+        v->base = w.base;
+        v->hitFrame = w.hit;
+        v->head = w.zeroPadHeadFrames;
+        v->tail = w.zeroPadTailFrames;
+        v->windowFrames = static_cast<int>(w.pcm.front().size());
+        ++stats.splits;
+        v->parts = core::ref::split(w.pcm, i.engineHz);
+        checkpoint(cancel);
+        componentBytes = sizeof(*v) + v->parts.capacity() * sizeof(drum::Parts);
+        for (auto& p : v->parts)
+            componentBytes += sizeof(double) * (p.s.capacity() + p.t.capacity() + p.n.capacity());
+        component = std::move(v);
+    }
+    w.base = component->base;
+    w.hit = component->hitFrame;
+    w.zeroPadHeadFrames = component->head;
+    w.zeroPadTailFrames = component->tail;
+    ++stats.renders;
+    auto shot = std::make_shared<const rendering::PreparedShot>(
+        rendering::prepareShot(c.id, i.contentFingerprint, c.attack, w, component->parts, i.engineHz, m,
+                               c.timbre, length, &stats.measurements));
+
+    size_t bytes = sizeof(*shot) + shot->pcm.capacity() * sizeof(drum::Signal);
+    bytes +=
+        (shot->renderedFeatures.bandEnvNorm.capacity() + shot->renderedFeatures.bandPower.capacity()) *
+        sizeof(std::array<double, 4>);
+    bytes += shot->candidateId.capacity() + shot->sourceFingerprint.capacity() +
+             shot->settingsHash.capacity();
+    for (auto& ch : shot->pcm)
+        bytes += ch.capacity() * sizeof(double);
+    checkpoint(cancel);
+    if (componentBytes)
+        insert(key, component, componentBytes);
+    insert(renderKey, shot, bytes);
+    return shot;
+}
+PreparationService::Index PreparationService::scan(const io::SourceReader& reader,
+                                                   const analysis::IndexOptions& opts,
+                                                   core::CancelToken* cancel) {
+    std::lock_guard owner(lane_);
+    checkpoint(cancel);
+    const auto key = inputKey(reader.info(), "index") + "/" + std::to_string(opts.regions) + "/" +
+                     std::to_string(std::bit_cast<uint64_t>(opts.sensitivity));
+    if (key == sourceIndexKey_ && sourceIndex_) {
+        ++stats.indexHits;
+        return sourceIndex_;
+    }
+    ++stats.indexCalls;
+    CountReader counted(reader, stats.sourceIndexReads, stats.sourceIndexFrames);
+    auto result =
+        std::make_shared<const analysis::SourceIndex>(analysis::scanSource(counted, opts, cancel));
+    checkpoint(cancel);
+    sourceIndexKey_ = key;
+    return sourceIndex_ = std::move(result);
+}
+PreparationService::Target PreparationService::target(const io::SourceReader& reader,
+                                                      core::CancelToken* cancel) {
+    std::lock_guard owner(lane_);
+    checkpoint(cancel);
+    const auto key = inputKey(reader.info(), "target-measure1");
+    if (key == targetKey_ && target_) {
+        ++stats.targetHits;
+        return target_;
+    }
+    ++stats.targets;
+    CountReader counted(reader, stats.targetReads, stats.targetFrames);
+    auto result =
+        std::make_shared<const analysis::TargetAnalysis>(analysis::analyzeTarget(counted, cancel));
+    checkpoint(cancel);
+    targetKey_ = key;
+    return target_ = std::move(result);
+}
+rendering::SourceMaterial PreparationService::material(const io::SourceReader& reader,
+                                                       const analysis::SourceIndex& idx,
+                                                       const analysis::CandidateEntry& c,
+                                                       const rendering::MacroSettings& macros,
+                                                       core::CancelToken* cancel) {
+    rendering::SourceMaterial m;
+    m.prepared = prepare(reader, idx, c, macros, cancel);
+    m.candidateId = c.id;
+    m.sourceFingerprint = idx.contentFingerprint;
+    m.impactFrame = m.prepared->impactFrame;
+    m.attack = c.attack;
+    m.timbre = c.timbre;
+    return m;
+}
+}

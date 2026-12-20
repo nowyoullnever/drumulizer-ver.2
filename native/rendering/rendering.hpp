@@ -25,11 +25,15 @@ struct MacroSettings {
         return {identity, punch, decay};
     }
 
+    bool operator==(const MacroSettings &) const = default;
     std::string hash() const;
 };
 
 // Strict fidelity validator (FIX-03): accepts strictly finite [0.0, 1.0]. Never guesses 70 -> 0.70.
 double validateFidelity(double x);
+
+// Relative amplitude correction before attack ramp, band balance and safety limits.
+double envelopeDeltaDb(double source, double target) noexcept;
 
 // Recommended one-shot render length honoring decay (DSP-03, KIT-06: 200ms .. 500ms).
 int shotLengthForDecay(int fs, double decay) noexcept;
@@ -44,6 +48,8 @@ struct PreparedShot {
     int leadFrames = 0;
     int lengthFrames = 0;
     int latencyFrames = 0;
+    MacroSettings settings;
+    analysis::TargetEvent renderedFeatures;
     std::string settingsHash;
     drum::Channels pcm;
     double activeRms = 0.0;
@@ -53,11 +59,11 @@ struct PreparedShot {
 };
 
 // Build a canonical PreparedShot from SOURCE window + immutable STN parts + MacroSettings.
-PreparedShot prepareShot(const std::string& candidateId, const std::string& sourceFingerprint,
-                         bool attack, const analysis::CandidateWindow& w,
-                         const std::vector<drum::Parts>& parts, int fs,
-                         const MacroSettings& settings, const analysis::TimbreFeatures& timbre,
-                         int lengthFrames = 0);
+PreparedShot prepareShot(const std::string &candidateId, const std::string &sourceFingerprint,
+                         bool attack, const analysis::CandidateWindow &w,
+                         const std::vector<drum::Parts> &parts, int fs, const MacroSettings &settings,
+                         const analysis::TimbreFeatures &timbre, int lengthFrames = 0,
+                         std::atomic<size_t> *measurementCalls = nullptr);
 
 struct VariantSet {
     std::array<drum::Channels, 4> buffers; // A=0, B=1, C=2, D=3
@@ -108,8 +114,16 @@ struct SourceMaterial {
     bool silent = false;
     // Optional pre-built shared PreparedShot (FIX-02: exact parity with DRUMULIZE & KIT).
     std::shared_ptr<const PreparedShot> prepared;
+    int zeroPadTailFrames = 0;
 };
 
+struct MatchDistance {
+    std::array<double, 4> terms{};
+    std::array<bool, 4> valid{};
+    double commonMs = 0.0;
+    double score = 0.0;
+};
+MatchDistance compareEvents(const analysis::TargetEvent &source, const analysis::TargetEvent &target);
 struct ResynthEventReport {
     core::Frame targetOnsetFrame = 0;
     core::Frame outputOnsetFrame = 0;
@@ -118,6 +132,8 @@ struct ResynthEventReport {
     double appliedStrength = 0.0;
     std::array<double, 4> targetBandDecayMs{};
     std::array<bool, 4> targetBandDecayMeasured{};
+    MatchDistance distance;
+    double minDb = 0, maxDb = 0;
 };
 
 struct ResynthResult {

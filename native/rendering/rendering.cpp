@@ -317,55 +317,81 @@ drum::Channels extractAlignedS(const std::vector<drum::Parts>& parts, int fs, in
     return s;
 }
 
-// Apply 4-band energy/decay/temporal-envelope shaping strictly to a SOURCE buffer (RS-03, FIX-04).
-drum::Channels shapeByTargetEvent(const drum::Channels& src, int fs, int lead,
-                                  const analysis::TargetEvent& ev, double fidelity) {
-    const int len = static_cast<int>(src[0].size());
-    drum::Channels out(src.size(), drum::Signal(static_cast<std::size_t>(len), 0.0));
-    constexpr double fc[3] = {180.0, 800.0, 3500.0};
-    static const double kLn10 = std::log(10.0); // FIX-04: power(-20dB)=0.01 => amp=exp(-t/tau), tau=T20/ln(10)
+double envelopeAt(const analysis::TargetEvent &, int, double);
+const analysis::TargetEvent &observation(const analysis::TargetEvent &, double, analysis::TargetEvent &);
 
-    for (std::size_t c = 0; c < src.size(); ++c) {
-        OnePoleLP lp[3];
-        for (int b = 0; b < 3; ++b) lp[b].setCutoff(fc[b], fs);
-        for (int i = 0; i < len; ++i) {
-            const double x = src[c][static_cast<std::size_t>(i)];
-            const double l0 = lp[0].process(x);
-            const double l1 = lp[1].process(x);
-            const double l2 = lp[2].process(x);
-            const std::array<double, 4> bands = {l0, l1 - l0, l2 - l1, x - l2};
-            const double tMs =
-                (static_cast<double>(std::max(0, i - lead)) * 1000.0) / static_cast<double>(fs);
-            double acc = 0.0;
-            for (int b = 0; b < 4; ++b) {
-                const auto ub = static_cast<std::size_t>(b);
-                const double t20Ms = std::max(8.0, ev.bandDecayMs[ub]);
-                const double tauMs = std::max(4.0, t20Ms / kLn10);
-                double envShape = std::exp(-tMs / tauMs);
-
-                // RES-03: blend with measured per-frame band envelope trajectory when available.
-                if (!ev.bandEnvNorm.empty() && ev.envHopMs > 0.0) {
-                    const double pos = tMs / ev.envHopMs;
-                    const std::size_t idx0 = static_cast<std::size_t>(std::max(0.0, std::floor(pos)));
-                    const double frac = pos - static_cast<double>(idx0);
-                    double traj = 0.0;
-                    if (idx0 + 1 < ev.bandEnvNorm.size()) {
-                        traj = (1.0 - frac) * ev.bandEnvNorm[idx0][ub] +
-                               frac * ev.bandEnvNorm[idx0 + 1][ub];
-                    } else if (idx0 < ev.bandEnvNorm.size()) {
-                        traj = ev.bandEnvNorm[idx0][ub];
-                    } else {
-                        traj = envShape;
-                    }
-                    envShape = 0.45 * envShape + 0.55 * traj;
-                }
-
-                const double bandGain = std::clamp(std::sqrt(ev.bandEnergy[ub] * 4.0), 0.08, 2.2);
-                const double shapedGain = (1.0 - fidelity) * 1.0 + fidelity * (bandGain * envShape);
-                acc += bands[ub] * shapedGain;
-            }
-            out[c][static_cast<std::size_t>(i)] = acc * ev.strength;
+// Gains are shared by both channels. A multiplicative ramp is linear in dB.
+drum::Channels shapeByTargetEvent(const drum::Channels &src, int fs, int lead,
+                                  const analysis::TargetEvent &target, double fidelity,
+                                  const analysis::TargetEvent &source, double &minDb, double &maxDb) {
+    drum::Channels out = src;
+    if (fidelity == 0) {
+        for (auto &ch : out)
+            for (double &v : ch)
+                v *= target.strength;
+        return out;
+    }
+    const double observedMs =
+        target.observedMs > 0 ? std::min(source.observedMs, target.observedMs) : source.observedMs;
+    analysis::TargetEvent srcSlice, tgtSlice;
+    const auto &a = observation(source, observedMs, srcSlice);
+    const auto &b = observation(target, observedMs, tgtSlice);
+    auto control = [&](int band, double ms) {
+        constexpr double floor = 1e-4;
+        const double sp = a.bandEnergy[band], tp = b.bandEnergy[band];
+        if (sp <= 0 || ms >= observedMs + 5)
+            return 0.0;
+        const double t = std::min(ms, std::max(0., observedMs - 0.001));
+        double db = tp > 0 ? 10 * std::log10(tp / sp) : -12.;
+        bool allowBoost = sp > floor*floor && tp > floor*floor;
+        double temporal = 0;
+        if (!a.bandEnvNorm.empty() && !b.bandEnvNorm.empty()) {
+            double sa = envelopeAt(a, band, t), ta = envelopeAt(b, band, t);
+            temporal = envelopeDeltaDb(sa,ta);
+            allowBoost = allowBoost && sa > floor && ta > floor;
+        } else if (a.bandDecayMeasured[band] && b.bandDecayMeasured[band] && a.bandDecayMs[band] > 0 &&
+                   b.bandDecayMs[band] > 0) {
+            size_t peak = 0;
+            for (size_t n = 1; n < a.bandEnvNorm.size(); ++n)
+                if (a.bandEnvNorm[n][band] > a.bandEnvNorm[peak][band])
+                    peak = n;
+            temporal = 20 * std::max(0., t - peak * a.envHopMs) *
+                       (1 / a.bandDecayMs[band] - 1 / b.bandDecayMs[band]);
         }
+        db += std::clamp(t / 5., 0., 1.) * temporal;
+        db = fidelity * std::clamp(db, -12., allowBoost ? 6. : 0.) * std::clamp((observedMs + 5 - ms) / 5., 0., 1.);
+        minDb = std::min(minDb, db);
+        maxDb = std::max(maxDb, db);
+        return db;
+    };
+    const int hop = std::max(1, fs / 200);
+    std::array<std::array<OnePoleLP, 3>, 2> filters{};
+    for (auto &bank : filters) {
+        bank[0].setCutoff(180, fs);
+        bank[1].setCutoff(800, fs);
+        bank[2].setCutoff(3500, fs);
+    }
+    std::array<double, 4> gain{}, step{};
+    for (int i = 0; i < static_cast<int>(src.front().size()); ++i) {
+        int age = std::max(0, i - lead);
+        if (i == 0 || (i >= lead && age % hop == 0)) {
+            for (int k = 0; k < 4; ++k) {
+                double db = control(k, 1000. * age / fs);
+                gain[k] = std::pow(10., db / 20);
+                step[k] = i < lead
+                              ? 1.
+                              : std::pow(10., (control(k, 1000. * (age + hop) / fs) - db) / (20 * hop));
+            }
+        }
+        for (size_t ch = 0; ch < src.size(); ++ch) {
+            const double x = src[ch][i];
+            auto &bank = filters[ch];
+            double lo = bank[0].process(x), mid = bank[1].process(x), hi = bank[2].process(x);
+            out[ch][i] = target.strength * (gain[0] * lo + gain[1] * (mid - lo) + gain[2] * (hi - mid) +
+                                            gain[3] * (x - hi));
+        }
+        for (int k = 0; k < 4; ++k)
+            gain[k] *= step[k];
     }
     return out;
 }
@@ -506,6 +532,13 @@ std::string MacroSettings::hash() const {
     return core::Sha256::hashString(os.str());
 }
 
+double envelopeDeltaDb(double source, double target) noexcept {
+    constexpr double floor = 1e-4;
+    if (!std::isfinite(source) || !std::isfinite(target) || source <= floor || target < 0.)
+        return 0.;
+    return 20. * std::log10(std::clamp(target, floor, 1.) / std::min(source, 1.));
+}
+
 double validateFidelity(double x) {
     if (!std::isfinite(x) || x < 0.0 || x > 1.0) {
         throw core::EngineError(core::ErrorCode::FidelityInvalid,
@@ -520,11 +553,11 @@ int shotLengthForDecay(int fs, double decay) noexcept {
     return std::max(fs / 5, static_cast<int>(std::llround(ms * static_cast<double>(fs) / 1000.0)));
 }
 
-PreparedShot prepareShot(const std::string& candidateId, const std::string& sourceFingerprint,
-                         bool attack, const analysis::CandidateWindow& w,
-                         const std::vector<drum::Parts>& parts, int fs,
-                         const MacroSettings& settings, const analysis::TimbreFeatures& timbre,
-                         int lengthFrames) {
+PreparedShot prepareShot(const std::string &candidateId, const std::string &sourceFingerprint,
+                         bool attack, const analysis::CandidateWindow &w,
+                         const std::vector<drum::Parts> &parts, int fs, const MacroSettings &settings,
+                         const analysis::TimbreFeatures &timbre, int lengthFrames,
+                         std::atomic<size_t> *measurementCalls) {
     validateMacro(settings);
     const int lead = fs / 500;
     const int desiredLen = (lengthFrames > 0) ? lengthFrames : shotLengthForDecay(fs, settings.decay);
@@ -547,6 +580,14 @@ PreparedShot prepareShot(const std::string& candidateId, const std::string& sour
     shot.attack = attack;
     shot.timbre = timbre;
     shot.pcm = renderMaterial(w, parts, fs, settings, count);
+    shot.settings = settings;
+    if (measurementCalls)
+        ++*measurementCalls;
+    shot.renderedFeatures = analysis::measureEvent(
+        shot.pcm, fs, lead,
+        std::min(count - lead, parts.empty() ? 0
+                                             : static_cast<int>(parts.front().s.size()) - w.hit -
+                                                   w.zeroPadTailFrames));
     shot.activeRms = activeRms100ms(shot.pcm, fs);
     shot.peak = bufferPeak(shot.pcm);
     return shot;
@@ -613,6 +654,72 @@ drum::Channels renderMaterial(const analysis::CandidateWindow& w,
     return out;
 }
 
+namespace {
+// Full-length comparisons borrow the measured rows. Only a shortened interval needs new statistics.
+const analysis::TargetEvent &observation(const analysis::TargetEvent &input, double ms,
+                                         analysis::TargetEvent &shortened) {
+    if (ms <= 0 || ms >= input.observedMs || input.bandPower.empty())
+        return input;
+    shortened = analysis::limitObservation(input, ms);
+    return shortened;
+}
+double envelopeAt(const analysis::TargetEvent &e, int band, double ms) {
+    if (e.bandEnvNorm.empty() || !std::isfinite(e.envHopMs) || e.envHopMs <= 0 ||
+        (e.observedMs > 0 && ms >= e.observedMs))
+        return 0;
+    double pos = ms / e.envHopMs;
+    size_t i = static_cast<size_t>(pos);
+    if (i >= e.bandEnvNorm.size())
+        return 0;
+    return std::lerp(e.bandEnvNorm[i][band],
+                     e.bandEnvNorm[std::min(i + 1, e.bandEnvNorm.size() - 1)][band], pos - i);
+}
+}
+MatchDistance compareEvents(const analysis::TargetEvent &source, const analysis::TargetEvent &target) {
+    MatchDistance d;
+    d.commonMs = std::min(source.observedMs, target.observedMs);
+    analysis::TargetEvent srcSlice, tgtSlice;
+    const auto &a = observation(source, d.commonMs, srcSlice);
+    const auto &b = observation(target, d.commonMs, tgtSlice);
+    double ea = 0, eb = 0, decay = 0, shape = 0;
+    int nd = 0, ne = 0;
+    for (int k = 0; k < 4; ++k) {
+        ea += a.bandEnergy[k];
+        eb += b.bandEnergy[k];
+        d.terms[0] += 0.5 * std::abs(a.bandEnergy[k] - b.bandEnergy[k]);
+        if (a.bandDecayMeasured[k] && b.bandDecayMeasured[k]) {
+            decay += std::abs(a.bandDecayMs[k] - b.bandDecayMs[k]) /
+                     std::max({1., a.bandDecayMs[k], b.bandDecayMs[k]});
+            ++nd;
+        }
+        if (a.bandEnergy[k] <= 0 || target.bandEnergy[k] <= 0 || a.bandEnvNorm.empty() ||
+            target.bandEnvNorm.size() < 2)
+            continue;
+        for (size_t n = 0; n < target.bandEnvNorm.size(); ++n) {
+            double ms = n * target.envHopMs;
+            shape += std::abs(envelopeAt(a, k, ms) -
+                              (ms < d.commonMs ? envelopeAt(b, k, ms) : target.bandEnvNorm[n][k]));
+            ++ne;
+        }
+    }
+    d.valid = {ea > 0 && eb > 0, d.commonMs > 20 && a.totalEnergy > 0 && b.totalEnergy > 0, nd > 0,
+               ne > 0};
+    d.terms[1] = std::abs(a.attackRatio - b.attackRatio);
+    if (nd)
+        d.terms[2] = decay / nd;
+    if (ne)
+        d.terms[3] = shape / ne;
+    double weight = 0;
+    for (int k = 0; k < 4; ++k)
+        if (d.valid[k]) {
+            double w = k == 0 ? 0.4 : 0.2;
+            d.score += w * d.terms[k];
+            weight += w;
+        }
+    d.score = weight ? d.score / weight : std::numeric_limits<double>::infinity();
+    return d;
+}
+
 ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                             std::span<const SourceMaterial> sourcePool, int fs, double fidelity,
                             const MacroSettings& settings, core::CancelToken* cancel) {
@@ -620,7 +727,14 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
     fidelity = validateFidelity(fidelity); // FIX-03: strict [0, 1]
 
     ResynthResult res;
-    const int channels = std::clamp(target.channels, 1, 2);
+    if ((fs != 44100 && fs != 48000) || target.engineHz <= 0 || target.durationFrames <= 0 ||
+        target.durationFrames > core::Frame(target.engineHz) * 30 || target.channels < 1 ||
+        target.channels > 2) {
+        res.status = core::ErrorCode::InputInvalid;
+        res.reason = "Invalid Transfer timeline or channel count";
+        return res;
+    }
+    const int channels = target.channels;
     const int targetHz = (target.engineHz > 0) ? target.engineHz : fs;
     const double rateRatio = static_cast<double>(fs) / static_cast<double>(targetHz);
     const auto scaleFrame = [&](core::Frame f) -> core::Frame {
@@ -659,42 +773,35 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
         return res;
     }
 
-    const int defaultShotLen = shotLengthForDecay(fs, settings.decay);
-    const int lead = fs / 500;
-
-    // FIX-02: consume shared PreparedShot / renderMaterial including MATERIAL XY, CHARACTER, DIRT.
     struct RenderedShot {
-        const SourceMaterial* item = nullptr;
-        drum::Channels pcm;
-        int leadFrames = 0;
-        double activeRms = 0.0;
-        double peak = 0.0;
+        const SourceMaterial *item;
+        std::shared_ptr<const PreparedShot> shot;
+        double gain;
     };
     std::vector<RenderedShot> rawShots;
-    rawShots.reserve(usable.size());
-    double maxShotRms = 0.0;
+    double maxShotRms = 0;
     for (const auto* item : usable) {
-        drum::Channels shot;
-        int shotLead = lead;
-        double shotRms = 0.0;
-        double shotPeak = 0.0;
-        if (item->prepared && item->prepared->sampleRate == fs &&
-            item->prepared->settingsHash == settings.hash() && !item->prepared->pcm.empty()) {
-            shot = item->prepared->pcm;
-            shotLead = item->prepared->leadFrames;
-            shotRms = item->prepared->activeRms;
-            shotPeak = item->prepared->peak;
-        } else {
+        if (cancel)
+            cancel->throwIfCancelled();
+        auto shot = item->prepared;
+        if (!shot || shot->sampleRate != fs || shot->settings != settings || shot->pcm.empty()) {
+            if (item->parts.empty())
+                continue;
             analysis::CandidateWindow w;
             w.hit = item->localHit;
-            const int maxAvail = static_cast<int>(item->parts[0].s.size()) - item->localHit + lead;
-            const int renderLen = std::max(lead + fs / 500 + 1, std::min(defaultShotLen, maxAvail));
-            shot = renderMaterial(w, item->parts, fs, settings, renderLen);
-            shotRms = activeRms100ms(shot, fs);
-            shotPeak = bufferPeak(shot);
+            w.zeroPadTailFrames = item->zeroPadTailFrames;
+            w.base = item->impactFrame - w.hit;
+            shot = std::make_shared<const PreparedShot>(
+                prepareShot(item->candidateId, item->sourceFingerprint, item->attack, w, item->parts, fs,
+                            settings, item->timbre));
         }
-        maxShotRms = std::max(maxShotRms, shotRms);
-        rawShots.push_back({item, std::move(shot), shotLead, shotRms, shotPeak});
+        if (shot->pcm.size()>2 || shot->pcm.front().empty() ||
+            shot->pcm.front().size()!=shot->pcm.back().size() || shot->leadFrames<0 ||
+            static_cast<size_t>(shot->leadFrames)>=shot->pcm.front().size() ||
+            !std::isfinite(shot->activeRms) || !std::isfinite(shot->peak))
+            continue;
+        maxShotRms = std::max(maxShotRms, shot->activeRms);
+        rawShots.push_back({item, std::move(shot), 1});
     }
 
     constexpr double kMinAbsRms = 1e-4;
@@ -706,49 +813,50 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
     std::vector<RenderedShot> baseShots;
     baseShots.reserve(rawShots.size());
     for (auto& s : rawShots) {
-        if (s.activeRms < shotFloor || s.peak <= 1e-9) continue;
-        const double gain = std::min(kNominalShotRms / s.activeRms, kMaxShotPeak / s.peak);
-        for (auto& ch : s.pcm) {
-            for (double& v : ch) v *= gain;
-        }
-        s.activeRms *= gain;
-        s.peak *= gain;
+        if (s.shot->activeRms < shotFloor || s.shot->peak <= 1e-9)
+            continue;
+        s.gain = std::min(kNominalShotRms / s.shot->activeRms, kMaxShotPeak / s.shot->peak);
         baseShots.push_back(std::move(s));
     }
     if (baseShots.empty()) {
         res.ok = false;
         res.status = core::ErrorCode::Silent;
-        res.reason = "All SOURCE candidates fell below usable energy floor; no synthetic fallback";
+        res.reason = rawShots.empty()
+                         ? "Prepared shots do not match the requested settings and lack components"
+                         : "All SOURCE candidates fell below usable energy floor";
         return res;
     }
 
     for (const auto& ev : target.events) {
         if (cancel) cancel->throwIfCancelled();
+        if (ev.onsetFrame<0 || ev.onsetFrame>=target.durationFrames ||
+            !std::isfinite(ev.strength) || ev.strength < 0 || ev.strength > 1)
+            continue;
         const core::Frame anchorFrame = scaleFrame(ev.onsetFrame);
         if (anchorFrame < 0 || anchorFrame >= totalFrames) continue;
 
         std::size_t bestIdx = 0;
         double bestErr = std::numeric_limits<double>::infinity();
-        for (std::size_t i = 0; i < baseShots.size(); ++i) {
-            double err = 0.0;
-            for (int b = 0; b < 4; ++b) {
-                const double d =
-                    ev.bandEnergy[static_cast<std::size_t>(b)] -
-                    baseShots[i].item->timbre.bandEnergy[static_cast<std::size_t>(b)];
-                err += d * d;
-            }
-            if (err < bestErr) {
-                bestErr = err;
+        MatchDistance distance;
+        for (size_t i = 0; i < baseShots.size(); ++i) {
+            auto d = compareEvents(baseShots[i].shot->renderedFeatures, ev);
+            if (d.score < bestErr) {
+                bestErr = d.score;
                 bestIdx = i;
+                distance = d;
             }
         }
-
+        if (!std::isfinite(bestErr))
+            continue;
         const auto& chosen = baseShots[bestIdx];
-        const auto shaped = shapeByTargetEvent(chosen.pcm, fs, chosen.leadFrames, ev, fidelity);
+        const auto &shot = *chosen.shot;
+        double minDb = 0, maxDb = 0;
+        const auto shaped = shapeByTargetEvent(shot.pcm, fs, shot.leadFrames, ev, fidelity,
+                                               shot.renderedFeatures, minDb, maxDb);
         const int copyLen = static_cast<int>(shaped[0].size());
 
         // FIX-01: align impact (index == chosen.leadFrames) EXACTLY onto anchorFrame (lag = 0).
-        const core::Frame rawStart = anchorFrame - chosen.leadFrames;
+        const core::Frame rawStart = anchorFrame - shot.leadFrames;
         const int srcOffset = (rawStart < 0) ? static_cast<int>(-rawStart) : 0;
         const core::Frame dstStart = (rawStart < 0) ? 0 : rawStart;
 
@@ -759,14 +867,20 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                 const std::size_t srcCh =
                     static_cast<std::size_t>(std::min(c, static_cast<int>(shaped.size()) - 1));
                 res.pcm[static_cast<std::size_t>(c)][static_cast<std::size_t>(dstIdx)] +=
-                    shaped[srcCh][static_cast<std::size_t>(i)];
+                    chosen.gain * shaped[srcCh][static_cast<std::size_t>(i)];
             }
         }
 
         res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId, bestErr,
-                                  ev.strength, ev.bandDecayMs, ev.bandDecayMeasured});
+                                  ev.strength, ev.bandDecayMs, ev.bandDecayMeasured, distance, minDb,
+                                  maxDb});
     }
 
+    if (res.placements.empty()) {
+        res.status = core::ErrorCode::NoCandidate;
+        res.reason = "No comparable SOURCE and TARGET measurements";
+        return res;
+    }
     applyStereoPeakCap(res.pcm, 0.95);
     res.peak = bufferPeak(res.pcm);
     res.ok = true;

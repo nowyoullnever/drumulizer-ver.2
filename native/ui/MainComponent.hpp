@@ -83,6 +83,7 @@ public:
     bool keyPressed(const juce::KeyPress& key, juce::Component* originatingComponent) override;
 
 private:
+    friend class SoundP0GuiProbe;
     enum class StatusBadge { Ready, Working, Error };
     enum class OverlayKind {
         None,
@@ -360,9 +361,10 @@ private:
     // Shared immutable snapshots
     std::mutex stateMutex_;
     std::shared_ptr<io::SourceReader> sourceReader_;
-    std::shared_ptr<analysis::SourceIndex> sourceIndex_;
+    std::shared_ptr<app::PreparationService> preparation_ = std::make_shared<app::PreparationService>();
+    std::shared_ptr<const analysis::SourceIndex> sourceIndex_;
     std::shared_ptr<io::SourceReader> targetReader_;
-    std::shared_ptr<analysis::TargetAnalysis> targetAnalysis_;
+    std::shared_ptr<const analysis::TargetAnalysis> targetAnalysis_;
     std::string sourcePath_;
     std::string targetPath_;
     std::string sourceDisplayName_;

@@ -1,4 +1,7 @@
 #include "MainComponent.hpp"
+#if D2_SOUND_P0_GUI_PROBE
+#include "../tests/sound_p0_gui.hpp"
+#endif
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -36,9 +39,20 @@ public:
         }
 
         mainWindow_ = std::make_unique<MainWindow>(getApplicationName(), opts);
+#if D2_SOUND_P0_GUI_PROBE
+        const auto output = juce::SystemStats::getEnvironmentVariable("D2_SOUND_P0_GUI_LOG", {});
+        if (output.isNotEmpty())
+            probe_ = std::make_unique<d2::ui::SoundP0GuiProbe>(
+                *static_cast<d2::ui::MainComponent *>(mainWindow_->getContentComponent()), output);
+#endif
     }
 
-    void shutdown() override { mainWindow_.reset(); }
+    void shutdown() override {
+#if D2_SOUND_P0_GUI_PROBE
+        probe_.reset();
+#endif
+        mainWindow_.reset();
+    }
     void systemRequestedQuit() override { quit(); }
 
 private:
@@ -75,6 +89,9 @@ private:
     };
 
     std::unique_ptr<MainWindow> mainWindow_;
+#if D2_SOUND_P0_GUI_PROBE
+    std::unique_ptr<d2::ui::SoundP0GuiProbe> probe_;
+#endif
 };
 
 START_JUCE_APPLICATION(DrumulizerApplication)

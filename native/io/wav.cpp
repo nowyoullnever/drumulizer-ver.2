@@ -281,7 +281,9 @@ drum::Channels resampleWindowedSinc(const drum::Channels& input, int sourceHz, i
 }
 
 MemorySourceReader::MemorySourceReader(drum::Channels pcm, int sourceHz, core::Role role,
-                                       std::string fingerprint, const ReadOptions& opts) {
+                                       std::string fingerprint, const ReadOptions &opts,
+                                       Frame decodedOrigin) {
+    info_.decodedOrigin = decodedOrigin;
     if (pcm.size() != 1 && pcm.size() != 2) {
         throw EngineError(ErrorCode::UnsupportedFormat, "Only 1 or 2 channels supported");
     }
@@ -369,6 +371,8 @@ WavSourceReader::WavSourceReader(const std::filesystem::path& path, core::Role r
                                  const ReadOptions& opts, core::CancelToken* cancel) {
     std::ifstream file(path, std::ios::binary);
     if (!file) throw EngineError(ErrorCode::InputInvalid, "Cannot open WAV file");
+    path_ = path;
+    lastWrite_ = std::filesystem::last_write_time(path);
     const auto hdr = parseWavHeader(file);
 
     const Frame first = opts.firstFrame;
@@ -457,6 +461,7 @@ WavSourceReader::WavSourceReader(const std::filesystem::path& path, core::Role r
         streaming_ = true;
     }
 
+    verifyFileStamp();
     info_.contentFingerprint = core::Sha256::toHex(hasher.finalize());
     info_.role = role;
     info_.sourceHz = static_cast<int>(hdr.sampleRate);
@@ -469,6 +474,12 @@ WavSourceReader::WavSourceReader(const std::filesystem::path& path, core::Role r
     info_.format = hdr.format;
     info_.originalPeak = peak;
     info_.commonAttenuation = gain;
+}
+
+void WavSourceReader::verifyFileStamp() const {
+    std::error_code ec;
+    if (std::filesystem::last_write_time(path_, ec) != lastWrite_ || ec)
+        throw EngineError(ErrorCode::SourceChanged, "WAV changed since fingerprinting");
 }
 
 Frame WavSourceReader::read(Frame pos, Frame count, drum::Channels& dest, int destOffset) const {
@@ -492,6 +503,7 @@ Frame WavSourceReader::read(Frame pos, Frame count, drum::Channels& dest, int de
     }
     if (count == 0) return 0;
 
+    verifyFileStamp();
     std::ifstream file(path_, std::ios::binary);
     if (!file) throw EngineError(ErrorCode::SourceChanged, "Cannot reopen WAV file for streaming read");
     const std::uint64_t seekByte =
@@ -504,6 +516,7 @@ Frame WavSourceReader::read(Frame pos, Frame count, drum::Channels& dest, int de
         throw EngineError(ErrorCode::ReadShort, "Short read during streaming WAV read");
     }
 
+    verifyFileStamp();
     const std::size_t bytesPerSample = bitsPerSample_ / 8u;
     for (Frame i = 0; i < count; ++i) {
         const std::uint8_t* framePtr = buf.data() + static_cast<std::size_t>(i) * blockAlign_;

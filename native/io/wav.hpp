@@ -23,6 +23,7 @@ struct SourceInfo {
     WavFormat format = WavFormat::Float32;
     double commonAttenuation = 1.0; // <= 1.0 if peak > 1.0 attenuation was requested
     double originalPeak = 0.0;
+    core::Frame decodedOrigin = 0; // file coordinate of frame zero for a pre-decoded slice
 };
 
 struct ReadOptions {
@@ -44,11 +45,11 @@ public:
 
 class MemorySourceReader final : public SourceReader {
 public:
-    MemorySourceReader(drum::Channels pcm, int sourceHz, core::Role role,
-                       std::string fingerprint = {}, const ReadOptions& opts = {});
-    const SourceInfo& info() const noexcept override { return info_; }
-    core::Frame read(core::Frame pos, core::Frame count, drum::Channels& dest,
-                     int destOffset) const override;
+  MemorySourceReader(drum::Channels pcm, int sourceHz, core::Role role, std::string fingerprint = {},
+                     const ReadOptions &opts = {}, core::Frame decodedOrigin = 0);
+  const SourceInfo &info() const noexcept override { return info_; }
+  core::Frame read(core::Frame pos, core::Frame count, drum::Channels &dest,
+                   int destOffset) const override;
 
 private:
     SourceInfo info_;
@@ -73,6 +74,8 @@ private:
     std::uint16_t blockAlign_ = 0;
     std::uint16_t bitsPerSample_ = 0;
     bool streaming_ = false;
+    std::filesystem::file_time_type lastWrite_{};
+    void verifyFileStamp() const;
 };
 
 struct WavWriteResult {

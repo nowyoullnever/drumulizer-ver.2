@@ -603,20 +603,17 @@ int cmdExportKit(const std::vector<std::string>& args) {
 
     const auto fmt = (fmtStr == "pcm24") ? d2::io::WavFormat::Pcm24 : d2::io::WavFormat::Float32;
     const d2::io::WavSourceReader reader(utf8ToPath(srcStr), d2::core::Role::Source);
-    const auto idx = d2::analysis::scanSource(reader);
+    d2::app::PreparationService prep;
+    const auto index = prep.scan(reader);
+    const auto& idx = *index;
     const auto& inf = reader.info();
     const auto macros = parseMacrosFromArgs(args);
 
     std::vector<d2::rendering::KitExportItem> items;
-    items.reserve(idx.candidates.size());
     for (const auto& c : idx.candidates) {
-        const auto win = d2::analysis::gatherWindow(
-            reader, idx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-        const auto parts = d2::core::ref::split(win.pcm, inf.engineHz);
-        auto shot = d2::rendering::prepareShot(c.id, inf.contentFingerprint, c.attack, win, parts,
-                                               inf.engineHz, macros, c.timbre);
-        items.push_back({shot.candidateId, shot.attack, shot.impactFrame, shot.leadFrames,
-                         std::move(shot.pcm), shot.sampleRate});
+        auto shot = prep.prepare(reader, idx, c, macros);
+        items.push_back({shot->candidateId, shot->attack, shot->impactFrame, shot->leadFrames, shot->pcm,
+                         shot->sampleRate});
     }
     const auto res = d2::rendering::exportKit(utf8ToPath(outStr), items, fmt,
                                               inf.contentFingerprint, macros, false);
@@ -636,7 +633,9 @@ int cmdResynth(const std::vector<std::string>& args) {
     }
 
     const d2::io::WavSourceReader tgtReader(utf8ToPath(tgtStr), d2::core::Role::Target);
-    const auto targetAnalysis = d2::analysis::analyzeTarget(tgtReader);
+    d2::app::PreparationService prep;
+    const auto targetPtr = prep.target(tgtReader);
+    const auto &targetAnalysis = *targetPtr;
     const auto macros = parseMacrosFromArgs(args);
 
     const bool multiSource = (srcList.size() > 1);
@@ -656,26 +655,12 @@ int cmdResynth(const std::vector<std::string>& args) {
                 "Multiple --source inputs must share the same internal engine sample rate");
         }
         inputFingerprints.push_back(srcReader.info().contentFingerprint);
-        const auto srcIdx = d2::analysis::scanSource(srcReader);
+        const auto index = prep.scan(srcReader);
+        const auto& srcIdx = *index;
         for (const auto& c : srcIdx.candidates) {
-            const auto win = d2::analysis::gatherWindow(
-                srcReader, srcIdx.probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-            auto parts = d2::core::ref::split(win.pcm, fs);
-            const std::string cid =
-                multiSource ? ("s" + std::to_string(sIdx + 1) + "_" + c.id) : c.id;
-            auto shot = std::make_shared<const d2::rendering::PreparedShot>(
-                d2::rendering::prepareShot(cid, srcReader.info().contentFingerprint, c.attack, win,
-                                           parts, fs, macros, c.timbre));
-            d2::rendering::SourceMaterial mat;
-            mat.candidateId = cid;
-            mat.sourceFingerprint = srcReader.info().contentFingerprint;
-            mat.impactFrame = win.base + win.hit;
-            mat.localHit = win.hit;
-            mat.attack = c.attack;
-            mat.parts = std::move(parts);
-            mat.timbre = c.timbre;
-            mat.prepared = std::move(shot);
-            mat.silent = false;
+            auto mat = prep.material(srcReader, srcIdx, c, macros);
+            if (multiSource)
+                mat.candidateId = "s" + std::to_string(sIdx + 1) + "_" + c.id;
             pool.push_back(std::move(mat));
         }
     }
@@ -724,12 +709,21 @@ int cmdResynth(const std::vector<std::string>& args) {
            << ", \"outputOnsetFrame\": " << pl.outputOnsetFrame
            << ", \"candidateId\": " << d2::core::json::quote(pl.chosenCandidateId)
            << ", \"matchError\": " << d2::core::json::number(pl.matchError)
-           << ", \"strength\": " << d2::core::json::number(pl.appliedStrength) << "}"
-           << (i + 1 < res.placements.size() ? "," : "") << "\n";
+           << ", \"strength\": " << d2::core::json::number(pl.appliedStrength)
+           << ", \"commonMs\": " << pl.distance.commonMs << ", \"minCorrectionDb\": " << pl.minDb
+           << ", \"maxCorrectionDb\": " << pl.maxDb;
+        const char *names[] = {"bandDistance", "attackDistance", "decayDistance", "envelopeDistance"};
+        for (int k = 0; k < 4; ++k)
+            js << ", \"" << names[k] << "\": "
+               << (pl.distance.valid[k] ? d2::core::json::number(pl.distance.terms[k]) : "null");
+        js << ", \"targetDecayMeasured\": [";
+        for (int k = 0; k < 4; ++k)
+            js << (k ? "," : "") << (pl.targetBandDecayMeasured[k] ? "true" : "false");
+        js << "]}" << (i + 1 < res.placements.size() ? "," : "") << "\n";
     }
     js << "  ]\n}\n";
     writeTextFile(outDir / "resynth.json", js.str());
-    return res.ok ? 0 : 1;
+    return res.ok && res.status == d2::core::ErrorCode::Ok ? 0 : 1;
 }
 
 int runCli(const std::vector<std::string>& args) {

@@ -64,16 +64,10 @@ std::string macroSignature(core::Mode m, int bpmMilli, int bars, const rendering
                            double fid, std::uint64_t rSeed, std::uint64_t kSeed,
                            const std::string& rId) {
     std::ostringstream oss;
-    oss << static_cast<int>(m) << '|' << bpmMilli << '|' << bars << '|'
-        << std::llround(mc.identity * 1000.0) << '|'
-        << std::llround(mc.character * 1000.0) << '|'
-        << std::llround(mc.punch * 1000.0) << '|'
-        << std::llround(mc.decay * 1000.0) << '|'
-        << std::llround(mc.dirt * 1000.0) << '|'
-        << std::llround(mc.materialX * 1000.0) << '|'
-        << std::llround(mc.materialY * 1000.0) << '|'
-        << std::llround(fid * 1000.0) << '|'
-        << rSeed << '|' << kSeed << '|' << rId;
+    oss << std::hexfloat << static_cast<int>(m) << '|' << bpmMilli << '|' << bars << '|' << mc.identity
+        << '|' << mc.character << '|' << mc.punch << '|' << mc.decay << '|' << mc.dirt << '|'
+        << mc.materialX << '|' << mc.materialY << '|' << fid << '|' << rSeed << '|' << kSeed << '|'
+        << rId;
     return oss.str();
 }
 
@@ -671,6 +665,9 @@ void MainComponent::onMacroGestureEnd(stable::EditParam p) {
     const auto curSig = macroSignature(mode_, bpmMilli_, bars_, macros_, fidelity_,
                                        rhythmSeed_, kitSeed_, rhythmId_);
     if (previewRenderedSameAsEnd_ && curSig == lastPreviewSignature_) {
+        pendingChanges_.clear();
+        recordCurrentResultInHistory();
+        prepareDragCacheAsync();
         return;
     }
     requestRender(false, false, p);
@@ -2630,10 +2627,22 @@ void MainComponent::cancelLatestActiveWork() {
     bool cancelled = false;
     {
         std::lock_guard<std::mutex> lock(cancelMutex_);
-        if (renderInFlight_.load() > 0 && renderCancel_) { renderCancel_->cancel(); cancelled = true; }
-        else if (sourceInFlight_.load() > 0 && sourceCancel_) { sourceCancel_->cancel(); cancelled = true; }
-        else if (targetInFlight_.load() > 0 && targetCancel_) { targetCancel_->cancel(); cancelled = true; }
-        else if (exportCancel_) { exportCancel_->cancel(); cancelled = true; }
+        if (renderInFlight_.load() > 0 && renderCancel_) {
+            renderCancel_->cancel();
+            ++renderSerial_;
+            cancelled = true;
+        } else if (sourceInFlight_.load() > 0 && sourceCancel_) {
+            sourceCancel_->cancel();
+            ++sourceSerial_;
+            cancelled = true;
+        } else if (targetInFlight_.load() > 0 && targetCancel_) {
+            targetCancel_->cancel();
+            ++targetSerial_;
+            cancelled = true;
+        } else if (exportCancel_) {
+            exportCancel_->cancel();
+            cancelled = true;
+        }
     }
     if (cancelled) {
         pendingChanges_.clear();
@@ -2697,36 +2706,42 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
     updateLayoutAndVisibility();
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    inputWorker_->post([safe, path, f0, f1, mySerial, myRenderSerial, sens, macros, kSeed, kRev,
-                        rSeed, rRev, bars, bpmMilli, rId, catCopy, catOk, mode, mySession, devHz,
-                        recordRecent, cancel, busyTok] {
+    inputWorker_->post([safe, prep = preparation_, path, f0, f1, mySerial, myRenderSerial, sens, macros,
+                        kSeed, kRev, rSeed, rRev, bars, bpmMilli, rId, catCopy, catOk, mode, mySession,
+                        devHz, recordRecent, cancel, busyTok] {
         try {
-            if (!safe || safe->shuttingDown_.load()) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
             auto loaded = loadAudioFile(path, core::Role::Source, f0, f1, cancel.get());
             cancel->throwIfCancelled();
 
-            auto idx = std::make_shared<analysis::SourceIndex>(
-                analysis::scanSource(*loaded.reader, {12, sens}, cancel.get()));
+            auto idx = prep->scan(*loaded.reader, {12, sens}, cancel.get());
             cancel->throwIfCancelled();
-            if (idx->silent) throw core::EngineError(core::ErrorCode::Silent, "Source is silent");
-            if (idx->candidates.empty()) throw core::EngineError(core::ErrorCode::NoCandidate, "No candidates");
+            if (idx->silent)
+                throw core::EngineError(core::ErrorCode::Silent, "Source is silent");
+            if (idx->candidates.empty())
+                throw core::EngineError(core::ErrorCode::NoCandidate, "No candidates");
 
-            auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, kSeed, kRev,
-                                           nullptr, false, {}, {}, cancel.get());
+            auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, kSeed, kRev, nullptr, false, {},
+                                           {}, cancel.get(), prep.get());
             cancel->throwIfCancelled();
-            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire))
+                return;
 
             std::shared_ptr<app::LoopRenderResult> loopRes;
             std::vector<float> peaks;
             if (mode == core::Mode::Drumulize && catOk) {
                 const auto* pat = catCopy.findById(rId);
-                if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                if (!pat)
+                    pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
                 loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, cancel.get()));
-                if (loopRes->ok) peaks = buildWaveformPeaks(loopRes->loopPcm);
+                if (loopRes->ok)
+                    peaks = buildWaveformPeaks(loopRes->loopPcm);
             }
             cancel->throwIfCancelled();
-            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire))
+                return;
 
             std::shared_ptr<stable::DeviceStereoBuffer> devBuf;
             if (loopRes && loopRes->ok) {
@@ -2779,7 +2794,8 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                             safe->clearTransportForMissingModeInput();
                             safe->setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
                         }
-                    } else if (loopRes && loopRes->ok && mode == core::Mode::Drumulize) {
+                    } else if (loopRes && loopRes->ok && mode == core::Mode::Drumulize &&
+                               myRenderSerial == safe->renderSerial_) {
                         safe->waveformView_.setPeaks(peaks, false);
                         safe->waveformView_.setProcessingMessage({});
                         if (devBuf && !devBuf->left.empty()) {
@@ -2805,9 +2821,12 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                     safe->updateLayoutAndVisibility();
                 });
         } catch (const core::EngineError& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
-            if (e.code() == core::ErrorCode::Cancelled) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire))
+                return;
+            if (e.code() == core::ErrorCode::Cancelled)
+                return;
             const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
             const std::string detail = e.what();
             const auto code = e.code();
@@ -2818,8 +2837,10 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                 safe->updateLayoutAndVisibility();
             });
         } catch (const std::exception& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire))
+                return;
             const std::string detail = e.what();
             juce::MessageManager::callAsync([safe, detail, mySerial] {
                 if (!safe || mySerial != safe->sourceSerial_.load(std::memory_order_acquire)) return;
@@ -2865,14 +2886,16 @@ void MainComponent::requestLoadTarget(const std::filesystem::path& path, core::F
     updateLayoutAndVisibility();
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    inputWorker_->post([safe, path, f0, f1, mySerial, mySession, recordRecent, cancel, busyTok] {
+    inputWorker_->post([safe, prep = preparation_, path, f0, f1, mySerial, mySession, recordRecent,
+                        cancel, busyTok] {
         try {
-            if (!safe || safe->shuttingDown_.load()) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
             auto loaded = loadAudioFile(path, core::Role::Target, f0, f1, cancel.get());
-            auto ta = std::make_shared<analysis::TargetAnalysis>(
-                analysis::analyzeTarget(*loaded.reader, cancel.get()));
+            auto ta = prep->target(*loaded.reader, cancel.get());
             cancel->throwIfCancelled();
-            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
+            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire))
+                return;
 
             juce::MessageManager::callAsync(
                 [safe, loaded, ta, path, mySerial, mySession, recordRecent] {
@@ -2912,9 +2935,12 @@ void MainComponent::requestLoadTarget(const std::filesystem::path& path, core::F
                     }
                 });
         } catch (const core::EngineError& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
-            if (e.code() == core::ErrorCode::Cancelled) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire))
+                return;
+            if (e.code() == core::ErrorCode::Cancelled)
+                return;
             const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
             const std::string detail = e.what();
             const auto code = e.code();
@@ -2925,8 +2951,10 @@ void MainComponent::requestLoadTarget(const std::filesystem::path& path, core::F
                 safe->updateLayoutAndVisibility();
             });
         } catch (const std::exception& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->targetSerial_.load(std::memory_order_acquire))
+                return;
             const std::string detail = e.what();
             juce::MessageManager::callAsync([safe, detail, mySerial] {
                 if (!safe || mySerial != safe->targetSerial_.load(std::memory_order_acquire)) return;
@@ -2942,9 +2970,13 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     if (!sourceReader_ || !sourceIndex_) return;
     auto cancel = std::make_shared<core::CancelToken>();
     const auto mySerial = ++renderSerial_;
+    renderSerialCounter_ = mySerial;
     {
         std::lock_guard<std::mutex> lock(cancelMutex_);
-        if (renderCancel_ && !isPreview) renderCancel_->cancel();
+        if (renderCancel_ && renderInFlight_.load() > 0) {
+            renderCancel_->cancel();
+            ++preparation_->stats.cancellations;
+        }
         renderCancel_ = cancel;
     }
 
@@ -2971,8 +3003,8 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
 
     std::shared_ptr<io::SourceReader> sr;
-    std::shared_ptr<analysis::SourceIndex> si;
-    std::shared_ptr<analysis::TargetAnalysis> ta;
+    std::shared_ptr<const analysis::SourceIndex> si;
+    std::shared_ptr<const analysis::TargetAnalysis> ta;
     app::ActiveKit prevKit;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -2988,28 +3020,34 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     updateBusyStatusText();
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    renderWorker_->post([safe, cancel, mySerial, myToken, sig, isPreview, waitBoundary, mode, macros,
-                         fid, bpmMilli, bars, rSeed, rRev, kSeed, kRev, rId, catCopy, catOk, devHz,
-                         sr, si, ta, prevKit, busyTok] {
+    renderWorker_->post([safe, prep = preparation_, cancel, mySerial, myToken, sig, isPreview,
+                         waitBoundary, mode, macros, fid, bpmMilli, bars, rSeed, rRev, kSeed, kRev, rId,
+                         catCopy, catOk, devHz, sr, si, ta, prevKit, busyTok] {
         try {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (!isPreview && mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                return;
 
             if (mode == core::Mode::Drumulize) {
                 if (!catOk) {
                     throw core::EngineError(core::ErrorCode::CatalogMissing, "Rhythm catalog missing");
                 }
                 const auto* pat = catCopy.findById(rId);
-                if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                if (!pat)
+                    pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
                 std::vector<std::string> forcedIds;
-                for (const auto& sl : prevKit.slots) forcedIds.push_back(sl.candidateId);
+                for (const auto& sl : prevKit.slots)
+                    forcedIds.push_back(sl.candidateId);
                 auto kit = app::buildActiveKit(*sr, *si, macros, kSeed, kRev, &prevKit, true, {},
-                                               forcedIds, cancel.get());
+                                               forcedIds, cancel.get(), prep.get());
                 auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros, cancel.get()));
                 cancel->throwIfCancelled();
-                if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
-                if (!lp->ok) throw core::EngineError(lp->status, lp->reason);
+                if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                    return;
+                if (!lp->ok)
+                    throw core::EngineError(lp->status, lp->reason);
 
                 auto peaks = buildWaveformPeaks(lp->loopPcm);
                 auto devBuf = std::make_shared<stable::DeviceStereoBuffer>(
@@ -3018,8 +3056,12 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                 juce::MessageManager::callAsync(
                     [safe, kit, lp, peaks, devBuf, mySerial, myToken, sig, isPreview, waitBoundary] {
                         if (!safe || safe->shuttingDown_.load()) return;
-                        if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
-                        if (safe->mode_ != core::Mode::Drumulize) return;
+                        if (mySerial != safe->renderSerial_.load(std::memory_order_acquire) ||
+                            !stable::accepts(safe->currentToken(), myToken)) {
+                            ++safe->preparation_->stats.discarded;
+                            return;
+                        }
+                        ++safe->preparation_->stats.published;
 
                         if (isPreview) {
                             safe->lastPreviewSignature_ = sig;
@@ -3053,8 +3095,10 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                     });
             } else {
                 if (!ta) {
-                    juce::MessageManager::callAsync([safe] {
-                        if (!safe) return;
+                    juce::MessageManager::callAsync([safe, mySerial, myToken] {
+                        if (!safe || mySerial != safe->renderSerial_ ||
+                            !stable::accepts(safe->currentToken(), myToken))
+                            return;
                         safe->setMessage(v1::Key::NeedTarget, StatusBadge::Ready);
                         safe->updateLayoutAndVisibility();
                     });
@@ -3064,27 +3108,13 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                 std::vector<rendering::SourceMaterial> pool;
                 for (const auto& c : si->candidates) {
                     cancel->throwIfCancelled();
-                    const auto win = analysis::gatherWindow(
-                        *sr, si->probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-                    auto parts = core::ref::split(win.pcm, fs);
-                    auto shot = std::make_shared<const rendering::PreparedShot>(
-                        rendering::prepareShot(c.id, sr->info().contentFingerprint, c.attack, win,
-                                               parts, fs, macros, c.timbre));
-                    rendering::SourceMaterial sm;
-                    sm.candidateId = c.id;
-                    sm.sourceFingerprint = sr->info().contentFingerprint;
-                    sm.impactFrame = win.base + win.hit;
-                    sm.localHit = win.hit;
-                    sm.attack = c.attack;
-                    sm.parts = std::move(parts);
-                    sm.timbre = c.timbre;
-                    sm.prepared = std::move(shot);
-                    pool.push_back(std::move(sm));
+                    pool.push_back(prep->material(*sr, *si, c, macros, cancel.get()));
                 }
                 auto rs = std::make_shared<rendering::ResynthResult>(
                     rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get()));
                 cancel->throwIfCancelled();
-                if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+                if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                    return;
                 if (!rs->ok || rs->status != core::ErrorCode::Ok) {
                     throw core::EngineError(rs->status, rs->reason);
                 }
@@ -3096,8 +3126,12 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                 juce::MessageManager::callAsync(
                     [safe, rs, fs, peaks, devBuf, mySerial, myToken, sig, isPreview] {
                         if (!safe || safe->shuttingDown_.load()) return;
-                        if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
-                        if (safe->mode_ != core::Mode::Resynth) return;
+                        if (mySerial != safe->renderSerial_.load(std::memory_order_acquire) ||
+                            !stable::accepts(safe->currentToken(), myToken)) {
+                            ++safe->preparation_->stats.discarded;
+                            return;
+                        }
+                        ++safe->preparation_->stats.published;
 
                         if (isPreview) {
                             safe->lastPreviewSignature_ = sig;
@@ -3131,9 +3165,12 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                     });
             }
         } catch (const core::EngineError& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
-            if (e.code() == core::ErrorCode::Cancelled) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                return;
+            if (e.code() == core::ErrorCode::Cancelled)
+                return;
             const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
             const std::string detail = e.what();
             const auto code = e.code();
@@ -3144,8 +3181,10 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                 safe->updateLayoutAndVisibility();
             });
         } catch (const std::exception& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                return;
             const std::string detail = e.what();
             juce::MessageManager::callAsync([safe, detail, mySerial] {
                 if (!safe || mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
@@ -3171,6 +3210,7 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     auto undoSnap = captureUndo();
     auto cancel = std::make_shared<core::CancelToken>();
     const auto mySerial = ++renderSerial_;
+    renderSerialCounter_ = mySerial;
     {
         std::lock_guard<std::mutex> lock(cancelMutex_);
         if (renderCancel_) renderCancel_->cancel();
@@ -3207,7 +3247,7 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
 
     std::shared_ptr<io::SourceReader> sr;
-    std::shared_ptr<analysis::SourceIndex> si;
+    std::shared_ptr<const analysis::SourceIndex> si;
     app::ActiveKit prevKit;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -3222,11 +3262,13 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     updateBusyStatusText();
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    renderWorker_->post([safe, cancel, undoSnap, mySerial, myToken, waitBoundary, doRhythm, doKit,
-                         doSlot, singleSlot, prevRhythmId, rSeed, nextRRev, kSeed, nextKRev, bars,
-                         bpmMilli, macros, slotLocks, catCopy, devHz, sr, si, prevKit, busyTok] {
+    renderWorker_->post([safe, prep = preparation_, cancel, undoSnap, mySerial, myToken, waitBoundary,
+                         doRhythm, doKit, doSlot, singleSlot, prevRhythmId, rSeed, nextRRev, kSeed,
+                         nextKRev, bars, bpmMilli, macros, slotLocks, catCopy, devHz, sr, si, prevKit,
+                         busyTok] {
         try {
-            if (!safe || safe->shuttingDown_.load()) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
 
             std::string nextRhythmId = prevRhythmId;
             if (doRhythm) {
@@ -3244,22 +3286,24 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
                 core::ErrorCode code = core::ErrorCode::Ok;
                 std::string reason;
                 if (!app::replaceSingleKitSlot(*sr, *si, macros, kSeed, nextKRev,
-                                               static_cast<rhythm::SlotRole>(singleSlot), nextKit,
-                                               code, reason)) {
+                                               static_cast<rhythm::SlotRole>(singleSlot), nextKit, code,
+                                               reason, prep.get(), cancel.get())) {
                     throw core::EngineError(code, reason);
                 }
             } else if (doKit) {
                 nextKit = app::buildActiveKit(*sr, *si, macros, kSeed, nextKRev, &prevKit, false,
-                                              slotLocks, {}, cancel.get());
+                                              slotLocks, {}, cancel.get(), prep.get());
             }
 
             const auto* pat = catCopy.findById(nextRhythmId);
-            if (!pat) throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
+            if (!pat)
+                throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
             auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                 nextKit, *pat, catCopy.version(), bpmMilli, bars, rSeed, nextRRev, nextKRev, macros,
                 cancel.get()));
             cancel->throwIfCancelled();
-            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                return;
 
             auto peaks = buildWaveformPeaks(lp->loopPcm);
             auto devBuf = std::make_shared<stable::DeviceStereoBuffer>(
@@ -3297,9 +3341,12 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
                     safe->updateLayoutAndVisibility();
                 });
         } catch (const core::EngineError& e) {
-            if (!safe || safe->shuttingDown_.load()) return;
-            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
-            if (e.code() == core::ErrorCode::Cancelled) return;
+            if (!safe || safe->shuttingDown_.load())
+                return;
+            if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
+                return;
+            if (e.code() == core::ErrorCode::Cancelled)
+                return;
             const auto key = v1::errorText(e.code()).value_or(v1::Key::Unknown);
             const std::string detail = e.what();
             const auto code = e.code();
@@ -3622,6 +3669,12 @@ void MainComponent::recordCurrentResultInHistory() {
 void MainComponent::applySnapshot(const UndoEntry& e, std::shared_ptr<const CachedPayload> cached,
                                   bool isUndoRedo) {
     (void)isUndoRedo;
+    renderSerialCounter_ = ++renderSerial_;
+    {
+        std::lock_guard lock(cancelMutex_);
+        if (renderCancel_)
+            renderCancel_->cancel();
+    }
     mode_ = e.mode;
     bpmMilli_ = e.bpmMilli;
     bars_ = e.bars;
@@ -3966,20 +4019,38 @@ void MainComponent::openSessionDialog() {
 
 void MainComponent::performSessionLoad(const std::filesystem::path& path) {
     // Load & validate into temporary state FIRST — never mix old Source with new Target (P0 §4.3)!
+    const auto serial = ++renderSerial_;
+    const auto srcSerial = ++sourceSerial_;
+    const auto tgtSerial = ++targetSerial_;
+    renderSerialCounter_ = serial;
+    const auto token = currentToken();
+    auto cancel = std::make_shared<core::CancelToken>();
+    {
+        std::lock_guard lock(cancelMutex_);
+        if (sourceCancel_)
+            sourceCancel_->cancel();
+        if (targetCancel_)
+            targetCancel_->cancel();
+        if (renderCancel_)
+            renderCancel_->cancel();
+        sourceCancel_ = targetCancel_ = renderCancel_ = cancel;
+    }
+    auto busyTok = std::make_shared<BusyToken>(sourceInFlight_, activeBusyCount_);
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
     const int devHz = std::max(8000, currentDeviceRate_.load(std::memory_order_acquire));
     setMessage(v1::Key::Restoring, StatusBadge::Working);
 
     juce::Component::SafePointer<MainComponent> safe(this);
-    inputWorker_->post([safe, path, catCopy, catOk, devHz] {
+    inputWorker_->post([safe, prep = preparation_, cancel, busyTok, serial, srcSerial, tgtSerial, token,
+                        path, catCopy, catOk, devHz] {
         try {
             const auto s = app::loadSessionJson(path);
 
             // Validate referenced files exist before touching active session state!
             std::optional<LoadedAudio> newSrc, newTgt;
-            std::shared_ptr<analysis::SourceIndex> newIdx;
-            std::shared_ptr<analysis::TargetAnalysis> newTa;
+            std::shared_ptr<const analysis::SourceIndex> newIdx;
+            std::shared_ptr<const analysis::TargetAnalysis> newTa;
             app::ActiveKit newKit;
             std::shared_ptr<app::LoopRenderResult> newLoop;
             std::shared_ptr<rendering::ResynthResult> newRs;
@@ -3991,63 +4062,53 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 if (!std::filesystem::exists(sp)) {
                     throw core::EngineError(core::ErrorCode::NotFound, "Session source missing: " + s.sourcePath);
                 }
-                newSrc = loadAudioFile(sp, core::Role::Source, s.sourceFirstFrame, s.sourceEndFrame, nullptr);
+                newSrc = loadAudioFile(sp, core::Role::Source, s.sourceFirstFrame, s.sourceEndFrame,
+                                       cancel.get());
                 if (!s.sourceFingerprint.empty() &&
                     newSrc->reader->info().contentFingerprint != s.sourceFingerprint) {
                     fingerprintMismatch = true;
                 }
-                newIdx = std::make_shared<analysis::SourceIndex>(
-                    analysis::scanSource(*newSrc->reader, {12, s.sensitivity}, nullptr));
+                newIdx = prep->scan(*newSrc->reader, {12, s.sensitivity}, cancel.get());
                 std::vector<std::string> forced;
-                for (const auto& cid : s.kitCandidateIds) forced.push_back(cid);
-                newKit = app::buildActiveKit(*newSrc->reader, *newIdx, s.macros, s.kitSeed,
-                                             s.kitRevision, nullptr, false, s.slotLocks, forced, nullptr);
+                for (const auto& cid : s.kitCandidateIds)
+                    forced.push_back(cid);
+                newKit =
+                    app::buildActiveKit(*newSrc->reader, *newIdx, s.macros, s.kitSeed, s.kitRevision,
+                                        nullptr, false, s.slotLocks, forced, cancel.get(), prep.get());
             }
             if (!s.targetPath.empty()) {
                 const auto tp = utf8ToFs(s.targetPath);
                 if (!std::filesystem::exists(tp)) {
                     throw core::EngineError(core::ErrorCode::NotFound, "Session target missing: " + s.targetPath);
                 }
-                newTgt = loadAudioFile(tp, core::Role::Target, s.targetFirstFrame, s.targetEndFrame, nullptr);
+                newTgt = loadAudioFile(tp, core::Role::Target, s.targetFirstFrame, s.targetEndFrame,
+                                       cancel.get());
                 if (!s.targetFingerprint.empty() &&
                     newTgt->reader->info().contentFingerprint != s.targetFingerprint) {
                     fingerprintMismatch = true;
                 }
-                newTa = std::make_shared<analysis::TargetAnalysis>(
-                    analysis::analyzeTarget(*newTgt->reader, nullptr));
+                newTa = prep->target(*newTgt->reader, cancel.get());
             }
 
             if (s.mode == core::Mode::Drumulize && newSrc && newIdx && catOk) {
                 const auto* pat = catCopy.findById(s.rhythmId);
-                if (!pat) pat = &catCopy.selectDeterministic(s.rhythmSeed, s.rhythmRevision, s.bars);
+                if (!pat)
+                    pat = &catCopy.selectDeterministic(s.rhythmSeed, s.rhythmRevision, s.bars);
                 newLoop = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
-                    newKit, *pat, catCopy.version(), s.bpmMilli, s.bars, s.rhythmSeed,
-                    s.rhythmRevision, s.kitRevision, s.macros, nullptr));
-                if (newLoop->ok) newPeaks = buildWaveformPeaks(newLoop->loopPcm);
+                    newKit, *pat, catCopy.version(), s.bpmMilli, s.bars, s.rhythmSeed, s.rhythmRevision,
+                    s.kitRevision, s.macros, cancel.get()));
+                if (newLoop->ok)
+                    newPeaks = buildWaveformPeaks(newLoop->loopPcm);
             } else if (s.mode == core::Mode::Resynth && newSrc && newIdx && newTa) {
                 const int fs = newSrc->reader->info().engineHz;
                 std::vector<rendering::SourceMaterial> pool;
                 for (const auto& c : newIdx->candidates) {
-                    const auto win = analysis::gatherWindow(
-                        *newSrc->reader, newIdx->probes[static_cast<std::size_t>(c.binIndex)], c.attack);
-                    auto parts = core::ref::split(win.pcm, fs);
-                    auto shot = std::make_shared<const rendering::PreparedShot>(
-                        rendering::prepareShot(c.id, newSrc->reader->info().contentFingerprint,
-                                               c.attack, win, parts, fs, s.macros, c.timbre));
-                    rendering::SourceMaterial sm;
-                    sm.candidateId = c.id;
-                    sm.sourceFingerprint = newSrc->reader->info().contentFingerprint;
-                    sm.impactFrame = win.base + win.hit;
-                    sm.localHit = win.hit;
-                    sm.attack = c.attack;
-                    sm.parts = std::move(parts);
-                    sm.timbre = c.timbre;
-                    sm.prepared = std::move(shot);
-                    pool.push_back(std::move(sm));
+                    pool.push_back(prep->material(*newSrc->reader, *newIdx, c, s.macros, cancel.get()));
                 }
                 newRs = std::make_shared<rendering::ResynthResult>(
-                    rendering::renderResynth(*newTa, pool, fs, s.fidelity, s.macros, nullptr));
-                if (newRs->ok) newPeaks = buildWaveformPeaks(newRs->pcm);
+                    rendering::renderResynth(*newTa, pool, fs, s.fidelity, s.macros, cancel.get()));
+                if (newRs->ok)
+                    newPeaks = buildWaveformPeaks(newRs->pcm);
             }
 
             std::shared_ptr<stable::DeviceStereoBuffer> devBuf;
@@ -4063,9 +4124,14 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
 
             // Atomic commit on message thread!
             juce::MessageManager::callAsync(
-                [safe, path, s, newSrc, newTgt, newIdx, newTa, newKit, newLoop, newRs, newPeaks,
-                 devBuf, fingerprintMismatch] {
-                    if (!safe || safe->shuttingDown_.load()) return;
+                [safe, serial, srcSerial, tgtSerial, token, path, s, newSrc, newTgt, newIdx, newTa,
+                 newKit, newLoop, newRs, newPeaks, devBuf, fingerprintMismatch] {
+                    if (!safe || safe->shuttingDown_.load())
+                        return;
+                    if (serial != safe->renderSerial_ || srcSerial != safe->sourceSerial_ ||
+                        tgtSerial != safe->targetSerial_ ||
+                        !stable::accepts(safe->currentToken(), token))
+                        return;
                     ++safe->sessionEpoch_;
                     safe->mode_ = s.mode;
                     safe->bpmMilli_ = s.bpmMilli;
@@ -4139,8 +4205,10 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 });
         } catch (const std::exception& e) {
             const std::string err = e.what();
-            juce::MessageManager::callAsync([safe, err] {
-                if (!safe) return;
+            juce::MessageManager::callAsync([safe, err, serial, srcSerial, tgtSerial] {
+                if (!safe || serial != safe->renderSerial_ || srcSerial != safe->sourceSerial_ ||
+                    tgtSerial != safe->targetSerial_)
+                    return;
                 // Keep previous working session untouched!
                 safe->setMessage(v1::Key::SessionError, StatusBadge::Error, err,
                                  core::ErrorCode::InputInvalid);

@@ -151,7 +151,8 @@ LoadedAudio loadAudioFile(const std::filesystem::path& path, core::Role role,
     for (core::Frame off = 0; off < count; off += kChunk) {
         if (cancel) cancel->throwIfCancelled();
         const int take = static_cast<int>(std::min<core::Frame>(kChunk, count - off));
-        reader->read(&tmp, 0, take, f0 + off, true, srcCh > 1);
+        if (!reader->read(&tmp, 0, take, f0 + off, true, srcCh > 1))
+            throw core::EngineError(core::ErrorCode::ReadShort, "Short compressed audio read");
         for (int c = 0; c < srcCh; ++c) {
             const float* src = tmp.getReadPointer(c);
             for (int i = 0; i < take; ++i) {
@@ -168,7 +169,8 @@ LoadedAudio loadAudioFile(const std::filesystem::path& path, core::Role role,
     out.selectedFirstFrame = f0;
     out.selectedEndFrame = f1;
     out.formatLabel = reader->getFormatName().toStdString();
-    out.reader = std::make_shared<io::MemorySourceReader>(std::move(pcm), srcHz, role, fp);
+    out.reader =
+        std::make_shared<io::MemorySourceReader>(std::move(pcm), srcHz, role, fp, io::ReadOptions{}, f0);
     return out;
 }
 
