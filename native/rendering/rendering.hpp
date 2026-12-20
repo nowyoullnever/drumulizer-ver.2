@@ -5,9 +5,12 @@
 #include "wav.hpp"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace d2::rendering {
@@ -38,6 +41,91 @@ double envelopeDeltaDb(double source, double target) noexcept;
 // Recommended one-shot render length honoring decay (DSP-03, KIT-06: 200ms .. 500ms).
 int shotLengthForDecay(int fs, double decay) noexcept;
 
+// ---------------- SOUND-P2: Layered Source Shot Assembly (P2.1 / P2.2) ----------------
+inline constexpr std::string_view kAssemblySingle = "single-v0";
+inline constexpr std::string_view kAssemblyLayers = "layers-v1";
+
+enum class AssemblyVersion { SingleV0, LayersV1 };
+
+inline std::string_view assemblyVersionString(AssemblyVersion v) noexcept {
+    return (v == AssemblyVersion::SingleV0) ? kAssemblySingle : kAssemblyLayers;
+}
+
+inline AssemblyVersion parseAssemblyVersion(std::string_view s) {
+    if (s == kAssemblySingle) return AssemblyVersion::SingleV0;
+    if (s == kAssemblyLayers) return AssemblyVersion::LayersV1;
+    throw core::EngineError(core::ErrorCode::InputInvalid,
+                            "Unsupported assemblyVersion: " + std::string(s));
+}
+
+enum class Layer : int { Body = 0, Attack = 1, Texture = 2, Tail = 3 };
+
+inline std::string_view layerName(Layer l) noexcept {
+    switch (l) {
+    case Layer::Body: return "body";
+    case Layer::Attack: return "attack";
+    case Layer::Texture: return "texture";
+    case Layer::Tail: return "tail";
+    }
+    return "body";
+}
+
+struct LayerPick {
+    Layer layer = Layer::Body;
+    std::string candidateId;
+    core::Frame first = 0;       // engine frames, range-relative [first, end)
+    core::Frame end = 0;         // engine frames, range-relative [first, end)
+    core::Frame sourceFirst = 0; // original file absolute frames [sourceFirst, sourceEnd)
+    core::Frame sourceEnd = 0;
+    int offset = 0;              // destination relative to impact, in frames
+    double gainDb = 0.0;
+    int fadeIn = 0;              // frames
+    int fadeOut = 0;             // frames
+
+    bool operator==(const LayerPick&) const = default;
+};
+
+struct ShotPlan {
+    std::string bodyId;
+    std::string planId;
+    std::string assemblyVersion{kAssemblyLayers};
+    int roleIndex = 0; // 0=Kick, 1=Snare, 2=Hat, 3=Texture
+    std::array<std::optional<LayerPick>, 4> layers{};
+    std::uint64_t surfaceRevision = 0;
+    bool bodyLocked = false;
+
+    bool hasAuxiliaryLayers() const noexcept {
+        return layers[1].has_value() || layers[2].has_value() || layers[3].has_value();
+    }
+    bool operator==(const ShotPlan&) const = default;
+};
+
+struct AssemblyConfig {
+    double minLayerScore = 0.55;
+    double minGainOverBody = 0.15;
+    double attackTargetDb = -3.0;
+    double textureTargetDb = -12.0;
+    double tailTargetDb = -15.0;
+    double maxAuxBoostDb = 6.0;
+    double maxLowCancelDb = 3.0;
+};
+
+// Recompute canonical planId (independent of bodyLocked so locking alone preserves PCM cache key!).
+std::string computePlanId(const std::string& sourceFingerprint, core::Frame firstSourceFrame,
+                          core::Frame endSourceFrame, int engineHz, const ShotPlan& plan);
+
+// Plan layered assembly for a chosen Body candidate from SourceIndex::candidates (P2.1).
+// Returns primary plan + optional 1 fallback pick per auxiliary layer (for P2.2 silent/cancel retry).
+struct ShotPlanCandidates {
+    ShotPlan plan;
+    std::array<std::optional<LayerPick>, 4> fallbacks{};
+};
+
+ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::CandidateEntry& body,
+                            int roleIndex, std::uint64_t kitSeed = 42, std::uint64_t surfaceRevision = 0,
+                            bool replaceSurface = false, const ShotPlan* previousPlan = nullptr,
+                            const AssemblyConfig& cfg = {});
+
 // Canonical immutable one-shot consumed identically by DRUMULIZE, RESYNTH, and KIT export (FIX-02, KIT-08).
 struct PreparedShot {
     std::string candidateId;
@@ -56,7 +144,33 @@ struct PreparedShot {
     double peak = 0.0;
     bool attack = true;
     analysis::TimbreFeatures timbre;
+    ShotPlan plan; // populated for SOUND-P2 layered shots (empty layers = single-v0 / single material)
 };
+
+// Contributor inputs for P2.2 assembly (from existing PreparationService component cache).
+struct LayerContributor {
+    std::string candidateId;
+    core::Frame base = 0;
+    int hitFrame = 0;
+    int headPad = 0;
+    int tailPad = 0;
+    const std::vector<drum::Parts>* parts = nullptr;
+};
+
+// Assemble Body PreparedShot + auxiliary contributors into a coherent single-hit PreparedShot (P2.2).
+// Re-measures activeRms, peak, lengthFrames, renderedFeatures from assembled PCM.
+PreparedShot assembleShot(const PreparedShot& bodyShot, const ShotPlan& requestedPlan,
+                          std::span<const LayerContributor> contributors,
+                          const std::array<std::optional<LayerPick>, 4>& fallbacks = {},
+                          const AssemblyConfig& cfg = {},
+                          std::atomic<size_t>* measurementCalls = nullptr);
+
+// Render an isolated single layer (or full assembled shot when layer == std::nullopt) at exact
+// assembled position, fade, and gain for on-demand audition (P2.3).
+drum::Channels renderLayerAudition(const PreparedShot& bodyShot, const ShotPlan& plan,
+                                   std::span<const LayerContributor> contributors,
+                                   std::optional<Layer> onlyLayer,
+                                   const AssemblyConfig& cfg = {});
 
 // Build a canonical PreparedShot from SOURCE window + immutable STN parts + MacroSettings.
 PreparedShot prepareShot(const std::string &candidateId, const std::string &sourceFingerprint,
@@ -103,6 +217,7 @@ drum::Channels renderSingleDirection(const analysis::CandidateWindow& w,
 // ---------------- RESYNTH Boundary (RS-01..08, MX-06) ----------------
 struct SourceMaterial {
     std::string candidateId;
+    std::string planId;
     std::string sourceFingerprint;
     core::Frame impactFrame = 0;
     int localHit = 0;
@@ -128,6 +243,7 @@ struct ResynthEventReport {
     core::Frame targetOnsetFrame = 0;
     core::Frame outputOnsetFrame = 0;
     std::string chosenCandidateId;
+    std::string chosenPlanId;
     double matchError = 0.0;
     double appliedStrength = 0.0;
     std::array<double, 4> targetBandDecayMs{};
@@ -158,6 +274,7 @@ struct KitExportItem {
     int leadFrames = 0;
     drum::Channels pcm;
     int sampleRate = 48000;
+    ShotPlan plan;
 };
 
 struct KitExportResult {

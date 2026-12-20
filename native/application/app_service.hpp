@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,10 @@ struct KitSlot {
     rhythm::SlotRole role = rhythm::SlotRole::Kick;
     std::string candidateId;
     bool locked = false;
+    bool bodyLocked = false;
     bool filled = false;
+    std::uint64_t surfaceRevision = 0;
+    rendering::ShotPlan plan;
     std::shared_ptr<const rendering::PreparedShot> shot;
 };
 
@@ -41,20 +45,33 @@ struct ActiveKit {
 std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSettings& macros);
 
 // Build initial deterministic 4-role ActiveKit from SourceIndex + cached/fresh STN parts.
-ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceIndex &idx,
-                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
-                         std::uint64_t kitRevision, const ActiveKit *previous = nullptr,
-                         bool kitLocked = false, const std::array<bool, kKitSlotCount> &slotLocks = {},
-                         const std::vector<std::string> &forcedCandidateIds = {},
-                         core::CancelToken *cancel = nullptr, PreparationService *service = nullptr);
+ActiveKit buildActiveKit(
+    const io::SourceReader &reader, const analysis::SourceIndex &idx,
+    const rendering::MacroSettings &macros, std::uint64_t kitSeed, std::uint64_t kitRevision,
+    const ActiveKit *previous = nullptr, bool kitLocked = false,
+    const std::array<bool, kKitSlotCount> &slotLocks = {},
+    const std::vector<std::string> &forcedCandidateIds = {}, core::CancelToken *cancel = nullptr,
+    PreparationService *service = nullptr,
+    rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
+    const std::array<bool, kKitSlotCount> &bodyLocks = {},
+    const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans = {});
 
 // Replace a single unlocked slot with another valid candidate (RND-04).
-// Returns false with reason if locked or no alternative exists.
+// If bodyLocked (and not full-locked), delegates to replaceSlotSurface (SOUND-P2 §4).
 bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::SourceIndex &idx,
                           const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                           std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
                           core::ErrorCode &outCode, std::string &outReason,
-                          PreparationService *service = nullptr, core::CancelToken *cancel = nullptr);
+                          PreparationService *service = nullptr, core::CancelToken *cancel = nullptr,
+                          rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1);
+
+// Replace ONLY the auxiliary surface layers (Attack/Texture/Tail) while preserving Body ID (SOUND-P2 §4).
+// Returns false with NoAlternative without mutating slot or surfaceRevision if no valid alternative exists.
+bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                        const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                        rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
+                        std::string &outReason, PreparationService *service = nullptr,
+                        core::CancelToken *cancel = nullptr);
 
 struct LoopRenderTimings {
     double loadMs = 0.0;
@@ -127,6 +144,11 @@ struct SessionFileState {
     std::string lastExportDir;
     std::string exportFormat = "float32";
     std::string sourceSelectionVersion{analysis::kSelectionMulti};
+    // SOUND-P2 session persistence (missing on load -> single-v0; unknown -> InputInvalid).
+    std::string assemblyVersion{rendering::kAssemblyLayers};
+    std::array<bool, kKitSlotCount> bodyLocks{};
+    std::array<std::uint64_t, kKitSlotCount> surfaceRevisions{};
+    std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> slotPlans{};
 };
 
 // Save/load reproducible session JSON (SES-05, CLI-05). 64-bit seeds saved as decimal strings.

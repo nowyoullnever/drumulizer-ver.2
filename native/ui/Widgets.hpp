@@ -702,10 +702,11 @@ public:
     }
 
     void setData(const juce::String& roleName, bool filled, bool locked, bool dragReady,
-                 const juce::String& moreTip) {
+                 const juce::String& moreTip, bool bodyLocked = false) {
         roleName_ = roleName;
         filled_ = filled;
         locked_ = locked;
+        bodyLocked_ = bodyLocked;
         dragReady_ = dragReady;
         menuBtn_.setTooltip(moreTip);
         menuBtn_.setTitle(moreTip);
@@ -743,11 +744,18 @@ public:
         g.drawText(roleName_, textArea, juce::Justification::centredLeft, false);
 
         if (locked_) {
-            // Flat padlock badge
+            // Flat padlock badge (full lock takes precedence over body lock)
             const int lx = card.getRight() - 56;
             const int ly = card.getBottom() - 22;
             g.setColour(col::cobalt());
             g.fillRect(lx, ly, 12, 10);
+            g.drawRect(lx + 2, ly - 5, 8, 6, 2);
+        } else if (bodyLocked_) {
+            // Subtle body-lock hollow padlock badge (SOUND-P2 §4)
+            const int lx = card.getRight() - 56;
+            const int ly = card.getBottom() - 22;
+            g.setColour(col::mustard());
+            g.drawRect(lx, ly, 12, 10, 2);
             g.drawRect(lx + 2, ly - 5, 8, 6, 2);
         }
 
@@ -792,7 +800,8 @@ public:
             if (filled_ && onPreview) onPreview();
             return true;
         }
-        if (k == juce::KeyPress::F10Key && k.getModifiers().isShiftDown()) {
+        if ((k == juce::KeyPress::F10Key && k.getModifiers().isShiftDown()) ||
+            k.getKeyCode() == 0x5D /* VK_APPS / Menu key */) {
             if (onOpenMenu) onOpenMenu();
             return true;
         }
@@ -804,6 +813,7 @@ private:
     juce::String roleName_;
     bool filled_ = false;
     bool locked_ = false;
+    bool bodyLocked_ = false;
     bool dragReady_ = false;
     bool hover_ = false;
     bool down_ = false;

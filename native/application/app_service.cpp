@@ -260,17 +260,76 @@ std::string computeKitFingerprint(const ActiveKit& kit, const rendering::MacroSe
     os << kit.sourceFingerprint << "|" << kit.sampleRate << "|" << kit.channels << "|"
        << macros.hash() << "|";
     for (const auto& s : kit.slots) {
-        os << static_cast<int>(s.role) << ":" << s.candidateId << ":" << (s.filled ? 1 : 0) << ";";
+        os << static_cast<int>(s.role) << ":" << s.candidateId << ":" << s.plan.planId << ":"
+           << (s.filled ? 1 : 0) << ";";
     }
     return core::Sha256::hashString(os.str());
 }
+
+namespace {
+
+bool planValidForIndex(const rendering::ShotPlan& plan, const analysis::SourceIndex& idx) {
+    if (plan.bodyId.empty()) return false;
+    auto hasId = [&](const std::string& cid) {
+        for (const auto& c : idx.candidates) {
+            if (c.id == cid) return true;
+        }
+        return false;
+    };
+    if (!hasId(plan.bodyId)) return false;
+    for (int l = 0; l < 4; ++l) {
+        const auto& opt = plan.layers[static_cast<std::size_t>(l)];
+        if (!opt.has_value()) continue;
+        if (!hasId(opt->candidateId)) return false;
+        if (opt->first < 0 || opt->end < opt->first || opt->end > idx.engineFrames) return false;
+    }
+    return true;
+}
+
+void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex& idx,
+                     const analysis::CandidateEntry& body, int slotIdx,
+                     const rendering::MacroSettings& macros, std::uint64_t kitSeed,
+                     rendering::AssemblyVersion assembly, const rendering::ShotPlan* preservePlan,
+                     KitSlot& slot, PreparationService& preparation, core::CancelToken* cancel) {
+    slot.candidateId = body.id;
+    if (assembly == rendering::AssemblyVersion::SingleV0 || !body.sourceFeatures.hasDetailedFeatures) {
+        slot.shot = preparation.prepare(reader, idx, body, macros, cancel);
+        slot.plan = rendering::ShotPlan{};
+        slot.plan.bodyId = body.id;
+        slot.plan.assemblyVersion = std::string(rendering::kAssemblySingle);
+        slot.plan.roleIndex = slotIdx;
+        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                                    idx.endSourceFrame, idx.engineHz, slot.plan);
+    } else if (preservePlan && preservePlan->bodyId == body.id && planValidForIndex(*preservePlan, idx)) {
+        rendering::ShotPlan p = *preservePlan;
+        p.bodyLocked = slot.bodyLocked;
+        p.roleIndex = slotIdx;
+        slot.shot = preparation.prepareAssembled(reader, idx, p, macros, cancel);
+        slot.plan = slot.shot->plan.planId.empty() ? p : slot.shot->plan;
+        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.surfaceRevision = slot.plan.surfaceRevision;
+    } else {
+        auto planned = rendering::planShot(idx, body, slotIdx, kitSeed, slot.surfaceRevision, false, nullptr);
+        planned.plan.bodyLocked = slot.bodyLocked;
+        slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0, planned.fallbacks);
+        slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
+        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.surfaceRevision = slot.plan.surfaceRevision;
+    }
+    slot.filled = (slot.shot && slot.shot->peak > 1e-8);
+}
+
+} // namespace
 
 ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceIndex &idx,
                          const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                          std::uint64_t kitRevision, const ActiveKit *previous, bool kitLocked,
                          const std::array<bool, kKitSlotCount> &slotLocks,
                          const std::vector<std::string> &forcedCandidateIds, core::CancelToken *cancel,
-                         PreparationService *service) {
+                         PreparationService *service, rendering::AssemblyVersion assembly,
+                         const std::array<bool, kKitSlotCount> &bodyLocks,
+                         const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     ActiveKit kit;
@@ -282,7 +341,6 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         rhythm::SlotRole::Kick, rhythm::SlotRole::Snare, rhythm::SlotRole::Hat,
         rhythm::SlotRole::Texture};
 
-    // Map candidate ID -> index for fast lookup
     std::map<std::string, std::size_t> idToIdx;
     for (std::size_t i = 0; i < idx.candidates.size(); ++i) {
         idToIdx[idx.candidates[i].id] = i;
@@ -292,28 +350,78 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
     std::vector<std::size_t> usedIndices;
     std::array<bool, kKitSlotCount> slotAssigned{};
 
-    // Pass 1: reserve explicitly forced and locked slots FIRST so unlocked slots avoid duplicating them (SOUND-P1 §5.2).
+    // Pass 1: reserve forced plans, forced IDs, full-locked slots, and body-locked slots FIRST.
     for (int s = 0; s < kKitSlotCount; ++s) {
         if (cancel) cancel->throwIfCancelled();
         auto& slot = kit.slots[static_cast<std::size_t>(s)];
         slot.role = kRoles[static_cast<std::size_t>(s)];
         slot.locked = slotLocks[static_cast<std::size_t>(s)];
+        slot.bodyLocked = bodyLocks[static_cast<std::size_t>(s)] ||
+                          (previous && previous->sourceFingerprint == kit.sourceFingerprint &&
+                           previous->slots[static_cast<std::size_t>(s)].bodyLocked);
+
+        const auto& forcedPlanOpt = forcedPlans[static_cast<std::size_t>(s)];
+        const bool samePrevSource = (previous && previous->sourceFingerprint == kit.sourceFingerprint);
+        const auto* prevSlot = samePrevSource ? &previous->slots[static_cast<std::size_t>(s)] : nullptr;
+
+        if (forcedPlanOpt.has_value() && planValidForIndex(*forcedPlanOpt, idx) &&
+            idToIdx.contains(forcedPlanOpt->bodyId)) {
+            const std::size_t ci = idToIdx[forcedPlanOpt->bodyId];
+            slot.surfaceRevision = forcedPlanOpt->surfaceRevision;
+            slot.bodyLocked = forcedPlanOpt->bodyLocked || slot.bodyLocked;
+            prepareSlotShot(reader, idx, idx.candidates[ci], s, macros, kitSeed, assembly,
+                            &(*forcedPlanOpt), slot, preparation, cancel);
+            usedIds.insert(slot.candidateId);
+            usedIndices.push_back(ci);
+            slotAssigned[static_cast<std::size_t>(s)] = true;
+            continue;
+        }
 
         std::string keepId;
+        const rendering::ShotPlan* preservePlan = nullptr;
+        bool rerollSurfaceOnly = false;
+
         if (static_cast<std::size_t>(s) < forcedCandidateIds.size() &&
             !forcedCandidateIds[static_cast<std::size_t>(s)].empty()) {
             keepId = forcedCandidateIds[static_cast<std::size_t>(s)];
-        } else if (previous && (kitLocked || slot.locked) &&
-                   previous->sourceFingerprint == kit.sourceFingerprint) {
-            keepId = previous->slots[static_cast<std::size_t>(s)].candidateId;
+            if (prevSlot && prevSlot->candidateId == keepId && !prevSlot->plan.planId.empty()) {
+                preservePlan = &prevSlot->plan;
+                slot.surfaceRevision = prevSlot->surfaceRevision;
+            }
+        } else if (prevSlot && (kitLocked || slot.locked)) {
+            keepId = prevSlot->candidateId;
+            if (!prevSlot->plan.planId.empty()) preservePlan = &prevSlot->plan;
+            slot.surfaceRevision = prevSlot->surfaceRevision;
+        } else if (prevSlot && slot.bodyLocked && !prevSlot->candidateId.empty()) {
+            keepId = prevSlot->candidateId;
+            slot.surfaceRevision = prevSlot->surfaceRevision;
+            if (kitRevision > 0 && assembly == rendering::AssemblyVersion::LayersV1) {
+                rerollSurfaceOnly = true;
+            } else if (!prevSlot->plan.planId.empty()) {
+                preservePlan = &prevSlot->plan;
+            }
         }
 
         if (!keepId.empty() && idToIdx.contains(keepId)) {
             const std::size_t ci = idToIdx[keepId];
             const auto& c = idx.candidates[ci];
-            slot.candidateId = c.id;
-            slot.shot = preparation.prepare(reader, idx, c, macros, cancel);
-            slot.filled = (slot.shot && slot.shot->peak > 1e-8);
+            if (rerollSurfaceOnly && prevSlot) {
+                const std::uint64_t nextSurfRev = prevSlot->surfaceRevision + 1;
+                auto planned = rendering::planShot(idx, c, s, kitSeed, nextSurfRev, true, &prevSlot->plan);
+                planned.plan.bodyLocked = true;
+                slot.surfaceRevision =
+                    (planned.plan.planId != prevSlot->plan.planId) ? nextSurfRev : prevSlot->surfaceRevision;
+                slot.candidateId = c.id;
+                slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
+                                                         planned.fallbacks);
+                slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
+                slot.plan.bodyLocked = true;
+                slot.plan.surfaceRevision = slot.surfaceRevision;
+                slot.filled = (slot.shot && slot.shot->peak > 1e-8);
+            } else {
+                prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, preservePlan, slot,
+                                preparation, cancel);
+            }
             usedIds.insert(c.id);
             usedIndices.push_back(ci);
             slotAssigned[static_cast<std::size_t>(s)] = true;
@@ -343,7 +451,6 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         std::vector<std::size_t> pool;
         const std::size_t topK = std::min<std::size_t>(order.size(), 6);
 
-        // Tier A: unused ID, != prevId, different timbre group (dist > 0.08), within 0.15 of best affinity
         if (useDiversityBand) {
             for (std::size_t idxVal : order) {
                 const auto& c = idx.candidates[idxVal];
@@ -355,7 +462,6 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                 if (pool.size() >= topK) break;
             }
         }
-        // Tier B: relax timbre-group or 0.15 band, still prefer unused ID & != prevId
         if (pool.empty()) {
             for (std::size_t idxVal : order) {
                 const auto& c = idx.candidates[idxVal];
@@ -380,9 +486,8 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
             (kitRevision == 0) ? pool.front() : pool[static_cast<std::size_t>(pickHash % pool.size())];
 
         const auto& c = idx.candidates[chosen];
-        slot.candidateId = c.id;
-        slot.shot = preparation.prepare(reader, idx, c, macros, cancel);
-        slot.filled = (slot.shot && slot.shot->peak > 1e-8);
+        slot.surfaceRevision = 0;
+        prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, nullptr, slot, preparation, cancel);
         usedIds.insert(c.id);
         usedIndices.push_back(chosen);
     }
@@ -396,11 +501,11 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
     return kit;
 }
 
-bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::SourceIndex &idx,
-                          const rendering::MacroSettings &macros, std::uint64_t kitSeed,
-                          std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
-                          core::ErrorCode &outCode, std::string &outReason, PreparationService *service,
-                          core::CancelToken *cancel) {
+bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                        const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                        rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
+                        std::string &outReason, PreparationService *service,
+                        core::CancelToken *cancel) {
     PreparationService local;
     auto &preparation = service ? *service : local;
     const int sIdx = static_cast<int>(role);
@@ -409,6 +514,78 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
         outCode = core::ErrorCode::NoAlternative;
         outReason = "Slot is locked";
         return false;
+    }
+    if (slot.candidateId.empty() || idx.candidates.size() <= 1) {
+        outCode = core::ErrorCode::NoAlternative;
+        outReason = "No surface alternative available";
+        return false;
+    }
+    const analysis::CandidateEntry* bodyCand = nullptr;
+    for (const auto& c : idx.candidates) {
+        if (c.id == slot.candidateId) {
+            bodyCand = &c;
+            break;
+        }
+    }
+    if (!bodyCand || !bodyCand->sourceFeatures.hasDetailedFeatures) {
+        outCode = core::ErrorCode::NoAlternative;
+        outReason = "No surface alternative available";
+        return false;
+    }
+
+    // Try up to 4 deterministic revisions to find an actually different audible surface combination!
+    const std::string prevPlanId = slot.plan.planId;
+    for (std::uint64_t step = 1; step <= 4; ++step) {
+        if (cancel) cancel->throwIfCancelled();
+        const std::uint64_t candRev = slot.surfaceRevision + step;
+        auto planned = rendering::planShot(idx, *bodyCand, sIdx, kitSeed, candRev, true, &slot.plan);
+        if (planned.plan.planId == prevPlanId || !planned.plan.hasAuxiliaryLayers()) {
+            continue;
+        }
+        planned.plan.bodyLocked = slot.bodyLocked;
+        auto assembled = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
+                                                      planned.fallbacks);
+        if (!assembled || assembled->peak <= 1e-8) continue;
+        if (assembled->plan.planId == prevPlanId) continue;
+        if (slot.shot && assembled->pcm == slot.shot->pcm) continue;
+
+        slot.shot = std::move(assembled);
+        slot.plan = slot.shot->plan;
+        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.surfaceRevision = candRev;
+        slot.plan.surfaceRevision = candRev;
+        slot.filled = (slot.shot->peak > 1e-8);
+        int filled = 0;
+        for (const auto& s : kit.slots) if (s.filled) ++filled;
+        kit.filledCount = filled;
+        kit.kitFingerprint = computeKitFingerprint(kit, macros);
+        outCode = core::ErrorCode::Ok;
+        outReason.clear();
+        return true;
+    }
+
+    outCode = core::ErrorCode::NoAlternative;
+    outReason = "No surface alternative available";
+    return false;
+}
+
+bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::SourceIndex &idx,
+                          const rendering::MacroSettings &macros, std::uint64_t kitSeed,
+                          std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
+                          core::ErrorCode &outCode, std::string &outReason, PreparationService *service,
+                          core::CancelToken *cancel, rendering::AssemblyVersion assembly) {
+    PreparationService local;
+    auto &preparation = service ? *service : local;
+    const int sIdx = static_cast<int>(role);
+    auto& slot = kit.slots[static_cast<std::size_t>(sIdx)];
+    if (slot.locked) {
+        outCode = core::ErrorCode::NoAlternative;
+        outReason = "Slot is locked";
+        return false;
+    }
+    if (slot.bodyLocked) {
+        return replaceSlotSurface(reader, idx, macros, kitSeed, role, kit, outCode, outReason,
+                                  &preparation, cancel);
     }
     if (idx.candidates.size() <= 1) {
         outCode = core::ErrorCode::NoAlternative;
@@ -485,9 +662,8 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
 
     const std::uint64_t h = splitmix64(kitSeed ^ splitmix64(kitRevision * 53ULL + static_cast<std::uint64_t>(sIdx) * 97ULL));
     const auto& chosen = idx.candidates[alts[static_cast<std::size_t>(h % alts.size())]];
-    slot.shot = preparation.prepare(reader, idx, chosen, macros, cancel);
-    slot.candidateId = chosen.id;
-    slot.filled = (slot.shot && slot.shot->peak > 1e-8);
+    slot.surfaceRevision = 0;
+    prepareSlotShot(reader, idx, chosen, sIdx, macros, kitSeed, assembly, nullptr, slot, preparation, cancel);
     int filled = 0;
     for (const auto& s : kit.slots) if (s.filled) ++filled;
     kit.filledCount = filled;
@@ -658,7 +834,58 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
        << core::json::quote(st.sourceSelectionVersion.empty()
                                 ? std::string(analysis::kSelectionMulti)
                                 : st.sourceSelectionVersion)
-       << "\n";
+       << ",\n";
+    js << "  \"assemblyVersion\": "
+       << core::json::quote(st.assemblyVersion.empty()
+                                ? std::string(rendering::kAssemblyLayers)
+                                : st.assemblyVersion)
+       << ",\n";
+    js << "  \"bodyLocks\": [";
+    for (int i = 0; i < kKitSlotCount; ++i) {
+        js << (st.bodyLocks[static_cast<std::size_t>(i)] ? "true" : "false")
+           << (i + 1 < kKitSlotCount ? ", " : "");
+    }
+    js << "],\n";
+    js << "  \"surfaceRevisions\": [";
+    for (int i = 0; i < kKitSlotCount; ++i) {
+        js << st.surfaceRevisions[static_cast<std::size_t>(i)]
+           << (i + 1 < kKitSlotCount ? ", " : "");
+    }
+    js << "],\n";
+    js << "  \"slotPlans\": [\n";
+    for (int i = 0; i < kKitSlotCount; ++i) {
+        const auto& optP = st.slotPlans[static_cast<std::size_t>(i)];
+        if (!optP.has_value() || optP->bodyId.empty()) {
+            js << "    null";
+        } else {
+            const auto& p = *optP;
+            js << "    {\"bodyId\": " << core::json::quote(p.bodyId)
+               << ", \"planId\": " << core::json::quote(p.planId)
+               << ", \"assemblyVersion\": " << core::json::quote(p.assemblyVersion)
+               << ", \"roleIndex\": " << p.roleIndex
+               << ", \"surfaceRevision\": " << p.surfaceRevision
+               << ", \"bodyLocked\": " << (p.bodyLocked ? "true" : "false")
+               << ", \"layers\": [";
+            bool firstL = true;
+            for (const auto& optL : p.layers) {
+                if (!optL.has_value()) continue;
+                if (!firstL) js << ", ";
+                firstL = false;
+                js << "{\"layer\": " << static_cast<int>(optL->layer)
+                   << ", \"candidateId\": " << core::json::quote(optL->candidateId)
+                   << ", \"first\": " << optL->first << ", \"end\": " << optL->end
+                   << ", \"sourceFirst\": " << optL->sourceFirst
+                   << ", \"sourceEnd\": " << optL->sourceEnd
+                   << ", \"offset\": " << optL->offset
+                   << ", \"gainDb\": " << core::json::number(optL->gainDb)
+                   << ", \"fadeIn\": " << optL->fadeIn
+                   << ", \"fadeOut\": " << optL->fadeOut << "}";
+            }
+            js << "]}";
+        }
+        js << (i + 1 < kKitSlotCount ? ",\n" : "\n");
+    }
+    js << "  ]\n";
     js << "}\n";
 
     auto tmp = path;
@@ -776,6 +1003,78 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
     } else {
         st.sourceSelectionVersion = std::string(analysis::kSelectionLegacy);
     }
+    // Optional SOUND-P2 field: missing means single-v0; unknown throws InputInvalid (SOUND-P2 §5)!
+    if (const auto* av = root.get("assemblyVersion")) {
+        if (av->type != SJson::String) {
+            throw core::EngineError(core::ErrorCode::InputInvalid, "assemblyVersion must be string");
+        }
+        (void)rendering::parseAssemblyVersion(av->s);
+        st.assemblyVersion = av->s;
+    } else {
+        st.assemblyVersion = std::string(rendering::kAssemblySingle);
+    }
+    if (const auto* bl = root.get("bodyLocks"); bl && bl->type == SJson::Array) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, bl->a.size()); ++i) {
+            if (bl->a[i].type == SJson::Bool) st.bodyLocks[i] = bl->a[i].b;
+        }
+    }
+    if (const auto* sr = root.get("surfaceRevisions"); sr && sr->type == SJson::Array) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, sr->a.size()); ++i) {
+            if (sr->a[i].type == SJson::Number) {
+                st.surfaceRevisions[i] = static_cast<std::uint64_t>(std::max<long long>(0LL, std::llround(sr->a[i].n)));
+            }
+        }
+    }
+    if (const auto* sp = root.get("slotPlans"); sp && sp->type == SJson::Array) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, sp->a.size()); ++i) {
+            const auto& pj = sp->a[i];
+            if (pj.type != SJson::Object) continue;
+            rendering::ShotPlan plan;
+            if (const auto* v = pj.get("bodyId"); v && v->type == SJson::String) plan.bodyId = v->s;
+            if (const auto* v = pj.get("planId"); v && v->type == SJson::String) plan.planId = v->s;
+            if (const auto* v = pj.get("assemblyVersion"); v && v->type == SJson::String) {
+                (void)rendering::parseAssemblyVersion(v->s);
+                plan.assemblyVersion = v->s;
+            } else {
+                plan.assemblyVersion = st.assemblyVersion;
+            }
+            if (const auto* v = pj.get("roleIndex"); v && v->type == SJson::Number)
+                plan.roleIndex = static_cast<int>(std::llround(v->n));
+            if (const auto* v = pj.get("surfaceRevision"); v && v->type == SJson::Number)
+                plan.surfaceRevision = static_cast<std::uint64_t>(std::max<long long>(0LL, std::llround(v->n)));
+            if (const auto* v = pj.get("bodyLocked"); v && v->type == SJson::Bool)
+                plan.bodyLocked = v->b;
+            if (const auto* la = pj.get("layers"); la && la->type == SJson::Array) {
+                for (const auto& lj : la->a) {
+                    if (lj.type != SJson::Object) continue;
+                    rendering::LayerPick pk;
+                    int lNum = 0;
+                    if (const auto* v = lj.get("layer"); v && v->type == SJson::Number)
+                        lNum = static_cast<int>(std::llround(v->n));
+                    if (lNum < 0 || lNum > 3) continue;
+                    pk.layer = static_cast<rendering::Layer>(lNum);
+                    if (const auto* v = lj.get("candidateId"); v && v->type == SJson::String) pk.candidateId = v->s;
+                    if (const auto* v = lj.get("first"); v && v->type == SJson::Number)
+                        pk.first = static_cast<core::Frame>(std::llround(v->n));
+                    if (const auto* v = lj.get("end"); v && v->type == SJson::Number)
+                        pk.end = static_cast<core::Frame>(std::llround(v->n));
+                    if (const auto* v = lj.get("sourceFirst"); v && v->type == SJson::Number)
+                        pk.sourceFirst = static_cast<core::Frame>(std::llround(v->n));
+                    if (const auto* v = lj.get("sourceEnd"); v && v->type == SJson::Number)
+                        pk.sourceEnd = static_cast<core::Frame>(std::llround(v->n));
+                    if (const auto* v = lj.get("offset"); v && v->type == SJson::Number)
+                        pk.offset = static_cast<int>(std::llround(v->n));
+                    if (const auto* v = lj.get("gainDb"); v && v->type == SJson::Number) pk.gainDb = v->n;
+                    if (const auto* v = lj.get("fadeIn"); v && v->type == SJson::Number)
+                        pk.fadeIn = static_cast<int>(std::llround(v->n));
+                    if (const auto* v = lj.get("fadeOut"); v && v->type == SJson::Number)
+                        pk.fadeOut = static_cast<int>(std::llround(v->n));
+                    plan.layers[static_cast<std::size_t>(lNum)] = std::move(pk);
+                }
+            }
+            if (!plan.bodyId.empty()) st.slotPlans[i] = std::move(plan);
+        }
+    }
     return st;
 }
 
@@ -833,7 +1132,7 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
         for (const auto& sl : loop.kit.slots) {
             if (!sl.filled || !sl.shot) continue;
             items.push_back({sl.candidateId, sl.shot->attack, sl.shot->impactFrame,
-                             sl.shot->leadFrames, sl.shot->pcm, sl.shot->sampleRate});
+                             sl.shot->leadFrames, sl.shot->pcm, sl.shot->sampleRate, sl.plan});
         }
         if (!items.empty()) {
             const auto kRes = rendering::exportKit(finalDir / "kit", items, opts.format,
@@ -886,8 +1185,32 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
             const auto& sl = loop.kit.slots[static_cast<std::size_t>(s)];
             js << "    {\"role\": " << core::json::quote(rhythm::slotRoleName(sl.role))
                << ", \"filled\": " << (sl.filled ? "true" : "false")
-               << ", \"candidateId\": " << core::json::quote(sl.candidateId) << "}"
-               << (s + 1 < kKitSlotCount ? "," : "") << "\n";
+               << ", \"candidateId\": " << core::json::quote(sl.candidateId)
+               << ", \"bodyId\": " << core::json::quote(sl.plan.bodyId.empty() ? sl.candidateId : sl.plan.bodyId)
+               << ", \"assemblyVersion\": "
+               << core::json::quote(sl.plan.assemblyVersion.empty()
+                                        ? std::string(rendering::kAssemblySingle)
+                                        : sl.plan.assemblyVersion)
+               << ", \"planId\": " << core::json::quote(sl.plan.planId)
+               << ", \"bodyLocked\": " << (sl.bodyLocked ? "true" : "false")
+               << ", \"surfaceRevision\": " << sl.surfaceRevision
+               << ", \"layers\": [";
+            bool firstL = true;
+            for (const auto& optL : sl.plan.layers) {
+                if (!optL.has_value()) continue;
+                if (!firstL) js << ", ";
+                firstL = false;
+                js << "{\"layer\": " << core::json::quote(std::string(rendering::layerName(optL->layer)))
+                   << ", \"candidateId\": " << core::json::quote(optL->candidateId)
+                   << ", \"first\": " << optL->first << ", \"end\": " << optL->end
+                   << ", \"sourceFirst\": " << optL->sourceFirst
+                   << ", \"sourceEnd\": " << optL->sourceEnd
+                   << ", \"offset\": " << optL->offset
+                   << ", \"gainDb\": " << core::json::number(optL->gainDb)
+                   << ", \"fadeIn\": " << optL->fadeIn
+                   << ", \"fadeOut\": " << optL->fadeOut << "}";
+            }
+            js << "]}" << (s + 1 < kKitSlotCount ? "," : "") << "\n";
         }
         js << "  ]\n}\n";
         std::ofstream mf(out.manifestPath, std::ios::binary | std::ios::trunc);

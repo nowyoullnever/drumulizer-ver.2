@@ -28,13 +28,23 @@ public:
     explicit PreparationService(size_t budget = 128u << 20) : budget_(budget) {}
     Shot prepare(const io::SourceReader&, const analysis::SourceIndex&, const analysis::CandidateEntry&,
                  const rendering::MacroSettings&, core::CancelToken* = nullptr, int length = 0);
+    // SOUND-P2: assemble Body + auxiliary layers using shared component cache & 128 MiB LRU.
+    Shot prepareAssembled(const io::SourceReader&, const analysis::SourceIndex&,
+                          const rendering::ShotPlan&, const rendering::MacroSettings&,
+                          core::CancelToken* = nullptr, int length = 0,
+                          const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks = {});
+    // SOUND-P2: on-demand single-layer audition buffer (not cached in LRU).
+    drum::Channels auditionLayer(const io::SourceReader&, const analysis::SourceIndex&,
+                                 const rendering::ShotPlan&, std::optional<rendering::Layer> onlyLayer,
+                                 const rendering::MacroSettings&, core::CancelToken* = nullptr);
     BaseScan scanBase(const io::SourceReader&, core::CancelToken* = nullptr);
     Index scan(const io::SourceReader&, const analysis::IndexOptions& = {},
                core::CancelToken* = nullptr);
     Target target(const io::SourceReader&, core::CancelToken* = nullptr);
     rendering::SourceMaterial material(const io::SourceReader&, const analysis::SourceIndex&,
                                        const analysis::CandidateEntry&, const rendering::MacroSettings&,
-                                       core::CancelToken* = nullptr);
+                                       core::CancelToken* = nullptr,
+                                       rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1);
 
 private:
     using Value = std::variant<Component, Shot>;
@@ -67,5 +77,10 @@ private:
     Value* find(const std::string&);
     void insert(std::string, Value, size_t);
     BaseScan scanBaseLocked(const io::SourceReader&, core::CancelToken*);
+    Component getComponentLocked(const io::SourceReader&, const analysis::SourceIndex&,
+                                 const analysis::CandidateEntry&, core::CancelToken*);
+    Shot prepareSingleLocked(const io::SourceReader&, const analysis::SourceIndex&,
+                             const analysis::CandidateEntry&, const rendering::MacroSettings&,
+                             core::CancelToken*, int length);
 };
 } // namespace d2::app

@@ -871,9 +871,9 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
             }
         }
 
-        res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId, bestErr,
-                                  ev.strength, ev.bandDecayMs, ev.bandDecayMeasured, distance, minDb,
-                                  maxDb});
+        res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId,
+                                  chosen.item->planId, bestErr, ev.strength, ev.bandDecayMs,
+                                  ev.bandDecayMeasured, distance, minDb, maxDb});
     }
 
     if (res.placements.empty()) {
@@ -951,17 +951,748 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
         const auto* item = sorted[i];
         sidecar << "    {\n";
         sidecar << "      \"candidateId\": " << core::json::quote(item->candidateId) << ",\n";
+        sidecar << "      \"assemblyVersion\": "
+                << core::json::quote(item->plan.assemblyVersion.empty()
+                                         ? std::string(kAssemblySingle)
+                                         : item->plan.assemblyVersion)
+                << ",\n";
+        sidecar << "      \"planId\": " << core::json::quote(item->plan.planId) << ",\n";
         sidecar << "      \"fileName\": "
                 << core::json::quote(result.files[i].finalPath.filename().string()) << ",\n";
         sidecar << "      \"attack\": " << (item->attack ? "true" : "false") << ",\n";
         sidecar << "      \"impactFrame\": " << item->impactFrame << ",\n";
         sidecar << "      \"leadFrames\": " << item->leadFrames << ",\n";
         sidecar << "      \"sampleRate\": " << item->sampleRate << ",\n";
+        sidecar << "      \"layers\": [";
+        bool firstL = true;
+        for (const auto& optL : item->plan.layers) {
+            if (!optL.has_value()) continue;
+            if (!firstL) sidecar << ", ";
+            firstL = false;
+            sidecar << "{\"layer\": " << core::json::quote(std::string(layerName(optL->layer)))
+                    << ", \"candidateId\": " << core::json::quote(optL->candidateId)
+                    << ", \"first\": " << optL->first << ", \"end\": " << optL->end
+                    << ", \"sourceFirst\": " << optL->sourceFirst
+                    << ", \"sourceEnd\": " << optL->sourceEnd
+                    << ", \"offset\": " << optL->offset
+                    << ", \"gainDb\": " << core::json::number(optL->gainDb)
+                    << ", \"fadeIn\": " << optL->fadeIn
+                    << ", \"fadeOut\": " << optL->fadeOut << "}";
+        }
+        sidecar << "],\n";
         sidecar << "      \"sha256\": " << core::json::quote(result.files[i].contentSha256) << "\n";
         sidecar << "    }" << (i + 1 < sorted.size() ? "," : "") << "\n";
     }
     sidecar << "  ]\n}\n";
     return result;
+}
+
+// ============================================================================
+// SOUND-P2: Layered Source Shot Planning & Coherent Single-Hit Assembly
+// ============================================================================
+
+namespace {
+
+std::uint64_t p2Splitmix64(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+core::Frame engineToSourceAbsFrame(const analysis::SourceIndex& idx, core::Frame engFrame) noexcept {
+    const core::Frame clamped = std::clamp<core::Frame>(engFrame, 0, std::max<core::Frame>(0, idx.engineFrames));
+    return idx.decodedOrigin + idx.firstSourceFrame +
+           core::mapSourceToInternalFrame(clamped, 0, std::max(1, idx.engineHz), std::max(1, idx.sourceHz));
+}
+
+core::Frame safeCandidateEndFrame(const analysis::SourceIndex& idx, const analysis::CandidateEntry& c,
+                                  core::Frame startFrame, int maxFrames) noexcept {
+    const int fs = std::max(1, idx.engineHz);
+    core::Frame endF = std::min<core::Frame>(idx.engineFrames, startFrame + std::max(1, maxFrames));
+    if (c.sourceFeatures.observedMs > 0.0f) {
+        const core::Frame obsEnd =
+            c.impactFrame + static_cast<core::Frame>(std::llround(c.sourceFeatures.observedMs * fs / 1000.0));
+        if (obsEnd > startFrame) endF = std::min(endF, obsEnd);
+    }
+    if (idx.baseScan) {
+        const core::Frame minNext = c.impactFrame + std::max<core::Frame>(1, fs * 15 / 1000);
+        for (int atkBin : idx.baseScan->strongAttackBins) {
+            if (atkBin < 0 || atkBin >= static_cast<int>(idx.baseScan->probes.size())) continue;
+            const core::Frame af = idx.baseScan->probes[static_cast<std::size_t>(atkBin)].start;
+            if (af >= minNext && af > startFrame) {
+                endF = std::min(endF, af);
+                break;
+            }
+        }
+    }
+    return std::max(startFrame, std::min(endF, idx.engineFrames));
+}
+
+bool intervalsOverlap(core::Frame a0, core::Frame a1, core::Frame b0, core::Frame b1, int margin) noexcept {
+    return std::max(a0 - margin, b0) < std::min(a1 + margin, b1);
+}
+
+double layerScore(Layer layer, int roleIndex, const analysis::CandidateEntry& c, bool& eligible) noexcept {
+    eligible = false;
+    const auto& sf = c.sourceFeatures;
+    if (!sf.hasDetailedFeatures) return 0.0;
+    const int r = std::clamp(roleIndex, 0, 3);
+    const double roleAff = std::clamp(static_cast<double>(sf.affinity[static_cast<std::size_t>(r)]), 0.0, 1.0);
+    const double atk = std::clamp(static_cast<double>(sf.evidence[0]), 0.0, 1.0);
+    const double sus = std::clamp(static_cast<double>(sf.evidence[1]), 0.0, 1.0);
+    const double fric = std::clamp(static_cast<double>(sf.evidence[2]), 0.0, 1.0);
+    const double tail = std::clamp(static_cast<double>(sf.evidence[3]), 0.0, 1.0);
+    const double trans = std::clamp(static_cast<double>(sf.evidence[4]), 0.0, 1.0);
+    const double early = std::clamp(static_cast<double>(sf.earlyRatio), 0.0, 1.0);
+    const double flat = std::clamp(static_cast<double>(sf.flatness), 0.0, 1.0);
+    const double midHighShare = static_cast<double>(sf.bandShare[2]) + static_cast<double>(sf.bandShare[3]) +
+                                static_cast<double>(sf.bandShare[4]) + static_cast<double>(sf.bandShare[5]);
+
+    switch (layer) {
+    case Layer::Attack: {
+        if (atk < 0.20 || early < 0.15) return 0.0;
+        eligible = true;
+        return std::clamp(0.60 * atk + 0.25 * early + 0.15 * roleAff, 0.0, 1.0);
+    }
+    case Layer::Texture: {
+        if (midHighShare < 0.20 || (fric < 0.15 && flat < 0.08 && trans < 0.20)) return 0.0;
+        if (atk >= 0.78 && fric < 0.35) return 0.0;
+        eligible = true;
+        return std::clamp(0.50 * fric + 0.25 * flat + 0.25 * trans, 0.0, 1.0);
+    }
+    case Layer::Tail: {
+        bool anyDecay = false;
+        for (int b = 0; b < 4; ++b) {
+            if (sf.decayValid[static_cast<std::size_t>(b)] && sf.decayMeasured[static_cast<std::size_t>(b)]) {
+                anyDecay = true;
+            }
+        }
+        if (sf.observedMs < 55.0f || (tail < 0.18 && sus < 0.35 && !anyDecay)) return 0.0;
+        eligible = true;
+        return std::clamp(0.60 * tail + 0.25 * sus + 0.15 * roleAff, 0.0, 1.0);
+    }
+    case Layer::Body:
+        eligible = true;
+        return roleAff;
+    }
+    return 0.0;
+}
+
+LayerPick makePick(const analysis::SourceIndex& idx, const analysis::CandidateEntry& c, Layer layer,
+                   int roleIndex, const AssemblyConfig& cfg) noexcept {
+    const int fs = std::max(1, idx.engineHz);
+    LayerPick pk;
+    pk.layer = layer;
+    pk.candidateId = c.id;
+    const core::Frame imp = std::clamp<core::Frame>(c.impactFrame, 0, std::max<core::Frame>(0, idx.engineFrames - 1));
+
+    if (layer == Layer::Body) {
+        pk.first = imp;
+        pk.end = safeCandidateEndFrame(idx, c, imp, fs / 2);
+        pk.offset = 0;
+        pk.gainDb = 0.0;
+        pk.fadeIn = 0;
+        pk.fadeOut = std::max(1, fs / 500);
+    } else if (layer == Layer::Attack) {
+        const int maxLen = std::max(16, static_cast<int>(std::llround(fs * 0.018)));
+        pk.first = imp;
+        pk.end = safeCandidateEndFrame(idx, c, imp, maxLen);
+        pk.offset = 0;
+        pk.gainDb = cfg.attackTargetDb;
+        pk.fadeIn = 0;
+        const int dur = static_cast<int>(pk.end - pk.first);
+        pk.fadeOut = std::clamp(static_cast<int>(std::llround(fs * 0.007)), std::max(1, fs * 4 / 1000),
+                                std::max(1, std::min(dur, fs * 10 / 1000)));
+    } else if (layer == Layer::Texture) {
+        const int maxLen = std::max(32, static_cast<int>(std::llround(fs * (roleIndex == 0 ? 0.055 : 0.086))));
+        pk.first = imp;
+        pk.end = safeCandidateEndFrame(idx, c, imp, maxLen);
+        pk.offset = static_cast<int>(std::llround(fs * 0.004));
+        pk.gainDb = (roleIndex == 0) ? (cfg.textureTargetDb - 3.0) : cfg.textureTargetDb;
+        const int dur = static_cast<int>(pk.end - pk.first);
+        pk.fadeIn = std::clamp(static_cast<int>(std::llround(fs * 0.003)), std::max(1, fs * 2 / 1000),
+                               std::max(1, dur / 3));
+        pk.fadeOut = std::clamp(static_cast<int>(std::llround(fs * 0.014)), std::max(1, fs * 4 / 1000),
+                                std::max(1, dur / 2));
+    } else {
+        const int skipAtk = static_cast<int>(std::llround(fs * 0.022));
+        const core::Frame tailStart = std::min(idx.engineFrames, imp + skipAtk);
+        const int maxLen = std::max(32, static_cast<int>(std::llround(fs * 0.180)));
+        pk.first = tailStart;
+        pk.end = safeCandidateEndFrame(idx, c, tailStart, maxLen);
+        const double joinMs = (roleIndex == 2) ? 28.0 : ((roleIndex == 0) ? 52.0 : 38.0);
+        pk.offset = static_cast<int>(std::llround(fs * joinMs / 1000.0));
+        pk.gainDb = cfg.tailTargetDb;
+        const int dur = static_cast<int>(pk.end - pk.first);
+        pk.fadeIn = std::clamp(static_cast<int>(std::llround(fs * 0.018)), std::max(1, fs * 10 / 1000),
+                               std::max(1, dur / 2));
+        pk.fadeOut = std::clamp(static_cast<int>(std::llround(fs * 0.020)), std::max(1, fs * 8 / 1000),
+                                std::max(1, dur / 2));
+    }
+
+    pk.sourceFirst = engineToSourceAbsFrame(idx, pk.first);
+    pk.sourceEnd = engineToSourceAbsFrame(idx, pk.end);
+    return pk;
+}
+
+double computeLowBandEnergy80ms(const drum::Channels& pcm, int fs, int leadFrames) noexcept {
+    if (pcm.empty() || pcm[0].empty() || fs <= 0) return 0.0;
+    const int n = static_cast<int>(pcm[0].size());
+    const int start = std::clamp(leadFrames, 0, n);
+    const int end = std::min(n, start + static_cast<int>(std::llround(fs * 0.080)));
+    if (end <= start) return 0.0;
+    const double alpha = 1.0 - std::exp(-2.0 * pi * 180.0 / static_cast<double>(fs));
+    double sqSum = 0.0;
+    for (const auto& ch : pcm) {
+        double lp = 0.0;
+        for (int i = start; i < end; ++i) {
+            lp += alpha * (ch[static_cast<std::size_t>(i)] - lp);
+            sqSum += lp * lp;
+        }
+    }
+    return sqSum / static_cast<double>(pcm.size() * static_cast<std::size_t>(end - start));
+}
+
+void applyHighPass180InPlace(drum::Channels& buf, int fs) noexcept {
+    if (buf.empty() || fs <= 0) return;
+    const double alpha = 1.0 - std::exp(-2.0 * pi * 180.0 / static_cast<double>(fs));
+    for (auto& ch : buf) {
+        double lp = 0.0;
+        for (double& x : ch) {
+            lp += alpha * (x - lp);
+            x -= lp;
+        }
+    }
+}
+
+drum::Channels extractLayerSlice(const LayerContributor& contrib, const LayerPick& pick,
+                                 int targetChannels, int fs, int outLen, int leadFrames) {
+    drum::Channels slice(static_cast<std::size_t>(targetChannels),
+                         drum::Signal(static_cast<std::size_t>(outLen), 0.0));
+    if (!contrib.parts || contrib.parts->empty() || pick.end <= pick.first) return slice;
+
+    const int partLen = static_cast<int>((*contrib.parts)[0].s.size());
+    const int validLimit = std::max(0, partLen - std::max(0, contrib.tailPad));
+    const int validStart = std::max(0, contrib.headPad);
+    const int srcStart = static_cast<int>(pick.first - contrib.base);
+    int srcLen = static_cast<int>(pick.end - pick.first);
+
+    const int dstStart = leadFrames + pick.offset;
+    if (dstStart >= outLen || srcLen <= 0) return slice;
+    srcLen = std::min(srcLen, outLen - std::max(0, dstStart));
+    if (srcLen < 8) return slice;
+
+    auto fillFrom = [&](bool fullFallback) -> double {
+        double sq = 0.0;
+        int cnt = 0;
+        for (auto& ch : slice) std::fill(ch.begin(), ch.end(), 0.0);
+        for (int i = 0; i < srcLen; ++i) {
+            const int d = dstStart + i;
+            if (d < 0 || d >= outLen) continue;
+            const int sIdx = srcStart + i;
+            if (sIdx < validStart || sIdx >= validLimit) continue;
+            for (int c = 0; c < targetChannels; ++c) {
+                const auto sc = static_cast<std::size_t>(std::min(c, static_cast<int>(contrib.parts->size()) - 1));
+                const auto& pt = (*contrib.parts)[sc];
+                const auto u = static_cast<std::size_t>(sIdx);
+                double v = 0.0;
+                if (fullFallback) {
+                    v = pt.s[u] + pt.t[u] + pt.n[u];
+                } else if (pick.layer == Layer::Attack) {
+                    v = pt.t[u] + 0.25 * pt.n[u];
+                } else if (pick.layer == Layer::Texture) {
+                    v = pt.n[u];
+                } else {
+                    v = pt.s[u] + 0.70 * pt.n[u];
+                }
+                slice[static_cast<std::size_t>(c)][static_cast<std::size_t>(d)] = v;
+                sq += v * v;
+            }
+            ++cnt;
+        }
+        return (cnt > 0) ? std::sqrt(sq / static_cast<double>(cnt * targetChannels)) : 0.0;
+    };
+
+    double rms = fillFrom(false);
+    if (rms < 1e-4) {
+        rms = fillFrom(true);
+    }
+    if (rms < 1e-6) {
+        for (auto& ch : slice) std::fill(ch.begin(), ch.end(), 0.0);
+        return slice;
+    }
+
+    int effectiveLen = srcLen;
+    if (pick.layer == Layer::Attack) {
+        const int guard = static_cast<int>(std::llround(fs * 0.008));
+        double firstPeak = 0.0;
+        for (int i = 0; i < std::min(srcLen, guard); ++i) {
+            const int d = dstStart + i;
+            if (d < 0 || d >= outLen) continue;
+            for (int c = 0; c < targetChannels; ++c) {
+                firstPeak = std::max(firstPeak, std::abs(slice[static_cast<std::size_t>(c)][static_cast<std::size_t>(d)]));
+            }
+        }
+        if (firstPeak > 1e-6 && srcLen > guard + 4) {
+            double trough = firstPeak;
+            for (int i = guard; i < srcLen; ++i) {
+                const int d = dstStart + i;
+                if (d < 0 || d >= outLen) break;
+                double sampleAbs = 0.0;
+                for (int c = 0; c < targetChannels; ++c) {
+                    sampleAbs = std::max(sampleAbs, std::abs(slice[static_cast<std::size_t>(c)][static_cast<std::size_t>(d)]));
+                }
+                trough = std::min(trough, sampleAbs);
+                if (trough < firstPeak * 0.30 && sampleAbs > firstPeak * 0.65) {
+                    effectiveLen = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    const int fIn = std::clamp(pick.fadeIn, 0, effectiveLen);
+    const int fOut = std::clamp(std::max(pick.fadeOut, std::max(1, fs / 1000)), 0, effectiveLen);
+    for (int i = 0; i < srcLen; ++i) {
+        const int d = dstStart + i;
+        if (d < 0 || d >= outLen) continue;
+        double env = 1.0;
+        if (i >= effectiveLen) {
+            env = 0.0;
+        } else {
+            if (fIn > 0 && i < fIn) {
+                const double u = static_cast<double>(i) / static_cast<double>(fIn);
+                env *= 0.5 - 0.5 * std::cos(pi * u);
+            }
+            const int rem = effectiveLen - 1 - i;
+            if (fOut > 0 && rem < fOut) {
+                const double u = static_cast<double>(rem) / static_cast<double>(fOut);
+                env *= 0.5 - 0.5 * std::cos(pi * u);
+            }
+        }
+        for (int c = 0; c < targetChannels; ++c) {
+            slice[static_cast<std::size_t>(c)][static_cast<std::size_t>(d)] *= env;
+        }
+    }
+    return slice;
+}
+
+double sliceRmsRange(const drum::Channels& chs, int start, int len) noexcept {
+    if (chs.empty() || len <= 0) return 0.0;
+    const int n = static_cast<int>(chs[0].size());
+    const int lo = std::clamp(start, 0, n);
+    const int hi = std::clamp(start + len, lo, n);
+    if (hi <= lo) return 0.0;
+    double sq = 0.0;
+    for (const auto& ch : chs) {
+        for (int i = lo; i < hi; ++i) sq += ch[static_cast<std::size_t>(i)] * ch[static_cast<std::size_t>(i)];
+    }
+    return std::sqrt(sq / static_cast<double>(chs.size() * static_cast<std::size_t>(hi - lo)));
+}
+
+} // namespace
+
+std::string computePlanId(const std::string& sourceFingerprint, core::Frame firstSourceFrame,
+                          core::Frame endSourceFrame, int engineHz, const ShotPlan& plan) {
+    std::ostringstream os;
+    os << sourceFingerprint << "|" << firstSourceFrame << ":" << endSourceFrame << "|" << engineHz
+       << "|" << plan.roleIndex << "|"
+       << (plan.assemblyVersion.empty() ? std::string(kAssemblyLayers) : plan.assemblyVersion);
+    for (int i = 0; i < 4; ++i) {
+        os << "|L" << i << ":";
+        if (plan.layers[static_cast<std::size_t>(i)].has_value()) {
+            const auto& p = *plan.layers[static_cast<std::size_t>(i)];
+            os << p.candidateId << "," << p.first << ":" << p.end << "," << p.offset << ","
+               << static_cast<std::int64_t>(std::llround(p.gainDb * 1000.0)) << ","
+               << p.fadeIn << "," << p.fadeOut;
+        } else {
+            os << "none";
+        }
+    }
+    return "pln-" + core::Sha256::hashString(os.str()).substr(0, 12);
+}
+
+ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::CandidateEntry& body,
+                            int roleIndex, std::uint64_t kitSeed, std::uint64_t surfaceRevision,
+                            bool replaceSurface, const ShotPlan* previousPlan,
+                            const AssemblyConfig& cfg) {
+    ShotPlanCandidates result;
+    const int role = std::clamp(roleIndex, 0, 3);
+    const int fs = std::max(1, idx.engineHz);
+    const int overlapMargin = std::max(1, fs * 25 / 1000);
+
+    auto& plan = result.plan;
+    plan.bodyId = body.id;
+    plan.assemblyVersion = std::string(kAssemblyLayers);
+    plan.roleIndex = role;
+    plan.surfaceRevision = surfaceRevision;
+    plan.bodyLocked = previousPlan ? previousPlan->bodyLocked : false;
+    plan.layers[0] = makePick(idx, body, Layer::Body, role, cfg);
+
+    if (!body.sourceFeatures.hasDetailedFeatures || idx.candidates.size() <= 1) {
+        plan.planId = computePlanId(idx.contentFingerprint, idx.firstSourceFrame, idx.endSourceFrame,
+                                    idx.engineHz, plan);
+        return result;
+    }
+
+    const auto& bodyPick = *plan.layers[0];
+    const double gainMargin = replaceSurface ? 0.0 : cfg.minGainOverBody;
+
+    struct RankedCand {
+        std::size_t idxPos = 0;
+        double score = 0.0;
+        LayerPick pick;
+    };
+    std::array<std::vector<RankedCand>, 4> rankedPerLayer;
+
+    for (int l = 1; l <= 3; ++l) {
+        const Layer layer = static_cast<Layer>(l);
+        if (role == 3 && layer == Layer::Attack && !replaceSurface) continue;
+
+        bool bodyElig = false;
+        const double bodyLayerScore = layerScore(layer, role, body, bodyElig);
+        if (!replaceSurface && bodyElig && bodyLayerScore >= 0.72) continue;
+
+        const double minScore = replaceSurface ? (cfg.minLayerScore * 0.72) : cfg.minLayerScore;
+
+        for (std::size_t ci = 0; ci < idx.candidates.size(); ++ci) {
+            const auto& c = idx.candidates[ci];
+            if (c.id == body.id) continue;
+            if (!c.sourceFeatures.hasDetailedFeatures) continue;
+            bool elig = false;
+            const double sc = layerScore(layer, role, c, elig);
+            if (!elig || sc < minScore) continue;
+            if (sc < bodyLayerScore + gainMargin) continue;
+
+            LayerPick pk = makePick(idx, c, layer, role, cfg);
+            if (pk.end - pk.first < std::max(16, fs * 6 / 1000)) continue;
+            if (intervalsOverlap(pk.first, pk.end, bodyPick.first, bodyPick.end, overlapMargin)) continue;
+            rankedPerLayer[static_cast<std::size_t>(l)].push_back({ci, sc, std::move(pk)});
+        }
+
+        auto& vec = rankedPerLayer[static_cast<std::size_t>(l)];
+        std::sort(vec.begin(), vec.end(), [](const RankedCand& a, const RankedCand& b) {
+            const auto qa = static_cast<std::int64_t>(std::llround(a.score * 1e6));
+            const auto qb = static_cast<std::int64_t>(std::llround(b.score * 1e6));
+            if (qa != qb) return qa > qb;
+            return a.pick.candidateId < b.pick.candidateId;
+        });
+    }
+
+    auto compatible = [&](const std::optional<LayerPick>& a, const std::optional<LayerPick>& b) {
+        if (!a.has_value() || !b.has_value()) return true;
+        if (a->candidateId == b->candidateId) return false;
+        return !intervalsOverlap(a->first, a->end, b->first, b->end, overlapMargin);
+    };
+
+    if (!replaceSurface) {
+        for (int l : {1, 2, 3}) {
+            const auto& vec = rankedPerLayer[static_cast<std::size_t>(l)];
+            for (const auto& rc : vec) {
+                bool ok = true;
+                for (int prev = 1; prev < l; ++prev) {
+                    if (!compatible(rc.pick, plan.layers[static_cast<std::size_t>(prev)])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                if (!plan.layers[static_cast<std::size_t>(l)].has_value()) {
+                    plan.layers[static_cast<std::size_t>(l)] = rc.pick;
+                } else if (!result.fallbacks[static_cast<std::size_t>(l)].has_value()) {
+                    result.fallbacks[static_cast<std::size_t>(l)] = rc.pick;
+                    break;
+                }
+            }
+        }
+    } else {
+        auto prevSig = [&]() -> std::string {
+            if (!previousPlan) return {};
+            std::string s;
+            for (int l = 1; l <= 3; ++l) {
+                s += "|";
+                if (previousPlan->layers[static_cast<std::size_t>(l)].has_value()) {
+                    s += previousPlan->layers[static_cast<std::size_t>(l)]->candidateId;
+                }
+            }
+            return s;
+        }();
+
+        struct Combo {
+            std::array<std::optional<LayerPick>, 4> layers;
+            double totalScore = 0.0;
+            std::string sig;
+        };
+        std::vector<Combo> combos;
+
+        auto topList = [&](int l) {
+            std::vector<std::optional<RankedCand>> opts;
+            const auto& vec = rankedPerLayer[static_cast<std::size_t>(l)];
+            const std::size_t cap = std::min<std::size_t>(vec.size(), 4);
+            for (std::size_t i = 0; i < cap; ++i) opts.push_back(vec[i]);
+            opts.push_back(std::nullopt);
+            return opts;
+        };
+
+        const auto aOpts = topList(1);
+        const auto tOpts = topList(2);
+        const auto rOpts = topList(3);
+
+        for (const auto& ao : aOpts) {
+            const std::optional<LayerPick> ap = ao ? std::optional<LayerPick>(ao->pick) : std::nullopt;
+            for (const auto& to : tOpts) {
+                const std::optional<LayerPick> tp = to ? std::optional<LayerPick>(to->pick) : std::nullopt;
+                if (!compatible(ap, tp)) continue;
+                for (const auto& ro : rOpts) {
+                    const std::optional<LayerPick> rp = ro ? std::optional<LayerPick>(ro->pick) : std::nullopt;
+                    if (!compatible(ap, rp) || !compatible(tp, rp)) continue;
+                    if (!ap && !tp && !rp) continue;
+                    std::string sig = "|" + (ap ? ap->candidateId : std::string{}) +
+                                      "|" + (tp ? tp->candidateId : std::string{}) +
+                                      "|" + (rp ? rp->candidateId : std::string{});
+                    if (sig == prevSig) continue;
+                    Combo cb;
+                    cb.layers[0] = plan.layers[0];
+                    cb.layers[1] = ap;
+                    cb.layers[2] = tp;
+                    cb.layers[3] = rp;
+                    cb.totalScore = (ao ? ao->score : 0.0) + (to ? to->score : 0.0) + (ro ? ro->score : 0.0);
+                    cb.sig = std::move(sig);
+                    combos.push_back(std::move(cb));
+                }
+            }
+        }
+
+        if (!combos.empty()) {
+            std::sort(combos.begin(), combos.end(), [](const Combo& a, const Combo& b) {
+                const auto qa = static_cast<std::int64_t>(std::llround(a.totalScore * 1e6));
+                const auto qb = static_cast<std::int64_t>(std::llround(b.totalScore * 1e6));
+                if (qa != qb) return qa > qb;
+                return a.sig < b.sig;
+            });
+            const std::size_t topPool = std::min<std::size_t>(combos.size(), 8);
+            const std::uint64_t h = p2Splitmix64(
+                kitSeed ^ p2Splitmix64(surfaceRevision * 67ULL + static_cast<std::uint64_t>(role) * 29ULL));
+            const auto& chosen = combos[static_cast<std::size_t>(h % topPool)];
+            plan.layers = chosen.layers;
+        } else if (previousPlan && previousPlan->bodyId == body.id) {
+            plan = *previousPlan;
+        }
+    }
+
+    plan.planId = computePlanId(idx.contentFingerprint, idx.firstSourceFrame, idx.endSourceFrame,
+                                idx.engineHz, plan);
+    return result;
+}
+
+PreparedShot assembleShot(const PreparedShot& bodyShot, const ShotPlan& requestedPlan,
+                          std::span<const LayerContributor> contributors,
+                          const std::array<std::optional<LayerPick>, 4>& fallbacks,
+                          const AssemblyConfig& cfg,
+                          std::atomic<size_t>* measurementCalls) {
+    PreparedShot out = bodyShot;
+    out.plan = requestedPlan;
+
+    if (bodyShot.pcm.empty() || bodyShot.pcm[0].empty() || bodyShot.peak <= 1e-8 ||
+        bodyShot.activeRms <= 1e-8 || !requestedPlan.hasAuxiliaryLayers()) {
+        return out;
+    }
+
+    const int fs = bodyShot.sampleRate;
+    const int chs = static_cast<int>(bodyShot.pcm.size());
+    const int outLen = static_cast<int>(bodyShot.pcm[0].size());
+    const int lead = bodyShot.leadFrames;
+
+    auto findContrib = [&](const std::string& cid) -> const LayerContributor* {
+        for (const auto& c : contributors) {
+            if (c.candidateId == cid && c.parts && !c.parts->empty()) return &c;
+        }
+        return nullptr;
+    };
+
+    const double bodyLowBefore = computeLowBandEnergy80ms(bodyShot.pcm, fs, lead);
+    const double maxAuxBoostLin = std::pow(10.0, cfg.maxAuxBoostDb / 20.0);
+    const double lowCancelRatio = std::pow(10.0, -cfg.maxLowCancelDb / 10.0);
+
+    drum::Channels mix = bodyShot.pcm;
+    bool anyAuxApplied = false;
+
+    for (int l = 1; l <= 3; ++l) {
+        const auto& reqOpt = requestedPlan.layers[static_cast<std::size_t>(l)];
+        if (!reqOpt.has_value()) continue;
+
+        std::array<const LayerPick*, 2> tries{
+            &(*reqOpt),
+            fallbacks[static_cast<std::size_t>(l)].has_value()
+                ? &(*fallbacks[static_cast<std::size_t>(l)])
+                : nullptr};
+
+        bool layerAccepted = false;
+        bool hiddenByDecay = false;
+
+        for (const LayerPick* pkPtr : tries) {
+            if (!pkPtr) continue;
+            LayerPick pk = *pkPtr;
+
+            if (pk.layer == Layer::Tail && (lead + pk.offset + std::max(16, fs * 15 / 1000) >= outLen)) {
+                hiddenByDecay = true;
+                break;
+            }
+
+            const auto* contrib = findContrib(pk.candidateId);
+            if (!contrib) continue;
+
+            drum::Channels aux = extractLayerSlice(*contrib, pk, chs, fs, outLen, lead);
+            if (requestedPlan.roleIndex == 0 && (pk.layer == Layer::Texture || pk.layer == Layer::Tail)) {
+                applyHighPass180InPlace(aux, fs);
+            }
+
+            const int segLen = std::min(outLen - std::max(0, lead + pk.offset),
+                                        static_cast<int>(pk.end - pk.first));
+            const double auxRms = sliceRmsRange(aux, lead + pk.offset, segLen);
+            if (!std::isfinite(auxRms) || auxRms < 1e-5) continue;
+
+            const double bodyRefRms = std::max(1e-5, bodyShot.activeRms);
+            const double targetLin = std::pow(10.0, pk.gainDb / 20.0);
+            const double rawScale = (bodyRefRms * targetLin) / auxRms;
+            const double scale = std::clamp(rawScale, 0.0, maxAuxBoostLin);
+
+            if (auxRms * scale < 1e-5) continue;
+
+            auto buildCandidateMix = [&](const drum::Channels& layerBuf) {
+                drum::Channels cand = mix;
+                if (pk.layer == Layer::Attack) {
+                    const int xfade = std::clamp(pk.fadeOut, std::max(1, fs * 4 / 1000),
+                                                 std::min(outLen - lead, fs * 12 / 1000));
+                    const double alpha180 = 1.0 - std::exp(-2.0 * pi * 180.0 / static_cast<double>(fs));
+                    for (int c = 0; c < chs; ++c) {
+                        double lpBody = 0.0;
+                        double lpAux = 0.0;
+                        for (int i = 0; i < outLen; ++i) {
+                            const double bVal = cand[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)];
+                            const double aVal = layerBuf[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] * scale;
+                            lpBody += alpha180 * (bVal - lpBody);
+                            lpAux += alpha180 * (aVal - lpAux);
+                            const double bHi = bVal - lpBody;
+                            const double aHi = aVal - lpAux;
+                            const int rel = i - lead;
+                            if (rel >= 0 && rel < xfade) {
+                                const double u = static_cast<double>(rel) / static_cast<double>(xfade);
+                                const double w = 0.5 - 0.5 * std::cos(pi * u);
+                                cand[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] =
+                                    lpBody + (1.0 - w) * aHi + (0.35 + 0.65 * w) * bHi +
+                                    (requestedPlan.roleIndex == 0 ? 0.0 : 0.25 * (1.0 - w) * lpAux);
+                            } else if (rel >= xfade && rel < static_cast<int>(pk.end - pk.first)) {
+                                cand[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] = bVal + 0.25 * aHi;
+                            }
+                        }
+                    }
+                } else {
+                    for (int c = 0; c < chs; ++c) {
+                        for (int i = 0; i < outLen; ++i) {
+                            cand[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] +=
+                                layerBuf[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] * scale;
+                        }
+                    }
+                }
+                return cand;
+            };
+
+            drum::Channels trial = buildCandidateMix(aux);
+
+            if (bodyLowBefore > 1e-8) {
+                const double lowAfter = computeLowBandEnergy80ms(trial, fs, lead);
+                if (lowAfter < bodyLowBefore * lowCancelRatio) {
+                    applyHighPass180InPlace(aux, fs);
+                    trial = buildCandidateMix(aux);
+                    const double lowRetry = computeLowBandEnergy80ms(trial, fs, lead);
+                    if (lowRetry < bodyLowBefore * lowCancelRatio) {
+                        continue;
+                    }
+                }
+            }
+
+            const double trialRms = activeRms100ms(trial, fs);
+            if (!std::isfinite(trialRms) || trialRms < bodyShot.activeRms * 0.45) {
+                continue;
+            }
+
+            mix = std::move(trial);
+            out.plan.layers[static_cast<std::size_t>(l)] = pk;
+            anyAuxApplied = true;
+            layerAccepted = true;
+            break;
+        }
+
+        if (!layerAccepted && !hiddenByDecay) {
+            out.plan.layers[static_cast<std::size_t>(l)] = std::nullopt;
+        }
+    }
+
+    if (!anyAuxApplied) {
+        return out;
+    }
+
+    applyStereoPeakCap(mix, 0.95);
+    out.pcm = std::move(mix);
+    out.lengthFrames = static_cast<int>(out.pcm[0].size());
+    out.activeRms = activeRms100ms(out.pcm, fs);
+    out.peak = bufferPeak(out.pcm);
+    if (measurementCalls) ++*measurementCalls;
+    out.renderedFeatures = analysis::measureEvent(out.pcm, fs, lead, std::max(1, out.lengthFrames - lead));
+    return out;
+}
+
+drum::Channels renderLayerAudition(const PreparedShot& bodyShot, const ShotPlan& plan,
+                                   std::span<const LayerContributor> contributors,
+                                   std::optional<Layer> onlyLayer,
+                                   const AssemblyConfig& cfg) {
+    if (!onlyLayer.has_value()) {
+        return assembleShot(bodyShot, plan, contributors, {}, cfg, nullptr).pcm;
+    }
+    if (*onlyLayer == Layer::Body) {
+        return bodyShot.pcm;
+    }
+    const int fs = bodyShot.sampleRate;
+    const int chs = static_cast<int>(bodyShot.pcm.size());
+    const int outLen = bodyShot.pcm.empty() ? 0 : static_cast<int>(bodyShot.pcm[0].size());
+    const int lead = bodyShot.leadFrames;
+    drum::Channels empty(static_cast<std::size_t>(std::max(1, chs)),
+                         drum::Signal(static_cast<std::size_t>(std::max(1, outLen)), 0.0));
+
+    const int lIdx = static_cast<int>(*onlyLayer);
+    if (lIdx < 1 || lIdx > 3 || !plan.layers[static_cast<std::size_t>(lIdx)].has_value() ||
+        outLen <= 0 || bodyShot.activeRms <= 1e-8) {
+        return empty;
+    }
+    const auto& pk = *plan.layers[static_cast<std::size_t>(lIdx)];
+    const LayerContributor* contrib = nullptr;
+    for (const auto& c : contributors) {
+        if (c.candidateId == pk.candidateId && c.parts && !c.parts->empty()) {
+            contrib = &c;
+            break;
+        }
+    }
+    if (!contrib) return empty;
+
+    drum::Channels aux = extractLayerSlice(*contrib, pk, chs, fs, outLen, lead);
+    if (plan.roleIndex == 0 && (pk.layer == Layer::Texture || pk.layer == Layer::Tail)) {
+        applyHighPass180InPlace(aux, fs);
+    }
+    const int segLen = std::min(outLen - std::max(0, lead + pk.offset),
+                                static_cast<int>(pk.end - pk.first));
+    const double auxRms = sliceRmsRange(aux, lead + pk.offset, segLen);
+    if (auxRms < 1e-6) return empty;
+
+    const double maxAuxBoostLin = std::pow(10.0, cfg.maxAuxBoostDb / 20.0);
+    const double targetLin = std::pow(10.0, pk.gainDb / 20.0);
+    const double scale = std::clamp((bodyShot.activeRms * targetLin) / auxRms, 0.0, maxAuxBoostLin);
+    for (auto& ch : aux) {
+        for (double& v : ch) v *= scale;
+    }
+    applyStereoPeakCap(aux, 0.95);
+    return aux;
 }
 
 } // namespace d2::rendering

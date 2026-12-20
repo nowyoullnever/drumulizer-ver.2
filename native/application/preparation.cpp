@@ -72,12 +72,43 @@ void PreparationService::insert(std::string key, Value value, size_t bytes) {
     stats.bytes += bytes;
 }
 
-PreparationService::Shot PreparationService::prepare(const io::SourceReader& reader,
-                                                     const analysis::SourceIndex& idx,
-                                                     const analysis::CandidateEntry& c,
-                                                     const rendering::MacroSettings& m,
-                                                     core::CancelToken* cancel, int length) {
-    std::lock_guard owner(lane_);
+PreparationService::Component PreparationService::getComponentLocked(const io::SourceReader& reader,
+                                                                     const analysis::SourceIndex& idx,
+                                                                     const analysis::CandidateEntry& c,
+                                                                     core::CancelToken* cancel) {
+    checkpoint(cancel);
+    const auto& i = reader.info();
+    const auto key = inputKey(i, c.id);
+    if (auto hit = find(key)) {
+        ++stats.componentHits;
+        return std::get<Component>(*hit);
+    }
+    ++stats.componentMisses;
+    CountReader counted(reader, stats.reads, stats.frames);
+    auto w = analysis::gatherWindow(counted, idx.probes.at(static_cast<size_t>(c.binIndex)), c.attack);
+    checkpoint(cancel);
+    auto v = std::make_shared<session::CachedComponent>();
+    v->base = w.base;
+    v->hitFrame = w.hit;
+    v->head = w.zeroPadHeadFrames;
+    v->tail = w.zeroPadTailFrames;
+    v->windowFrames = static_cast<int>(w.pcm.front().size());
+    ++stats.splits;
+    v->parts = core::ref::split(w.pcm, i.engineHz);
+    checkpoint(cancel);
+    size_t componentBytes = sizeof(*v) + v->parts.capacity() * sizeof(drum::Parts);
+    for (auto& p : v->parts)
+        componentBytes += sizeof(double) * (p.s.capacity() + p.t.capacity() + p.n.capacity());
+    Component comp = std::move(v);
+    insert(key, comp, componentBytes);
+    return comp;
+}
+
+PreparationService::Shot PreparationService::prepareSingleLocked(const io::SourceReader& reader,
+                                                                 const analysis::SourceIndex& idx,
+                                                                 const analysis::CandidateEntry& c,
+                                                                 const rendering::MacroSettings& m,
+                                                                 core::CancelToken* cancel, int length) {
     checkpoint(cancel);
     const auto& i = reader.info();
     if (idx.decodedOrigin != i.decodedOrigin || idx.contentFingerprint != i.contentFingerprint ||
@@ -94,31 +125,8 @@ PreparationService::Shot PreparationService::prepare(const io::SourceReader& rea
         return std::get<Shot>(*hit);
     }
     ++stats.shotMisses;
-    Component component;
+    Component component = getComponentLocked(reader, idx, c, cancel);
     analysis::CandidateWindow w;
-    size_t componentBytes = 0;
-    if (auto hit = find(key)) {
-        ++stats.componentHits;
-        component = std::get<Component>(*hit);
-    } else {
-        ++stats.componentMisses;
-        CountReader counted(reader, stats.reads, stats.frames);
-        w = analysis::gatherWindow(counted, idx.probes.at(static_cast<size_t>(c.binIndex)), c.attack);
-        checkpoint(cancel);
-        auto v = std::make_shared<session::CachedComponent>();
-        v->base = w.base;
-        v->hitFrame = w.hit;
-        v->head = w.zeroPadHeadFrames;
-        v->tail = w.zeroPadTailFrames;
-        v->windowFrames = static_cast<int>(w.pcm.front().size());
-        ++stats.splits;
-        v->parts = core::ref::split(w.pcm, i.engineHz);
-        checkpoint(cancel);
-        componentBytes = sizeof(*v) + v->parts.capacity() * sizeof(drum::Parts);
-        for (auto& p : v->parts)
-            componentBytes += sizeof(double) * (p.s.capacity() + p.t.capacity() + p.n.capacity());
-        component = std::move(v);
-    }
     w.base = component->base;
     w.hit = component->hitFrame;
     w.zeroPadHeadFrames = component->head;
@@ -137,10 +145,137 @@ PreparationService::Shot PreparationService::prepare(const io::SourceReader& rea
     for (auto& ch : shot->pcm)
         bytes += ch.capacity() * sizeof(double);
     checkpoint(cancel);
-    if (componentBytes)
-        insert(key, component, componentBytes);
     insert(renderKey, shot, bytes);
     return shot;
+}
+
+PreparationService::Shot PreparationService::prepare(const io::SourceReader& reader,
+                                                     const analysis::SourceIndex& idx,
+                                                     const analysis::CandidateEntry& c,
+                                                     const rendering::MacroSettings& m,
+                                                     core::CancelToken* cancel, int length) {
+    std::lock_guard owner(lane_);
+    return prepareSingleLocked(reader, idx, c, m, cancel, length);
+}
+
+PreparationService::Shot PreparationService::prepareAssembled(
+    const io::SourceReader& reader, const analysis::SourceIndex& idx,
+    const rendering::ShotPlan& plan, const rendering::MacroSettings& m,
+    core::CancelToken* cancel, int length,
+    const std::array<std::optional<rendering::LayerPick>, 4>& fallbacks) {
+    std::lock_guard owner(lane_);
+    checkpoint(cancel);
+    const auto& i = reader.info();
+    if (idx.decodedOrigin != i.decodedOrigin || idx.contentFingerprint != i.contentFingerprint ||
+        idx.firstSourceFrame != i.firstSourceFrame || idx.endSourceFrame != i.endSourceFrame ||
+        idx.engineHz != i.engineHz || idx.channels != i.channels || idx.sourceHz != i.sourceHz ||
+        i.role != core::Role::Source)
+        throw core::EngineError(core::ErrorCode::SourceChanged, "Candidate index differs from SOURCE");
+
+    auto findCand = [&](const std::string& cid) -> const analysis::CandidateEntry* {
+        for (const auto& c : idx.candidates) {
+            if (c.id == cid) return &c;
+        }
+        return nullptr;
+    };
+
+    const auto* bodyCand = findCand(plan.bodyId);
+    if (!bodyCand) {
+        throw core::EngineError(core::ErrorCode::NotFound, "Body candidate ID not found in SOURCE index");
+    }
+
+    if (plan.assemblyVersion == rendering::kAssemblySingle || !plan.hasAuxiliaryLayers()) {
+        return prepareSingleLocked(reader, idx, *bodyCand, m, cancel, length);
+    }
+
+    const std::string pid =
+        plan.planId.empty()
+            ? rendering::computePlanId(i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame,
+                                       i.engineHz, plan)
+            : plan.planId;
+    auto asmKey = inputKey(i, plan.bodyId) + "/asm/" + pid + "/render2/measure1/" + std::to_string(length);
+    for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY})
+        asmKey += "/" + std::to_string(std::bit_cast<uint64_t>(x));
+    if (auto hit = find(asmKey)) {
+        ++stats.shotHits;
+        return std::get<Shot>(*hit);
+    }
+    ++stats.shotMisses;
+
+    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, m, cancel, length);
+
+    std::vector<Component> heldComponents;
+    std::vector<rendering::LayerContributor> contribs;
+    auto addContrib = [&](const std::optional<rendering::LayerPick>& optPk) {
+        if (!optPk.has_value()) return;
+        for (const auto& existing : contribs) {
+            if (existing.candidateId == optPk->candidateId) return;
+        }
+        const auto* cand = findCand(optPk->candidateId);
+        if (!cand) return;
+        checkpoint(cancel);
+        auto comp = getComponentLocked(reader, idx, *cand, cancel);
+        contribs.push_back({cand->id, comp->base, comp->hitFrame, comp->head, comp->tail, &comp->parts});
+        heldComponents.push_back(std::move(comp));
+    };
+
+    for (int l = 1; l <= 3; ++l) {
+        addContrib(plan.layers[static_cast<std::size_t>(l)]);
+        addContrib(fallbacks[static_cast<std::size_t>(l)]);
+    }
+
+    checkpoint(cancel);
+    auto assembled = std::make_shared<rendering::PreparedShot>(
+        rendering::assembleShot(*bodyShot, plan, contribs, fallbacks, {}, &stats.measurements));
+    assembled->plan.planId = rendering::computePlanId(
+        i.contentFingerprint, i.firstSourceFrame, i.endSourceFrame, i.engineHz, assembled->plan);
+
+    size_t bytes = sizeof(*assembled) + assembled->pcm.capacity() * sizeof(drum::Signal);
+    bytes += (assembled->renderedFeatures.bandEnvNorm.capacity() +
+              assembled->renderedFeatures.bandPower.capacity()) *
+             sizeof(std::array<double, 4>);
+    bytes += assembled->candidateId.capacity() + assembled->sourceFingerprint.capacity() +
+             assembled->settingsHash.capacity() + assembled->plan.planId.capacity();
+    for (auto& ch : assembled->pcm)
+        bytes += ch.capacity() * sizeof(double);
+
+    checkpoint(cancel);
+    Shot out = std::move(assembled);
+    insert(asmKey, out, bytes);
+    return out;
+}
+
+drum::Channels PreparationService::auditionLayer(const io::SourceReader& reader,
+                                                 const analysis::SourceIndex& idx,
+                                                 const rendering::ShotPlan& plan,
+                                                 std::optional<rendering::Layer> onlyLayer,
+                                                 const rendering::MacroSettings& m,
+                                                 core::CancelToken* cancel) {
+    std::lock_guard owner(lane_);
+    checkpoint(cancel);
+    auto findCand = [&](const std::string& cid) -> const analysis::CandidateEntry* {
+        for (const auto& c : idx.candidates) {
+            if (c.id == cid) return &c;
+        }
+        return nullptr;
+    };
+    const auto* bodyCand = findCand(plan.bodyId);
+    if (!bodyCand) return {};
+    auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, m, cancel, 0);
+
+    std::vector<Component> heldComponents;
+    std::vector<rendering::LayerContributor> contribs;
+    for (int l = 1; l <= 3; ++l) {
+        const auto& optPk = plan.layers[static_cast<std::size_t>(l)];
+        if (!optPk.has_value()) continue;
+        const auto* cand = findCand(optPk->candidateId);
+        if (!cand) continue;
+        checkpoint(cancel);
+        auto comp = getComponentLocked(reader, idx, *cand, cancel);
+        contribs.push_back({cand->id, comp->base, comp->hitFrame, comp->head, comp->tail, &comp->parts});
+        heldComponents.push_back(std::move(comp));
+    }
+    return rendering::renderLayerAudition(*bodyShot, plan, contribs, onlyLayer);
 }
 
 PreparationService::BaseScan PreparationService::scanBaseLocked(const io::SourceReader& reader,
@@ -253,9 +388,26 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
                                                        const analysis::SourceIndex& idx,
                                                        const analysis::CandidateEntry& c,
                                                        const rendering::MacroSettings& macros,
-                                                       core::CancelToken* cancel) {
+                                                       core::CancelToken* cancel,
+                                                       rendering::AssemblyVersion assembly) {
     rendering::SourceMaterial m;
-    m.prepared = prepare(reader, idx, c, macros, cancel);
+    if (assembly == rendering::AssemblyVersion::LayersV1 && c.sourceFeatures.hasDetailedFeatures) {
+        // Transfer: highest valid affinity role, at most ONE plan per SOURCE candidate, independent of TARGET (SOUND-P2 §5).
+        int bestRole = 0;
+        float bestAff = -1.0f;
+        for (int r = 0; r < 4; ++r) {
+            const float a = c.sourceFeatures.affinity[static_cast<std::size_t>(r)];
+            if (a > bestAff) {
+                bestAff = a;
+                bestRole = r;
+            }
+        }
+        auto planned = rendering::planShot(idx, c, bestRole, 42, 0, false, nullptr);
+        m.prepared = prepareAssembled(reader, idx, planned.plan, macros, cancel, 0, planned.fallbacks);
+        m.planId = m.prepared->plan.planId;
+    } else {
+        m.prepared = prepare(reader, idx, c, macros, cancel);
+    }
     m.candidateId = c.id;
     m.sourceFingerprint = idx.contentFingerprint;
     m.impactFrame = m.prepared->impactFrame;

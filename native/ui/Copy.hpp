@@ -218,6 +218,16 @@ enum class Key {
     KitRestored,
     UndoEmpty,
     RedoEmpty,
+    LockBody,
+    UnlockBody,
+    ReplaceSurface,
+    AuditionLayers,
+    LayerAll,
+    LayerBody,
+    LayerAttack,
+    LayerTexture,
+    LayerTail,
+    NoSurfaceAlternative,
     Count
 };
 struct Copy { Key key; std::string_view ko, en; };
@@ -434,6 +444,16 @@ inline constexpr std::array<Copy, static_cast<std::size_t>(Key::Count)> copy{{
     { Key::KitRestored, "키트 복원 완료", "Kit restored" },
     { Key::UndoEmpty, "취소할 작업 없음", "Nothing to undo" },
     { Key::RedoEmpty, "다시 실행할 작업 없음", "Nothing to redo" },
+    { Key::LockBody, "몸통 고정", "Lock Body" },
+    { Key::UnlockBody, "몸통 고정 해제", "Unlock Body" },
+    { Key::ReplaceSurface, "표면 교체", "Replace Surface" },
+    { Key::AuditionLayers, "구성 듣기", "Audition Layers" },
+    { Key::LayerAll, "전체", "All" },
+    { Key::LayerBody, "몸통", "Body" },
+    { Key::LayerAttack, "어택", "Attack" },
+    { Key::LayerTexture, "질감", "Texture" },
+    { Key::LayerTail, "잔향", "Tail" },
+    { Key::NoSurfaceAlternative, "교체할 표면 대안이 없습니다.", "No surface alternative available." },
 }};
 constexpr std::string_view tr(Locale lang, Key k) {
     auto i = static_cast<std::size_t>(k);

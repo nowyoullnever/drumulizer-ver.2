@@ -108,6 +108,7 @@ private:
         bool rhythmLocked = false;
         bool kitLocked = false;
         std::array<bool, app::kKitSlotCount> slotLocks{};
+        std::array<bool, app::kKitSlotCount> bodyLocks{};
         std::array<std::string, app::kKitSlotCount> candidateIds{};
         app::ActiveKit kitSnapshot; // preserves actual PreparedShot PCM parity!
         std::string sourceFingerprint;
@@ -296,6 +297,8 @@ private:
     void requestReselectSensitivity();
     void requestRender(bool isPreview, bool structuralSwap, stable::EditParam editParam = stable::EditParam::None);
     void requestVariation(bool newRhythm, bool newKit, int singleSlot = -1);
+    void requestReplaceSurface(int slotIdx);
+    void auditionSlotLayer(int slotIdx, std::optional<rendering::Layer> onlyLayer);
     void cancelLatestActiveWork();
     void prepareDragCacheAsync();
     void exportBundleAsync(app::BundleExportOptions opts);
@@ -424,10 +427,12 @@ private:
     bool rhythmLocked_ = false;
     bool kitLocked_ = false;
     std::array<bool, app::kKitSlotCount> slotLocks_{};
+    std::array<bool, app::kKitSlotCount> bodyLocks_{};
     rendering::MacroSettings macros_;
     double fidelity_ = 0.70;
     double sensitivity_ = 50.0;
     analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
+    rendering::AssemblyVersion assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
     io::WavFormat exportFormat_ = io::WavFormat::Float32;
     bool detailsOpen_ = false;
     bool suppressCallbacks_ = false;
