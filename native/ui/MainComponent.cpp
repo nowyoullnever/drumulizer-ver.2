@@ -62,14 +62,14 @@ v1::Key roleKey(rhythm::SlotRole r) noexcept {
 
 std::string macroSignature(core::Mode m, int bpmMilli, int bars, const rendering::MacroSettings& mc,
                            double fid, double var, rendering::VariationVersion varVer,
-                           const rendering::ImprintSettings& imp, std::uint64_t rSeed,
-                           std::uint64_t kSeed, const std::string& rId) {
+                           const rendering::ImprintSettings& imp, rhythm::SequenceVersion seqVer,
+                           std::uint64_t rSeed, std::uint64_t kSeed, const std::string& rId) {
     std::ostringstream oss;
     oss << std::hexfloat << static_cast<int>(m) << '|' << bpmMilli << '|' << bars << '|' << mc.identity
         << '|' << mc.character << '|' << mc.punch << '|' << mc.decay << '|' << mc.dirt << '|'
         << mc.materialX << '|' << mc.materialY << '|' << fid << '|' << var << '|'
         << static_cast<int>(varVer) << '|' << static_cast<int>(imp.version) << '|' << imp.amount
-        << '|' << rSeed << '|' << kSeed << '|' << rId;
+        << '|' << static_cast<int>(seqVer) << '|' << rSeed << '|' << kSeed << '|' << rId;
     return oss.str();
 }
 
@@ -668,7 +668,8 @@ void MainComponent::onMacroGestureEnd(stable::EditParam p) {
 
     // Avoid duplicate re-render if preview already rendered the exact same final signature.
     const auto curSig = macroSignature(mode_, bpmMilli_, bars_, macros_, fidelity_, variety_,
-                                       variationVersion_, imprint_, rhythmSeed_, kitSeed_, rhythmId_);
+                                       variationVersion_, imprint_, sequenceVersion_,
+                                       rhythmSeed_, kitSeed_, rhythmId_);
     if (previewRenderedSameAsEnd_ && curSig == lastPreviewSignature_) {
         pendingChanges_.clear();
         recordCurrentResultInHistory();
@@ -871,11 +872,12 @@ void MainComponent::setupControls() {
     barsLbl_.setFont(look_.font(15.0f));
     addChildComponent(barsLbl_);
     barsCombo_.onChange = [this] {
-        if (suppressCallbacks_) return;
+        if (suppressCallbacks_ || rhythmLocked_) return;
         const int nextBars = barsCombo_.getSelectedId();
         if (nextBars <= 0 || nextBars == bars_) return;
         pushUndo(captureUndo());
         bars_ = nextBars;
+        lastResolvedSequence_.reset();
         markDirty();
         pendingChanges_.add(stable::EditParam::Bars);
         if (mode_ == core::Mode::Drumulize && sourceReader_) {
@@ -911,12 +913,12 @@ void MainComponent::setupControls() {
     wireContinuousSlider(varietyKnob_, stable::EditParam::Variety, [this](double v) {
         const double nv = std::clamp(v / 100.0, 0.0, 1.0);
         if (std::abs(nv - variety_) < 1e-6 &&
-            (nv <= 0.0 || variationVersion_ == rendering::VariationVersion::TakesV1)) {
+            (nv <= 0.0 || variationVersion_ != rendering::VariationVersion::OffV0)) {
             return false;
         }
         variety_ = nv;
         if (nv > 0.0 && variationVersion_ == rendering::VariationVersion::OffV0) {
-            variationVersion_ = rendering::VariationVersion::TakesV1;
+            variationVersion_ = rendering::VariationVersion::TakesV2;
         }
         return true;
     });
@@ -1066,12 +1068,12 @@ void MainComponent::setupControls() {
                  stable::EditParam::Imprint, [this](double v) {
                      const double nv = std::clamp(v / 100.0, 0.0, 1.0);
                      if (std::abs(nv - imprint_.amount) < 1e-6 &&
-                         (nv <= 0.0 || imprint_.version == rendering::ImprintVersion::ImprintV1)) {
+                         (nv <= 0.0 || imprint_.version != rendering::ImprintVersion::OffV0)) {
                          return false;
                      }
                      imprint_.amount = nv;
                      if (nv > 0.0 && imprint_.version == rendering::ImprintVersion::OffV0) {
-                         imprint_.version = rendering::ImprintVersion::ImprintV1;
+                         imprint_.version = rendering::ImprintVersion::ImprintV2;
                      }
                      return true;
                  });
@@ -1491,11 +1493,12 @@ void MainComponent::refreshLanguage() {
     bpmLbl_.setText(textFor(K::Bpm), juce::dontSendNotification);
     barsLbl_.setText(textFor(K::Bars), juce::dontSendNotification);
     barsCombo_.clear(juce::dontSendNotification);
-    for (int n : {1, 2, 4, 8}) {
+    for (int n : {1, 2, 4, 8, 16}) {
         auto lbl = textFor(n == 1 ? K::OneBar : K::BarCount);
         barsCombo_.addItem(lbl.replace("{n}", juce::String(n)), n);
     }
     barsCombo_.setSelectedId(bars_, juce::dontSendNotification);
+    barsCombo_.setEnabled(!rhythmLocked_);
 
     identityLbl_.setText(textFor(K::Identity), juce::dontSendNotification);
     identityKnob_.setTooltip(textFor(K::IdentityHint));
@@ -1542,7 +1545,7 @@ void MainComponent::refreshLanguage() {
         kitPads_[static_cast<std::size_t>(i)]->setData(
             textFor(roleKey(static_cast<rhythm::SlotRole>(i))), sl.filled,
             kitLocked_ || slotLocks_[static_cast<std::size_t>(i)], dragReady, textFor(K::More),
-            bodyLocks_[static_cast<std::size_t>(i)]);
+            bodyLocks_[static_cast<std::size_t>(i)] || attackLocks_[static_cast<std::size_t>(i)]);
     }
 
     // Status message refresh (keep live busy message localized immediately on language switch!)
@@ -1638,6 +1641,7 @@ void MainComponent::updateLayoutAndVisibility() {
     bpmSlider_.setVisible(!isResynth && showPrimary);
     barsLbl_.setVisible(!isResynth && showPrimary);
     barsCombo_.setVisible(!isResynth && showPrimary);
+    barsCombo_.setEnabled(!rhythmLocked_);
     identityLbl_.setVisible(showPrimary);
     identityKnob_.setVisible(showPrimary);
     varietyLbl_.setVisible(showPrimary);
@@ -2300,6 +2304,7 @@ void MainComponent::showVariationMenu() {
                             safe->pushUndo(safe->captureUndo());
                             safe->rhythmLocked_ = !safe->rhythmLocked_;
                             safe->markDirty();
+                            safe->barsCombo_.setEnabled(!safe->rhythmLocked_);
                             safe->applyVariationUi(safe->currentActionState());
                         } else if (res == 11) {
                             safe->pushUndo(safe->captureUndo());
@@ -2314,6 +2319,8 @@ void MainComponent::showVariationMenu() {
 void MainComponent::showKitSlotMenu(int slotIdx) {
     const bool locked = slotLocks_[static_cast<std::size_t>(slotIdx)];
     const bool bodyLocked = bodyLocks_[static_cast<std::size_t>(slotIdx)];
+    const bool attackLocked = attackLocks_[static_cast<std::size_t>(slotIdx)];
+    const bool anyBodyLock = bodyLocked || attackLocked;
     const bool canModify = !kitLocked_ && !locked && !isBusy() && hasReadyResult();
 
     app::KitSlot slotCopy;
@@ -2326,14 +2333,17 @@ void MainComponent::showKitSlotMenu(int slotIdx) {
 
     juce::PopupMenu m;
     m.setLookAndFeel(&look_);
-    // Body-only lock turns Replace into Replace Surface (SOUND-P2 §4).
-    m.addItem(1, textFor(bodyLocked && !locked ? v1::Key::ReplaceSurface : v1::Key::Replace), canModify);
-    if (!bodyLocked || locked) {
+    // Body or Attack+Body lock turns Replace into Replace Surface (SOUND-P2 §4, P5.5 C2).
+    m.addItem(1, textFor(anyBodyLock && !locked ? v1::Key::ReplaceSurface : v1::Key::Replace), canModify);
+    if (!anyBodyLock || locked) {
         m.addItem(4, textFor(v1::Key::ReplaceSurface),
                   canModify && assemblyVersion_ == rendering::AssemblyVersion::LayersV1);
     }
     m.addSeparator();
-    m.addItem(3, textFor(bodyLocked ? v1::Key::UnlockBody : v1::Key::LockBody), !kitLocked_ && !locked);
+    m.addItem(3, textFor(bodyLocked && !attackLocked ? v1::Key::UnlockBody : v1::Key::LockBody),
+              !kitLocked_ && !locked);
+    m.addItem(5, textFor(attackLocked ? v1::Key::UnlockAttackBody : v1::Key::LockAttackBody),
+              !kitLocked_ && !locked);
     m.addItem(2, textFor(locked ? v1::Key::Unlock : v1::Key::Lock));
 
     if (slotCopy.filled && slotCopy.shot) {
@@ -2386,35 +2396,44 @@ void MainComponent::showKitSlotMenu(int slotIdx) {
     juce::Component::SafePointer<MainComponent> safe(this);
     m.showMenuAsync(
         juce::PopupMenu::Options().withTargetComponent(kitPads_[static_cast<std::size_t>(slotIdx)].get()),
-        [safe, slotIdx, locked, bodyLocked, usedTakeIdsOrdered, hasUsedRelatedBody](int res) {
+        [safe, slotIdx, locked, bodyLocked, attackLocked, anyBodyLock, usedTakeIdsOrdered](int res) {
             if (!safe) return;
             if (res == 1) {
-                if (bodyLocked && !locked) safe->requestReplaceSurface(slotIdx);
+                if (anyBodyLock && !locked) safe->requestReplaceSurface(slotIdx);
                 else safe->requestVariation(false, false, slotIdx);
             } else if (res == 4) {
                 safe->requestReplaceSurface(slotIdx);
             } else if (res == 3) {
+                // C2: Preserve current playback at lock moment; filter conflicting alternatives on next explicit reassignment.
                 safe->pushUndo(safe->captureUndo());
-                const bool nextBodyLock = !bodyLocked;
+                const bool nextBodyLock = !(bodyLocked && !attackLocked);
                 safe->bodyLocks_[static_cast<std::size_t>(slotIdx)] = nextBodyLock;
+                safe->attackLocks_[static_cast<std::size_t>(slotIdx)] = false;
                 {
                     std::lock_guard<std::mutex> lock(safe->stateMutex_);
                     auto& sl = safe->activeKit_.slots[static_cast<std::size_t>(slotIdx)];
                     sl.bodyLocked = nextBodyLock;
+                    sl.attackLocked = false;
                     sl.plan.bodyLocked = nextBodyLock;
-                    if (nextBodyLock) {
-                        std::erase_if(sl.takes, [](const app::Take& t) {
-                            return t.kind == app::TakeKind::RelatedBody;
-                        });
-                    }
+                    sl.plan.attackLocked = false;
                 }
                 safe->markDirty();
                 safe->refreshLanguage();
-                if (nextBodyLock && hasUsedRelatedBody) {
-                    safe->requestRender(
-                        false, false,
-                        static_cast<stable::EditParam>(static_cast<int>(stable::EditParam::Slot0) + slotIdx));
+            } else if (res == 5) {
+                safe->pushUndo(safe->captureUndo());
+                const bool nextAtkLock = !attackLocked;
+                safe->attackLocks_[static_cast<std::size_t>(slotIdx)] = nextAtkLock;
+                safe->bodyLocks_[static_cast<std::size_t>(slotIdx)] = nextAtkLock;
+                {
+                    std::lock_guard<std::mutex> lock(safe->stateMutex_);
+                    auto& sl = safe->activeKit_.slots[static_cast<std::size_t>(slotIdx)];
+                    sl.attackLocked = nextAtkLock;
+                    sl.bodyLocked = nextAtkLock;
+                    sl.plan.attackLocked = nextAtkLock;
+                    sl.plan.bodyLocked = nextAtkLock;
                 }
+                safe->markDirty();
+                safe->refreshLanguage();
             } else if (res == 2) {
                 safe->pushUndo(safe->captureUndo());
                 safe->slotLocks_[static_cast<std::size_t>(slotIdx)] = !locked;
@@ -2854,9 +2873,10 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
     const auto rId = rhythmId_;
     const auto asmVer = assemblyVersion_;
     const auto shpVer = shapeVersion_;
-    const auto varVer = rendering::VariationVersion::TakesV1;
+    const auto varVer = rendering::VariationVersion::TakesV2;
     const double variety = variety_;
-    const rendering::ImprintSettings impSet{rendering::ImprintVersion::ImprintV1, imprint_.amount};
+    const rendering::ImprintSettings impSet{rendering::ImprintVersion::ImprintV2, imprint_.amount};
+    const auto seqVer = rhythm::SequenceVersion::PhraseV1;
     const auto bLocks = bodyLocks_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
@@ -2873,7 +2893,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
 
     juce::Component::SafePointer<MainComponent> safe(this);
     inputWorker_->post([safe, prep = preparation_, path, f0, f1, mySerial, myRenderSerial, sens, macros,
-                        kSeed, kRev, rSeed, rRev, bars, bpmMilli, rId, variety, varVer, impSet,
+                        kSeed, kRev, rSeed, rRev, bars, bpmMilli, rId, variety, varVer, impSet, seqVer,
                         catCopy, catOk, mode, mySession, devHz, recordRecent, cancel, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load())
@@ -2881,7 +2901,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
             auto loaded = loadAudioFile(path, core::Role::Source, f0, f1, cancel.get());
             cancel->throwIfCancelled();
 
-            auto idx = prep->scan(*loaded.reader, {12, sens, analysis::SelectionVersion::MultiV1}, cancel.get());
+            auto idx = prep->scan(*loaded.reader, {12, sens, analysis::SelectionVersion::MultiV2}, cancel.get());
             cancel->throwIfCancelled();
             if (idx->silent)
                 throw core::EngineError(core::ErrorCode::Silent, "Source is silent");
@@ -2901,13 +2921,15 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                 const auto* pat = catCopy.findById(rId);
                 if (!pat)
                     pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                const auto resolvedSeq =
+                    rhythm::resolveSequence(catCopy, *pat, bars, rSeed, rRev, seqVer);
                 app::prepareLoopTakes(*loaded.reader, *idx, kit, *pat, bpmMilli, bars, macros, kSeed,
                                       variety, varVer, rendering::AssemblyVersion::LayersV1,
                                       rendering::ShapeVersion::ShapeV1, prep.get(), cancel.get(),
-                                      nullptr, false, {}, impSet);
+                                      nullptr, false, {}, impSet, &resolvedSeq);
                 loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros,
-                    cancel.get(), variety, varVer));
+                    cancel.get(), variety, varVer, nullptr, {}, &resolvedSeq, false));
                 if (loopRes->ok)
                     peaks = buildWaveformPeaks(loopRes->loopPcm);
             }
@@ -2945,14 +2967,18 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                         safe->lastResynth_.reset();
                         safe->lastPeaks_ = peaks;
                         safe->lastHitChoices_ = loopRes ? loopRes->hitChoices : std::vector<app::HitChoice>{};
+                        if (loopRes) safe->lastResolvedSequence_ = loopRes->sequence;
+                        else safe->lastResolvedSequence_.reset();
                         hasTargetReady = (safe->targetAnalysis_ != nullptr);
                     }
-                    safe->sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
+                    safe->sourceSelectionVersion_ = analysis::SelectionVersion::MultiV2;
                     safe->assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
                     safe->shapeVersion_ = rendering::ShapeVersion::ShapeV1;
-                    safe->variationVersion_ = rendering::VariationVersion::TakesV1;
-                    safe->imprint_.version = rendering::ImprintVersion::ImprintV1;
+                    safe->variationVersion_ = rendering::VariationVersion::TakesV2;
+                    safe->imprint_.version = rendering::ImprintVersion::ImprintV2;
+                    safe->sequenceVersion_ = rhythm::SequenceVersion::PhraseV1;
                     safe->bodyLocks_ = {};
+                    safe->attackLocks_ = {};
                     ++safe->sourceRev_;
                     ++safe->kitVersion_;
                     safe->renderSerialCounter_ = myRenderSerial;
@@ -3219,6 +3245,9 @@ void MainComponent::requestReselectSensitivity() {
     const auto kLocked = kitLocked_;
     const auto sLocks = slotLocks_;
     const auto bLocks = bodyLocks_;
+    const auto aLocks = attackLocks_;
+    const auto seqVer = sequenceVersion_;
+    const auto savedSeq = lastResolvedSequence_;
     const auto asmVer = assemblyVersion_;
     const auto shpVer = shapeVersion_;
     const auto catCopy = catalog_;
@@ -3233,8 +3262,8 @@ void MainComponent::requestReselectSensitivity() {
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, busyTok, sr, ta, prevKit, iopts, mySerial,
                          myToken, mode, macros, fid, variety, varVer, impSet, bpmMilli, bars, rSeed,
-                         rRev, kSeed, kRev, rId, kLocked, sLocks, bLocks, asmVer, shpVer, catCopy,
-                         catOk, devHz] {
+                         rRev, kSeed, kRev, rId, kLocked, sLocks, bLocks, aLocks, seqVer, savedSeq,
+                         asmVer, shpVer, catCopy, catOk, devHz] {
         try {
             if (!safe || safe->shuttingDown_.load()) return;
             auto idx = prep->scan(*sr, iopts, cancel.get());
@@ -3250,19 +3279,23 @@ void MainComponent::requestReselectSensitivity() {
             }
             auto kit = app::buildActiveKit(*sr, *idx, macros, kSeed, kRev, &prevKit, kLocked, sLocks,
                                            forcedIds, cancel.get(), prep.get(), asmVer, bLocks, {},
-                                           shpVer, false, impSet);
+                                           shpVer, false, impSet, aLocks);
             cancel->throwIfCancelled();
 
             if (mode == core::Mode::Drumulize) {
                 if (!catOk) throw core::EngineError(core::ErrorCode::CatalogMissing, "Rhythm catalog missing");
                 const auto* pat = catCopy.findById(rId);
                 if (!pat) pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                const auto resolvedSeq =
+                    (savedSeq && savedSeq->bars == bars && savedSeq->basePatternId == pat->id)
+                        ? *savedSeq
+                        : rhythm::resolveSequence(catCopy, *pat, bars, rSeed, rRev, seqVer);
                 app::prepareLoopTakes(*sr, *idx, kit, *pat, bpmMilli, bars, macros, kSeed, variety,
                                       varVer, asmVer, shpVer, prep.get(), cancel.get(), nullptr,
-                                      false, {}, impSet);
+                                      false, {}, impSet, &resolvedSeq);
                 auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros,
-                    cancel.get(), variety, varVer));
+                    cancel.get(), variety, varVer, nullptr, {}, &resolvedSeq, false));
                 cancel->throwIfCancelled();
                 if (!lp->ok) throw core::EngineError(lp->status, lp->reason);
                 auto peaks = buildWaveformPeaks(lp->loopPcm);
@@ -3281,6 +3314,7 @@ void MainComponent::requestReselectSensitivity() {
                         safe->lastResynth_.reset();
                         safe->lastPeaks_ = peaks;
                         safe->lastHitChoices_ = lp->hitChoices;
+                        safe->lastResolvedSequence_ = lp->sequence;
                     }
                     safe->committedToken_ = myToken;
                     const auto ticket = ++safe->nextTicket_;
@@ -3305,9 +3339,12 @@ void MainComponent::requestReselectSensitivity() {
                 for (const auto& c : idx->candidates) {
                     pool.push_back(prep->material(*sr, *idx, c, macros, cancel.get(), asmVer, shpVer, impSet));
                 }
-                const double effVar = (varVer == rendering::VariationVersion::TakesV1) ? variety : 0.0;
+                const double effVar = (varVer != rendering::VariationVersion::OffV0) ? variety : 0.0;
+                auto surfProv = prep->makeTransferSurfaceProvider(*sr, *idx, macros, cancel.get(),
+                                                                  asmVer, shpVer, impSet);
                 auto rs = std::make_shared<rendering::ResynthResult>(
-                    rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get(), effVar, kSeed));
+                    rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get(), effVar, kSeed,
+                                             surfProv));
                 cancel->throwIfCancelled();
                 if (!rs->ok || rs->status != core::ErrorCode::Ok) {
                     throw core::EngineError(rs->status, rs->reason);
@@ -3409,6 +3446,8 @@ void MainComponent::requestReplaceSurface(int slotIdx) {
     const double variety = variety_;
     const auto varVer = variationVersion_;
     const auto impSet = imprint_;
+    const auto seqVer = sequenceVersion_;
+    const auto savedSeq = lastResolvedSequence_;
     const auto catCopy = catalog_;
     const bool waitBoundary = (swapMode_ == stable::SwapMode::LoopEnd) &&
                               player_.isPlaying() && player_.isLooping();
@@ -3432,25 +3471,31 @@ void MainComponent::requestReplaceSurface(int slotIdx) {
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, undoSnap, mySerial, myToken, waitBoundary,
                          slotIdx, rId, rSeed, rRev, kSeed, kRev, bars, bpmMilli, macros, asmVer,
-                         shpVer, variety, varVer, impSet, catCopy, devHz, sr, si, prevKit, busyTok] {
+                         shpVer, variety, varVer, impSet, seqVer, savedSeq, catCopy, devHz, sr, si,
+                         prevKit, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load()) return;
             app::ActiveKit nextKit = prevKit;
             core::ErrorCode code = core::ErrorCode::Ok;
             std::string reason;
+            // C2: Material XY selection bias applies ONLY on explicit New Kit / slot replace / surface replace!
             if (!app::replaceSlotSurface(*sr, *si, macros, kSeed,
                                          static_cast<rhythm::SlotRole>(slotIdx), nextKit, code, reason,
-                                         prep.get(), cancel.get(), shpVer, impSet)) {
+                                         prep.get(), cancel.get(), shpVer, impSet, true)) {
                 throw core::EngineError(code, reason);
             }
             const auto* pat = catCopy.findById(rId);
             if (!pat) throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
+            const auto resolvedSeq =
+                (savedSeq && savedSeq->bars == bars && savedSeq->basePatternId == pat->id)
+                    ? *savedSeq
+                    : rhythm::resolveSequence(catCopy, *pat, bars, rSeed, rRev, seqVer);
             app::prepareLoopTakes(*sr, *si, nextKit, *pat, bpmMilli, bars, macros, kSeed, variety,
                                   varVer, asmVer, shpVer, prep.get(), cancel.get(), nullptr, false,
-                                  {}, impSet);
+                                  {}, impSet, &resolvedSeq);
             auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                 nextKit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros,
-                cancel.get(), variety, varVer));
+                cancel.get(), variety, varVer, nullptr, {}, &resolvedSeq, false));
             cancel->throwIfCancelled();
             if (mySerial != safe->renderSerial_.load(std::memory_order_acquire)) return;
 
@@ -3594,7 +3639,8 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     ++controlsVersion_;
     const auto myToken = currentToken();
     const auto sig = macroSignature(mode_, bpmMilli_, bars_, macros_, fidelity_, variety_,
-                                    variationVersion_, imprint_, rhythmSeed_, kitSeed_, rhythmId_);
+                                    variationVersion_, imprint_, sequenceVersion_,
+                                    rhythmSeed_, kitSeed_, rhythmId_);
 
     const auto mode = mode_;
     const auto macros = macros_;
@@ -3602,6 +3648,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     const double variety = variety_;
     const auto varVer = variationVersion_;
     const auto impSet = imprint_;
+    const auto seqVer = sequenceVersion_;
     const auto bpmMilli = bpmMilli_;
     const auto bars = bars_;
     const auto rSeed = rhythmSeed_;
@@ -3614,6 +3661,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     const auto asmVer = assemblyVersion_;
     const auto shpVer = shapeVersion_;
     const auto bLocks = bodyLocks_;
+    const auto aLocks = attackLocks_;
     const auto catCopy = catalog_;
     const bool catOk = catalogLoaded_;
     const bool waitBoundary = structuralSwap && (swapMode_ == stable::SwapMode::LoopEnd) &&
@@ -3631,6 +3679,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
     std::shared_ptr<const analysis::TargetAnalysis> ta;
     app::ActiveKit prevKit;
     std::vector<app::HitChoice> prevChoices;
+    std::optional<rhythm::ResolvedSequence> savedSeq;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         sr = sourceReader_;
@@ -3639,6 +3688,9 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
         prevKit = activeKit_;
         if (isMacroOnly || editParam == stable::EditParam::Restore) {
             prevChoices = lastHitChoices_;
+        }
+        if (editParam != stable::EditParam::Bars && editParam != stable::EditParam::Seed) {
+            savedSeq = lastResolvedSequence_;
         }
     }
 
@@ -3649,10 +3701,10 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
 
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, mySerial, myToken, sig, isPreview,
-                         waitBoundary, mode, macros, fid, variety, varVer, impSet, bpmMilli, bars,
-                         rSeed, rRev, kSeed, kRev, rId, kLocked, sLocks, asmVer, shpVer, bLocks,
-                         keepTakePlans, prevChoices, catCopy, catOk, devHz, sr, si, ta, prevKit,
-                         busyTok] {
+                         waitBoundary, mode, macros, fid, variety, varVer, impSet, seqVer, savedSeq,
+                         bpmMilli, bars, rSeed, rRev, kSeed, kRev, rId, kLocked, sLocks, asmVer,
+                         shpVer, bLocks, aLocks, keepTakePlans, prevChoices, catCopy, catOk, devHz,
+                         sr, si, ta, prevKit, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load())
                 return;
@@ -3666,20 +3718,24 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                 const auto* pat = catCopy.findById(rId);
                 if (!pat)
                     pat = &catCopy.selectDeterministic(rSeed, rRev, bars);
+                const auto resolvedSeq =
+                    (savedSeq && savedSeq->bars == bars && savedSeq->basePatternId == pat->id)
+                        ? *savedSeq
+                        : rhythm::resolveSequence(catCopy, *pat, bars, rSeed, rRev, seqVer);
                 std::vector<std::string> forcedIds;
                 for (const auto& sl : prevKit.slots)
                     forcedIds.push_back(sl.candidateId);
                 // Preserve selected Body + Surface + Takes across internal re-renders while keeping user kitLocked distinct (SOUND-P4/P5 §5)!
                 auto kit = app::buildActiveKit(*sr, *si, macros, kSeed, kRev, &prevKit, kLocked,
                                                sLocks, forcedIds, cancel.get(), prep.get(), asmVer,
-                                               bLocks, {}, shpVer, true, impSet);
+                                               bLocks, {}, shpVer, true, impSet, aLocks);
                 const auto* preserveCh = prevChoices.empty() ? nullptr : &prevChoices;
                 app::prepareLoopTakes(*sr, *si, kit, *pat, bpmMilli, bars, macros, kSeed, variety,
                                       varVer, asmVer, shpVer, prep.get(), cancel.get(), preserveCh,
-                                      keepTakePlans, {}, impSet);
+                                      keepTakePlans, {}, impSet, &resolvedSeq);
                 auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros,
-                    cancel.get(), variety, varVer, preserveCh));
+                    cancel.get(), variety, varVer, preserveCh, {}, &resolvedSeq, false));
                 cancel->throwIfCancelled();
                 if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
                     return;
@@ -3710,6 +3766,7 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                             safe->lastLoop_ = lp;
                             safe->lastPeaks_ = peaks;
                             safe->lastHitChoices_ = lp->hitChoices;
+                            safe->lastResolvedSequence_ = lp->sequence;
                         }
                         safe->committedToken_ = myToken;
                         const auto ticket = ++safe->nextTicket_;
@@ -3749,9 +3806,12 @@ void MainComponent::requestRender(bool isPreview, bool structuralSwap, stable::E
                     cancel->throwIfCancelled();
                     pool.push_back(prep->material(*sr, *si, c, macros, cancel.get(), asmVer, shpVer, impSet));
                 }
-                const double effVar = (varVer == rendering::VariationVersion::TakesV1) ? variety : 0.0;
+                const double effVar = (varVer != rendering::VariationVersion::OffV0) ? variety : 0.0;
+                auto surfProv = prep->makeTransferSurfaceProvider(*sr, *si, macros, cancel.get(),
+                                                                  asmVer, shpVer, impSet);
                 auto rs = std::make_shared<rendering::ResynthResult>(
-                    rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get(), effVar, kSeed));
+                    rendering::renderResynth(*ta, pool, fs, fid, macros, cancel.get(), effVar, kSeed,
+                                             surfProv));
                 cancel->throwIfCancelled();
                 if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
                     return;
@@ -3882,11 +3942,13 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     const auto macros = macros_;
     const auto slotLocks = slotLocks_;
     const auto bodyLocks = bodyLocks_;
+    const auto attackLocks = attackLocks_;
     const auto asmVer = assemblyVersion_;
     const auto shpVer = shapeVersion_;
     const double variety = variety_;
     const auto varVer = variationVersion_;
     const auto impSet = imprint_;
+    const auto seqVer = sequenceVersion_;
     const bool keepLockedTakes = kitLocked_ && !doKit && !doSlot;
     const auto catCopy = catalog_;
     const auto myToken = currentToken();
@@ -3897,11 +3959,13 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     std::shared_ptr<io::SourceReader> sr;
     std::shared_ptr<const analysis::SourceIndex> si;
     app::ActiveKit prevKit;
+    std::optional<rhythm::ResolvedSequence> prevSeq;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         sr = sourceReader_;
         si = sourceIndex_;
         prevKit = activeKit_;
+        prevSeq = lastResolvedSequence_;
     }
 
     auto busyTok = std::make_shared<BusyToken>(renderInFlight_, activeBusyCount_);
@@ -3912,9 +3976,9 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
     juce::Component::SafePointer<MainComponent> safe(this);
     renderWorker_->post([safe, prep = preparation_, cancel, undoSnap, mySerial, myToken, waitBoundary,
                          doRhythm, doKit, doSlot, singleSlot, prevRhythmId, rSeed, nextRRev, kSeed,
-                         nextKRev, bars, bpmMilli, macros, slotLocks, bodyLocks, asmVer, shpVer,
-                         variety, varVer, impSet, keepLockedTakes, catCopy, devHz, sr, si, prevKit,
-                         busyTok] {
+                         nextKRev, bars, bpmMilli, macros, slotLocks, bodyLocks, attackLocks, asmVer,
+                         shpVer, variety, varVer, impSet, seqVer, prevSeq, keepLockedTakes, catCopy,
+                         devHz, sr, si, prevKit, busyTok] {
         try {
             if (!safe || safe->shuttingDown_.load())
                 return;
@@ -3936,26 +4000,35 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
                 std::string reason;
                 nextKit.slots[static_cast<std::size_t>(singleSlot)].bodyLocked =
                     bodyLocks[static_cast<std::size_t>(singleSlot)];
+                nextKit.slots[static_cast<std::size_t>(singleSlot)].attackLocked =
+                    attackLocks[static_cast<std::size_t>(singleSlot)];
                 if (!app::replaceSingleKitSlot(*sr, *si, macros, kSeed, nextKRev,
                                                static_cast<rhythm::SlotRole>(singleSlot), nextKit, code,
-                                               reason, prep.get(), cancel.get(), asmVer, shpVer, impSet)) {
+                                               reason, prep.get(), cancel.get(), asmVer, shpVer, impSet,
+                                               true)) {
                     throw core::EngineError(code, reason);
                 }
             } else if (doKit) {
                 nextKit = app::buildActiveKit(*sr, *si, macros, kSeed, nextKRev, &prevKit, false,
                                               slotLocks, {}, cancel.get(), prep.get(), asmVer, bodyLocks,
-                                              {}, shpVer, false, impSet);
+                                              {}, shpVer, false, impSet, attackLocks, true);
             }
 
             const auto* pat = catCopy.findById(nextRhythmId);
             if (!pat)
                 throw core::EngineError(core::ErrorCode::CatalogInvalid, "Pattern missing");
+            const std::string prevStructHash = prevSeq ? prevSeq->structureHash : std::string{};
+            const auto resolvedSeq =
+                (!doRhythm && prevSeq && prevSeq->bars == bars && prevSeq->basePatternId == pat->id)
+                    ? *prevSeq
+                    : rhythm::resolveSequence(catCopy, *pat, bars, rSeed, nextRRev, seqVer,
+                                              doRhythm ? prevStructHash : std::string{});
             app::prepareLoopTakes(*sr, *si, nextKit, *pat, bpmMilli, bars, macros, kSeed, variety,
                                   varVer, asmVer, shpVer, prep.get(), cancel.get(), nullptr,
-                                  keepLockedTakes, {}, impSet);
+                                  keepLockedTakes, {}, impSet, &resolvedSeq);
             auto lp = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                 nextKit, *pat, catCopy.version(), bpmMilli, bars, rSeed, nextRRev, nextKRev, macros,
-                cancel.get(), variety, varVer));
+                cancel.get(), variety, varVer, nullptr, {}, &resolvedSeq, false));
             cancel->throwIfCancelled();
             if (mySerial != safe->renderSerial_.load(std::memory_order_acquire))
                 return;
@@ -3978,6 +4051,7 @@ void MainComponent::requestVariation(bool newRhythm, bool newKit, int singleSlot
                         safe->lastLoop_ = lp;
                         safe->lastPeaks_ = peaks;
                         safe->lastHitChoices_ = lp->hitChoices;
+                        safe->lastResolvedSequence_ = lp->sequence;
                     }
                     safe->committedToken_ = myToken;
                     const auto ticket = ++safe->nextTicket_;
@@ -4277,12 +4351,15 @@ MainComponent::UndoEntry MainComponent::captureUndo() const {
     u.kitLocked = kitLocked_;
     u.slotLocks = slotLocks_;
     u.bodyLocks = bodyLocks_;
+    u.attackLocks = attackLocks_;
     u.macros = macros_;
     u.fidelity = fidelity_;
     u.sensitivity = sensitivity_;
     u.variety = variety_;
     u.variationVersion = variationVersion_;
     u.imprint = imprint_;
+    u.sequenceVersion = sequenceVersion_;
+    u.resolvedSequence = lastResolvedSequence_;
     u.hitChoices = lastHitChoices_;
     u.resultId = activeResultId_;
     u.kitSnapshot = activeKit_; // stores actual PreparedShot shared_ptrs!
@@ -4348,11 +4425,14 @@ void MainComponent::applySnapshot(const UndoEntry& e, std::shared_ptr<const Cach
     kitLocked_ = e.kitLocked;
     slotLocks_ = e.slotLocks;
     bodyLocks_ = e.bodyLocks;
+    attackLocks_ = e.attackLocks;
     macros_ = e.macros;
     fidelity_ = e.fidelity;
     variety_ = e.variety;
     variationVersion_ = e.variationVersion;
     imprint_ = e.imprint;
+    sequenceVersion_ = e.sequenceVersion;
+    lastResolvedSequence_ = e.resolvedSequence;
     const double prevSensitivity = sensitivity_;
     sensitivity_ = e.sensitivity;
     {
@@ -4624,6 +4704,7 @@ void MainComponent::saveSessionDialog(bool saveAs, std::function<void()> afterSa
             s.kitLocked = kitLocked_;
             s.slotLocks = slotLocks_;
             s.bodyLocks = bodyLocks_;
+            s.attackLocks = attackLocks_;
             s.macros = macros_;
             s.fidelity = fidelity_;
             s.sensitivity = sensitivity_;
@@ -4635,6 +4716,8 @@ void MainComponent::saveSessionDialog(bool saveAs, std::function<void()> afterSa
             s.variety = variety_;
             s.imprintVersion = std::string(rendering::imprintVersionString(imprint_.version));
             s.imprint = imprint_.amount;
+            s.sequenceVersion = std::string(rhythm::sequenceVersionString(sequenceVersion_));
+            s.resolvedSequence = lastResolvedSequence_;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 s.sourcePath = sourcePath_;
@@ -4794,7 +4877,8 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                 newKit =
                     app::buildActiveKit(*newSrc->reader, *newIdx, s.macros, s.kitSeed, s.kitRevision,
                                         nullptr, s.kitLocked, s.slotLocks, forced, cancel.get(), prep.get(),
-                                        asmVer, s.bodyLocks, s.slotPlans, shpVer, false, sesImp);
+                                        asmVer, s.bodyLocks, s.slotPlans, shpVer, false, sesImp,
+                                        s.attackLocks);
                 if (!fingerprintMismatch) {
                     for (int i = 0; i < app::kKitSlotCount; ++i) {
                         newKit.slots[static_cast<std::size_t>(i)].slotRevision =
@@ -4821,12 +4905,18 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
             }
 
             const auto varVer = rendering::parseVariationVersion(s.variationVersion);
+            const auto seqVer = rhythm::parseSequenceVersion(s.sequenceVersion);
             const rendering::ImprintSettings sesImp{
                 rendering::parseImprintVersion(s.imprintVersion), s.imprint};
             if (s.mode == core::Mode::Drumulize && newSrc && newIdx && catOk) {
                 const auto* pat = catCopy.findById(s.rhythmId);
                 if (!pat)
                     pat = &catCopy.selectDeterministic(s.rhythmSeed, s.rhythmRevision, s.bars);
+                const auto resolvedSeq =
+                    s.resolvedSequence.has_value()
+                        ? *s.resolvedSequence
+                        : rhythm::resolveSequence(catCopy, *pat, s.bars, s.rhythmSeed,
+                                                  s.rhythmRevision, seqVer);
                 const auto asmVer = rendering::parseAssemblyVersion(s.assemblyVersion);
                 const auto shpVer = rendering::parseShapeVersion(s.shapeVersion);
                 bool hasSavedTakes = false;
@@ -4839,10 +4929,12 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                     (!fingerprintMismatch && !s.hitChoices.empty()) ? &s.hitChoices : nullptr;
                 app::prepareLoopTakes(*newSrc->reader, *newIdx, newKit, *pat, s.bpmMilli, s.bars,
                                       s.macros, s.kitSeed, s.variety, varVer, asmVer, shpVer,
-                                      prep.get(), cancel.get(), savedChoices, hasSavedTakes, {}, sesImp);
+                                      prep.get(), cancel.get(), savedChoices, hasSavedTakes, {}, sesImp,
+                                      &resolvedSeq);
                 newLoop = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     newKit, *pat, catCopy.version(), s.bpmMilli, s.bars, s.rhythmSeed, s.rhythmRevision,
-                    s.kitRevision, s.macros, cancel.get(), s.variety, varVer, savedChoices));
+                    s.kitRevision, s.macros, cancel.get(), s.variety, varVer, savedChoices, {},
+                    &resolvedSeq, false));
                 if (newLoop->ok)
                     newPeaks = buildWaveformPeaks(newLoop->loopPcm);
             } else if (s.mode == core::Mode::Resynth && newSrc && newIdx && newTa) {
@@ -4854,10 +4946,12 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                     pool.push_back(prep->material(*newSrc->reader, *newIdx, c, s.macros,
                                                   cancel.get(), asmVer, shpVer, sesImp));
                 }
-                const double effVar = (varVer == rendering::VariationVersion::TakesV1) ? s.variety : 0.0;
+                const double effVar = (varVer != rendering::VariationVersion::OffV0) ? s.variety : 0.0;
+                auto surfProv = prep->makeTransferSurfaceProvider(*newSrc->reader, *newIdx, s.macros,
+                                                                  cancel.get(), asmVer, shpVer, sesImp);
                 newRs = std::make_shared<rendering::ResynthResult>(
                     rendering::renderResynth(*newTa, pool, fs, s.fidelity, s.macros, cancel.get(),
-                                             effVar, s.kitSeed));
+                                             effVar, s.kitSeed, surfProv));
                 if (newRs->ok && newRs->status == core::ErrorCode::Ok)
                     newPeaks = buildWaveformPeaks(newRs->pcm);
             }
@@ -4897,6 +4991,7 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                     safe->kitLocked_ = s.kitLocked;
                     safe->slotLocks_ = s.slotLocks;
                     safe->bodyLocks_ = s.bodyLocks;
+                    safe->attackLocks_ = s.attackLocks;
                     safe->macros_ = s.macros;
                     safe->fidelity_ = s.fidelity;
                     safe->sensitivity_ = s.sensitivity;
@@ -4906,6 +5001,9 @@ void MainComponent::performSessionLoad(const std::filesystem::path& path) {
                     safe->variationVersion_ = rendering::parseVariationVersion(s.variationVersion);
                     safe->variety_ = s.variety;
                     safe->imprint_ = {rendering::parseImprintVersion(s.imprintVersion), s.imprint};
+                    safe->sequenceVersion_ = rhythm::parseSequenceVersion(s.sequenceVersion);
+                    if (newLoop) safe->lastResolvedSequence_ = newLoop->sequence;
+                    else safe->lastResolvedSequence_ = s.resolvedSequence;
                     safe->exportFormat_ = (s.exportFormat == "pcm24") ? io::WavFormat::Pcm24 : io::WavFormat::Float32;
                     safe->lastSessionPath_ = path;
                     safe->dirty_ = false;

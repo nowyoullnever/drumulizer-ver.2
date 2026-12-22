@@ -153,6 +153,7 @@ struct CoarseCand {
     int region = 0;
     bool attack = false;
     bool isProtected = false;
+    bool isQuietPath = false;
     std::string protectedId;
     std::uint8_t evidenceMask = 0;
     std::array<float, 5> evidence{}; // 0:attack, 1:sustain, 2:friction, 3:tail, 4:transition
@@ -395,6 +396,331 @@ std::string makeCandidateId(const std::string& fingerprint, core::Frame firstSou
     return (attack ? "atk-" : "sus-") + core::Sha256::hashString(key.str()).substr(0, 12);
 }
 
+std::string makeResidualCandidateId(const std::string& parentCandidateId, core::Frame firstFrame,
+                                    core::Frame endFrame, std::string_view processingVersion) {
+    std::ostringstream key;
+    key << parentCandidateId << "|" << firstFrame << ":" << endFrame << "|residual|"
+        << processingVersion;
+    return "res-" + core::Sha256::hashString(key.str()).substr(0, 12);
+}
+
+void finalizeSourceFeatures(SourceFeatures& sf, const std::array<float, 5>& coarseEvidence,
+                            std::uint8_t evidenceMask) noexcept {
+    sf.evidence = coarseEvidence;
+    sf.evidenceMask = evidenceMask;
+    sf.nearestId.clear();
+    sf.nearestDistance = -1.0f;
+    sf.nearDuplicate = false;
+
+    const double hiShare = static_cast<double>(sf.bandShare[3]) +
+                           static_cast<double>(sf.bandShare[4]) +
+                           static_cast<double>(sf.bandShare[5]);
+    const double flatBoost = std::clamp(static_cast<double>(sf.flatness) / 0.12, 0.0, 1.0);
+    const double refinedFric = std::clamp(
+        0.45 * static_cast<double>(sf.evidence[2]) * (0.25 + 0.75 * flatBoost) +
+            0.55 * hiShare * flatBoost,
+        0.0, 1.0);
+    sf.evidence[2] = static_cast<float>(refinedFric);
+    computeRoleAffinities(sf);
+}
+
+std::string computeCandidatePoolFingerprint(const SourceIndex& idx) {
+    std::vector<const CandidateEntry*> sorted;
+    sorted.reserve(idx.candidates.size());
+    for (const auto& c : idx.candidates) sorted.push_back(&c);
+    std::sort(sorted.begin(), sorted.end(), [](const CandidateEntry* a, const CandidateEntry* b) {
+        if (a->id != b->id) return a->id < b->id;
+        return a->impactFrame < b->impactFrame;
+    });
+    std::ostringstream os;
+    os << idx.contentFingerprint << "|" << idx.firstSourceFrame << ":" << idx.endSourceFrame << "|"
+       << idx.engineHz << "|" << selectionVersionString(idx.selectionVersion) << "|R"
+       << idx.effectiveRegions << "|S" << static_cast<std::int64_t>(std::llround(idx.sensitivity * 1000.0));
+    for (const auto* c : sorted) {
+        os << "|" << c->id << "," << componentKindString(c->componentKind) << ","
+           << c->processingVersion << "," << c->binStartFrame << "," << c->impactFrame << ","
+           << static_cast<std::int64_t>(std::llround(c->score * 1e5)) << ","
+           << static_cast<std::int64_t>(std::llround(c->sourceFeatures.observedMs * 100.0));
+        for (float b : c->sourceFeatures.bandShare) {
+            os << "," << static_cast<std::int64_t>(std::llround(b * 1e4));
+        }
+        for (float a : c->sourceFeatures.affinity) {
+            os << "," << static_cast<std::int64_t>(std::llround(a * 1e4));
+        }
+    }
+    return "pool-" + core::Sha256::hashString(os.str()).substr(0, 16);
+}
+
+namespace {
+
+double residualGain(double p, double sustained) noexcept {
+    const double ratio = std::clamp(sustained / (p + 1e-12), 0.0, 1.0);
+    return std::sqrt(std::max(0.0, 1.0 - 0.90 * ratio));
+}
+
+void ifftRadix2(std::vector<C>& a) {
+    for (auto& v : a) v = std::conj(v);
+    fftRadix2(a);
+    const double inv = 1.0 / static_cast<double>(a.size());
+    for (auto& v : a) v = std::conj(v) * inv;
+}
+
+} // namespace
+
+ResidualExtractionResult extractResidualWindow(const drum::Channels& pcm, int fs, int hit,
+                                               int obsEnd,
+                                               const std::vector<drum::Parts>* stnParts) {
+    ResidualExtractionResult out;
+    if (pcm.empty() || pcm[0].empty() || fs <= 0) {
+        out.rejectReason = "empty";
+        return out;
+    }
+    const int chs = static_cast<int>(pcm.size());
+    const int n = static_cast<int>(pcm[0].size());
+    const int s0 = std::clamp(hit, 0, n);
+    const int s1 = std::clamp(obsEnd, s0, n);
+    const int obsLen = s1 - s0;
+    if (obsLen < std::max(64, fs * 20 / 1000)) {
+        out.rejectReason = "too_short";
+        return out;
+    }
+
+    auto calcRms = [&](const drum::Channels& buf, int lo, int hi) {
+        if (hi <= lo) return 0.0;
+        double sq = 0.0;
+        for (const auto& ch : buf) {
+            for (int i = lo; i < hi; ++i) {
+                const double v = ch[static_cast<std::size_t>(i)];
+                sq += v * v;
+            }
+        }
+        return std::sqrt(sq / static_cast<double>(buf.size() * static_cast<std::size_t>(hi - lo)));
+    };
+    auto calcHighRatio = [&](const drum::Channels& buf, int lo, int hi) {
+        const int len = hi - lo;
+        if (len < 32) return 0.0;
+        const int win = std::min(len, 2048);
+        const auto pwr = computeWindowPowerSpectrum(buf, lo, win, hi, 2048);
+        const double binHz = static_cast<double>(fs) / 2048.0;
+        double tot = 0.0, hiP = 0.0;
+        for (int k = 1; k < static_cast<int>(pwr.size()); ++k) {
+            const double hz = static_cast<double>(k) * binHz;
+            if (hz > 16000.0) break;
+            tot += pwr[static_cast<std::size_t>(k)];
+            if (hz >= 1500.0) hiP += pwr[static_cast<std::size_t>(k)];
+        }
+        return (tot > 1e-18) ? (hiP / tot) : 0.0;
+    };
+
+    const double origRms = calcRms(pcm, s0, s1);
+    if (origRms < 1e-5) {
+        out.rejectReason = "silent_input";
+        return out;
+    }
+    out.highRatioBefore = calcHighRatio(pcm, s0, s1);
+
+    // Step 1: Use STN non-sinusoidal (t + n) first (SOUND-P5.5 B2).
+    std::vector<drum::Parts> ownedParts;
+    const std::vector<drum::Parts>* partsPtr = stnParts;
+    if (!partsPtr || partsPtr->size() < static_cast<std::size_t>(chs) ||
+        static_cast<int>((*partsPtr)[0].s.size()) != n) {
+        ownedParts = core::ref::split(pcm, fs);
+        partsPtr = &ownedParts;
+    }
+    drum::Channels nonSin(static_cast<std::size_t>(chs), drum::Signal(static_cast<std::size_t>(n), 0.0));
+    for (int c = 0; c < chs; ++c) {
+        const auto& pt = (*partsPtr)[static_cast<std::size_t>(c)];
+        for (int i = 0; i < n; ++i) {
+            const auto u = static_cast<std::size_t>(i);
+            nonSin[static_cast<std::size_t>(c)][u] = pt.t[u] + pt.n[u];
+        }
+    }
+
+    // Step 2: Estimate local temporal-median sustained power in STFT domain & apply identical L/R real mask!
+    constexpr int kFft = 1024;
+    constexpr int kHop = 256;
+    constexpr int kBins = kFft / 2 + 1;
+    std::vector<double> sqrtHann(kFft, 0.0);
+    for (int i = 0; i < kFft; ++i) {
+        const double h = 0.5 - 0.5 * std::cos(2.0 * pi * i / kFft);
+        sqrtHann[static_cast<std::size_t>(i)] = std::sqrt(std::max(0.0, h));
+    }
+
+    const int numFrames = (n >= kFft) ? ((n - kFft) / kHop + 1) : 1;
+    drum::Channels resPcm = nonSin;
+    if (numFrames >= 5) {
+        std::vector<std::vector<std::vector<C>>> spec(
+            static_cast<std::size_t>(chs),
+            std::vector<std::vector<C>>(static_cast<std::size_t>(numFrames),
+                                        std::vector<C>(kBins)));
+        std::vector<std::vector<double>> power(static_cast<std::size_t>(numFrames),
+                                               std::vector<double>(kBins, 0.0));
+        std::vector<C> buf(kFft);
+        for (int c = 0; c < chs; ++c) {
+            for (int f = 0; f < numFrames; ++f) {
+                const int start = f * kHop;
+                for (int i = 0; i < kFft; ++i) {
+                    const int idx = start + i;
+                    const double v = (idx < n) ? nonSin[static_cast<std::size_t>(c)][static_cast<std::size_t>(idx)] : 0.0;
+                    buf[static_cast<std::size_t>(i)] = v * sqrtHann[static_cast<std::size_t>(i)];
+                }
+                fftRadix2(buf);
+                for (int k = 0; k < kBins; ++k) {
+                    spec[static_cast<std::size_t>(c)][static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] =
+                        buf[static_cast<std::size_t>(k)];
+                    power[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] +=
+                        std::norm(buf[static_cast<std::size_t>(k)]) / static_cast<double>(chs);
+                }
+            }
+        }
+
+        // Local temporal median across +-5 frames (~58ms) per bin
+        std::vector<std::vector<double>> mask(static_cast<std::size_t>(numFrames),
+                                              std::vector<double>(kBins, 1.0));
+        std::vector<double> scratch;
+        scratch.reserve(11);
+        for (int k = 1; k < kBins; ++k) {
+            for (int f = 0; f < numFrames; ++f) {
+                scratch.clear();
+                const int lo = std::max(0, f - 5);
+                const int hi = std::min(numFrames - 1, f + 5);
+                for (int t = lo; t <= hi; ++t) {
+                    scratch.push_back(power[static_cast<std::size_t>(t)][static_cast<std::size_t>(k)]);
+                }
+                const std::size_t mid = scratch.size() / 2;
+                std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid),
+                                 scratch.end());
+                const double sustained = scratch[mid];
+                mask[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] =
+                    residualGain(power[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)],
+                                 sustained);
+            }
+        }
+        // Smooth mask in time & frequency (3-tap [0.25, 0.5, 0.25]), preserving phase identically on L/R
+        std::vector<std::vector<double>> smooth = mask;
+        for (int f = 0; f < numFrames; ++f) {
+            const int fp = std::max(0, f - 1);
+            const int fn = std::min(numFrames - 1, f + 1);
+            for (int k = 1; k < kBins - 1; ++k) {
+                const double tAvg = 0.25 * mask[static_cast<std::size_t>(fp)][static_cast<std::size_t>(k)] +
+                                    0.50 * mask[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] +
+                                    0.25 * mask[static_cast<std::size_t>(fn)][static_cast<std::size_t>(k)];
+                const double fAvg = 0.25 * mask[static_cast<std::size_t>(f)][static_cast<std::size_t>(k - 1)] +
+                                    0.50 * mask[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] +
+                                    0.25 * mask[static_cast<std::size_t>(f)][static_cast<std::size_t>(k + 1)];
+                smooth[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] = 0.5 * (tAvg + fAvg);
+            }
+        }
+
+        // Reconstruct with identical L/R real mask
+        resPcm.assign(static_cast<std::size_t>(chs), drum::Signal(static_cast<std::size_t>(n), 0.0));
+        std::vector<double> normWin(static_cast<std::size_t>(n), 0.0);
+        for (int f = 0; f < numFrames; ++f) {
+            const int start = f * kHop;
+            for (int i = 0; i < kFft && start + i < n; ++i) {
+                normWin[static_cast<std::size_t>(start + i)] +=
+                    sqrtHann[static_cast<std::size_t>(i)] * sqrtHann[static_cast<std::size_t>(i)];
+            }
+        }
+        for (int c = 0; c < chs; ++c) {
+            for (int f = 0; f < numFrames; ++f) {
+                const int start = f * kHop;
+                for (int k = 0; k < kBins; ++k) {
+                    const double g = smooth[static_cast<std::size_t>(f)][static_cast<std::size_t>(k)];
+                    buf[static_cast<std::size_t>(k)] =
+                        spec[static_cast<std::size_t>(c)][static_cast<std::size_t>(f)][static_cast<std::size_t>(k)] * g;
+                }
+                for (int k = 1; k < kBins - 1; ++k) {
+                    buf[static_cast<std::size_t>(kFft - k)] = std::conj(buf[static_cast<std::size_t>(k)]);
+                }
+                ifftRadix2(buf);
+                for (int i = 0; i < kFft && start + i < n; ++i) {
+                    resPcm[static_cast<std::size_t>(c)][static_cast<std::size_t>(start + i)] +=
+                        buf[static_cast<std::size_t>(i)].real() * sqrtHann[static_cast<std::size_t>(i)];
+                }
+            }
+            for (int i = 0; i < n; ++i) {
+                if (normWin[static_cast<std::size_t>(i)] > 1e-8) {
+                    resPcm[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] /=
+                        normWin[static_cast<std::size_t>(i)];
+                }
+            }
+        }
+    }
+
+    // Step 3: Post-extraction validation (reject weak, constant noise, or near-identical to original)
+    const double resRms = calcRms(resPcm, s0, s1);
+    out.energyRatio = (resRms * resRms) / (origRms * origRms + 1e-18);
+    if (!std::isfinite(resRms) || resRms < 1e-4 || out.energyRatio < 0.0005) {
+        out.rejectReason = "too_weak";
+        return out;
+    }
+
+    double diffSq = 0.0;
+    for (int c = 0; c < chs; ++c) {
+        for (int i = s0; i < s1; ++i) {
+            const double d = pcm[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] -
+                             resPcm[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)];
+            diffSq += d * d;
+        }
+    }
+    const double diffRms = std::sqrt(diffSq / static_cast<double>(chs * obsLen));
+    out.changeRatio = diffRms / (origRms + 1e-12);
+    if (out.changeRatio < 0.18) {
+        out.rejectReason = "near_identical";
+        return out;
+    }
+
+    out.highRatioAfter = calcHighRatio(resPcm, s0, s1);
+    if (out.highRatioAfter < 0.25 ||
+        (out.highRatioAfter < out.highRatioBefore + 0.05 && out.highRatioAfter < 0.45)) {
+        out.rejectReason = "no_high_gain";
+        return out;
+    }
+
+    // Temporal contrast across 10ms slices inside [s0, s1) (rejects constant flat background noise!)
+    const int sliceLen = std::max(16, fs / 100);
+    std::vector<double> sliceRms;
+    for (int p = s0; p + sliceLen / 2 <= s1; p += sliceLen) {
+        const int p1 = std::min(s1, p + sliceLen);
+        sliceRms.push_back(calcRms(resPcm, p, p1));
+    }
+    if (sliceRms.size() >= 3) {
+        double pk = 0.0;
+        for (double v : sliceRms) pk = std::max(pk, v);
+        auto sortedR = sliceRms;
+        std::nth_element(sortedR.begin(), sortedR.begin() + static_cast<std::ptrdiff_t>(sortedR.size() / 2),
+                         sortedR.end());
+        const double med = sortedR[sortedR.size() / 2];
+        out.temporalContrast = pk / std::max(med, 1e-9);
+        if (out.temporalContrast < 1.35) {
+            out.rejectReason = "constant_noise";
+            return out;
+        }
+    } else {
+        out.temporalContrast = 1.5;
+    }
+
+    // Guarantee DSP input contract (finite, |x| <= 1.0) so downstream core::ref::split never throws.
+    double peakRes = 0.0;
+    for (auto& ch : resPcm) {
+        for (double& v : ch) {
+            if (!std::isfinite(v)) v = 0.0;
+            peakRes = std::max(peakRes, std::abs(v));
+        }
+    }
+    if (peakRes > 0.999) {
+        const double g = 0.999 / peakRes;
+        for (auto& ch : resPcm) {
+            for (double& v : ch) v *= g;
+        }
+    }
+
+    out.valid = true;
+    out.pcm = std::move(resPcm);
+    return out;
+}
+
 CandidateWindow gatherWindow(const io::SourceReader& reader, const drum::Probe& bin, bool attack) {
     const auto& inf = reader.info();
     const int fs = inf.engineHz;
@@ -613,14 +939,45 @@ BaseSourceScan scanBaseSource(const io::SourceReader& reader, core::CancelToken*
     for (const auto& p : probes) maxRms = std::max(maxRms, p.rms);
     const double globalFloor = std::max(1e-5, maxRms * 0.01);
 
-    // Normalize coarse band distributions & compute positive flux on valid adjacent bins.
+    // Normalize coarse band distributions, estimate ~1s 20th-percentile local noise floor (P5.5 B2),
+    // and compute positive flux on valid & quiet-signal adjacent bins.
     const std::size_t n = std::min(probes.size(), coarse.size());
     coarse.resize(n);
+
+    // Local ~1s (100 bins) 20th-percentile valid RMS floor (computed per 10-bin block for O(N) speed).
+    std::vector<float> localFloors(n, 0.0f);
+    std::vector<double> winRms;
+    winRms.reserve(101);
+    for (std::size_t blk = 0; blk < n; blk += 10) {
+        const std::size_t center = std::min(n - 1, blk + 5);
+        const std::size_t lo = (center > 50) ? (center - 50) : 0;
+        const std::size_t hi = std::min(n, center + 51);
+        winRms.clear();
+        for (std::size_t j = lo; j < hi; ++j) {
+            if (probes[j].rms > 1e-6) winRms.push_back(probes[j].rms);
+        }
+        float floorVal = 0.0f;
+        if (!winRms.empty()) {
+            const std::size_t idx20 = static_cast<std::size_t>(winRms.size() * 20 / 100);
+            std::nth_element(winRms.begin(), winRms.begin() + static_cast<std::ptrdiff_t>(idx20),
+                             winRms.end());
+            floorVal = static_cast<float>(winRms[idx20]);
+        }
+        for (std::size_t j = blk; j < std::min(n, blk + 10); ++j) localFloors[j] = floorVal;
+    }
+
     for (std::size_t i = 0; i < n; ++i) {
         auto& cb = coarse[i];
+        cb.localNoiseFloorRms = localFloors[i];
         const bool valid = (probes[i].rms >= globalFloor && cb.totalBandPower > 1e-18f);
+        // Quiet-region path (B2): >= +6 dB (2x) above ~1s 20th-percentile floor, RMS > 1e-5, not edge click!
+        const bool notEdge = (i >= 2 && i + 2 < n);
+        const bool quiet = (!valid && notEdge && probes[i].rms > 1e-5 &&
+                            probes[i].rms >= static_cast<double>(cb.localNoiseFloorRms) * 2.0 &&
+                            cb.totalBandPower > 1e-18f);
         cb.validSignal = valid ? 1u : 0u;
-        if (valid) {
+        cb.quietSignal = quiet ? 1u : 0u;
+        if (valid || quiet) {
             for (std::size_t b = 0; b < 6; ++b) {
                 cb.bandShare[b] = cb.bandEnergy[b] / cb.totalBandPower;
             }
@@ -629,7 +986,8 @@ BaseSourceScan scanBaseSource(const io::SourceReader& reader, core::CancelToken*
             cb.bandShare.fill(0.0f);
             cb.brightRatio = 0.0f;
         }
-        if (i > 0 && cb.validSignal && coarse[i - 1].validSignal) {
+        const bool prevActive = (i > 0) && (coarse[i - 1].validSignal || coarse[i - 1].quietSignal);
+        if (i > 0 && (cb.validSignal || cb.quietSignal) && prevActive) {
             cb.spectralFlux = static_cast<float>(positiveFlux(coarse[i - 1].bandShare, cb.bandShare));
             double var = 0.0;
             for (std::size_t b = 0; b < 6; ++b) {
@@ -686,16 +1044,11 @@ BaseSourceScan scanBaseSource(const io::SourceReader& reader, core::CancelToken*
     return out;
 }
 
-MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
-                                         const BaseSourceScan& base,
-                                         const drum::Probe& probe,
-                                         bool attack,
-                                         const std::array<float, 5>& coarseEvidence,
-                                         std::uint8_t evidenceMask) {
-    const auto& inf = reader.info();
-    const int fs = inf.engineHz;
-    const auto win = gatherWindow(reader, probe, attack);
+namespace {
 
+MeasuredCandidate measureWindowPcm(const CandidateWindow& win, int fs, const BaseSourceScan& base,
+                                   const std::array<float, 5>& coarseEvidence,
+                                   std::uint8_t evidenceMask) {
     MeasuredCandidate mc;
     mc.impactFrame = win.base + win.hit;
     mc.timbre = computeTimbreFeatures(win.pcm, fs, win.hit, fs / 10);
@@ -796,7 +1149,6 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
             extractSpectralMetrics(p256, 256, sf.bandShare, sf.centroidHz, sf.flatness,
                                    nullptr, nullptr, nullptr);
         }
-        // Early energy ratio: [hit, hit+20ms) / [hit, obsEnd)
         const int earlyEnd = std::min(obsEnd, win.hit + std::max(1, static_cast<int>(std::llround(fs * 0.020))));
         double eEarly = 0.0, eTotal = 0.0;
         for (const auto& ch : win.pcm) {
@@ -850,7 +1202,6 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
                 }
             }
 
-            // Compute T20 (time from peak to <= 1% power) per 4-band.
             double maxPeakAll = 0.0;
             for (double pk : peaks) maxPeakAll = std::max(maxPeakAll, pk);
             const double bandFloor = std::max(1e-16, maxPeakAll * 1e-4);
@@ -881,7 +1232,6 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
                 }
             }
 
-            // Low stability = 1 - clamp(meanAbsDelta(lowShare), 0, 1), valid if low band above floor & >= 2 frames.
             if (lowShares.size() >= 2 && peaks[0] > bandFloor) {
                 double deltaSum = 0.0;
                 for (std::size_t i = 1; i < lowShares.size(); ++i) {
@@ -894,7 +1244,7 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
         }
     }
 
-    // --- Resolution 3: ~40ms / FFT 2048 (skip if obsFrames < 75% of 40ms) ---
+    // --- Resolution 3: ~40ms / FFT 2048 ---
     {
         const int len40 = static_cast<int>(std::llround(fs * 0.040));
         if (obsFrames * 4 >= len40 * 3) {
@@ -906,7 +1256,7 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
         }
     }
 
-    // --- Resolution 4: ~80ms / FFT 4096 (skip if obsFrames < 75% of 80ms) + Periodicity ---
+    // --- Resolution 4: ~80ms / FFT 4096 + Periodicity ---
     {
         const int len80 = static_cast<int>(std::llround(fs * 0.080));
         if (obsFrames * 4 >= len80 * 3) {
@@ -920,7 +1270,6 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
             sf.longWindowValid = true;
         }
 
-        // Periodicity via DC-removed normalized autocorrelation across 50..1000 Hz (40..80ms valid slice).
         const int acLen = std::min(obsFrames, static_cast<int>(std::llround(fs * 0.080)));
         const int minLag = std::max(1, fs / 1000);
         const int maxLag = std::min(acLen / 2, fs / 50);
@@ -942,7 +1291,7 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
                 bool anyLag = false;
                 for (int lag = minLag; lag <= maxLag; ++lag) {
                     const int overlap = acLen - lag;
-                    if (overlap < 2 * lag) continue; // require >= 2 periods overlap (SOUND-P1 §4.1)
+                    if (overlap < 2 * lag) continue;
                     double num = 0.0, e0 = 0.0, e1 = 0.0;
                     for (std::size_t c = 0; c < centered.size(); ++c) {
                         const auto& s = centered[c];
@@ -968,7 +1317,7 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
         }
     }
 
-    // --- Resolution 5: ~160ms / FFT 8192 (only when obsFrames >= 75% of 160ms) ---
+    // --- Resolution 5: ~160ms / FFT 8192 ---
     {
         const int len160 = static_cast<int>(std::llround(fs * 0.160));
         if (obsFrames * 4 >= len160 * 3) {
@@ -983,7 +1332,7 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
         }
     }
 
-    // --- Stereo correlation (SOUND-P1 §4.1 & SP1-07) ---
+    // --- Stereo correlation ---
     if (win.pcm.size() == 2 && obsFrames >= 4) {
         double dot = 0.0, eL = 0.0, eR = 0.0;
         for (int i = win.hit; i < obsEnd; ++i) {
@@ -999,23 +1348,21 @@ MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
         }
     }
 
-    // --- Refine Friction evidence using fine spectral flatness (separates broadband friction from pure high sine!) ---
-    {
-        const double hiShare = static_cast<double>(sf.bandShare[3]) +
-                               static_cast<double>(sf.bandShare[4]) +
-                               static_cast<double>(sf.bandShare[5]);
-        // Pure high sine has flatness ~ 0.001, broadband friction noise has flatness >= 0.08..0.9
-        const double flatBoost = std::clamp(static_cast<double>(sf.flatness) / 0.12, 0.0, 1.0);
-        const double refinedFric = std::clamp(
-            0.45 * static_cast<double>(sf.evidence[2]) * (0.25 + 0.75 * flatBoost) +
-                0.55 * hiShare * flatBoost,
-            0.0, 1.0);
-        sf.evidence[2] = static_cast<float>(refinedFric);
-    }
-
-    computeRoleAffinities(sf);
+    finalizeSourceFeatures(sf, coarseEvidence, evidenceMask);
     mc.sourceFeatures = std::move(sf);
     return mc;
+}
+
+} // namespace
+
+MeasuredCandidate measureSourceCandidate(const io::SourceReader& reader,
+                                         const BaseSourceScan& base,
+                                         const drum::Probe& probe,
+                                         bool attack,
+                                         const std::array<float, 5>& coarseEvidence,
+                                         std::uint8_t evidenceMask) {
+    const auto win = gatherWindow(reader, probe, attack);
+    return measureWindowPcm(win, reader.info().engineHz, base, coarseEvidence, evidenceMask);
 }
 
 SourceIndex selectFromBaseScan(const io::SourceReader& reader,
@@ -1051,24 +1398,32 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
         const auto ts0 = Clock::now();
         idx.candidates = selectCandidatesLegacy(reader, base->probes, opts);
         idx.effectiveRegions = idx.requestedRegions;
+        idx.sensitivity = std::clamp(opts.sensitivity, 0.0, 100.0);
+        idx.hasProtectedIds = !opts.protectedCandidateIds.empty();
         idx.coarseBudget = idx.effectiveRegions * 2;
         idx.detailBudget = idx.effectiveRegions * 2;
         idx.coarseCount = static_cast<int>(idx.candidates.size());
         idx.detailedCount = static_cast<int>(idx.candidates.size());
+        idx.candidatePoolFingerprint = computeCandidatePoolFingerprint(idx);
         idx.shortlistMs = elapsedMs(ts0, Clock::now());
         idx.selectMs = idx.shortlistMs;
         return idx;
     }
 
-    // --- SOUND-P1 multi-v1 path ---
+    // --- SOUND-P1 multi-v1 / SOUND-P5.5 multi-v2 path ---
+    const bool isMultiV2 = (opts.selection == SelectionVersion::MultiV2);
     const int effRegions = std::clamp(opts.regions, 1, 12);
     const int coarseBudget = std::min(96, 8 * effRegions);
-    const int detailBudget = std::min(24, 2 * effRegions);
+    const int baseDetailBudget = std::min(24, 2 * effRegions);
+    const int maxDetailBudget = isMultiV2 ? std::min(48, 4 * effRegions) : baseDetailBudget;
+    int detailBudget = baseDetailBudget;
     idx.effectiveRegions = effRegions;
     idx.coarseBudget = coarseBudget;
-    idx.detailBudget = detailBudget;
+    idx.detailBudget = maxDetailBudget;
 
     const double sens = std::clamp(opts.sensitivity, 0.0, 100.0);
+    idx.sensitivity = sens;
+    idx.hasProtectedIds = !opts.protectedCandidateIds.empty();
     const double s = sens / 100.0;
     const double riseMin = 0.30 - 0.24 * s;  // 0.18 at s=0.50 (matches AN-04!)
     const double fluxMin = 0.35 - 0.25 * s;  // 0.225 at s=0.50
@@ -1313,6 +1668,81 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
         }
     }
 
+    // SOUND-P5.5 B2: Quiet-region coarse path (multi-v2 only, up to 1/4 coarse budget).
+    // Allows quiet friction, transitions, and tails >= +6 dB above ~1s 20th-percentile local floor
+    // and RMS > 1e-5, excluding silence, flat noise floor, and file-edge clicks.
+    std::vector<CoarseCand> quietCands;
+    if (isMultiV2) {
+        const double hiThresh = 0.48 - 0.18 * s;
+        for (int i = 2; i + 2 < count; ++i) {
+            const auto& cb = base->coarse[static_cast<std::size_t>(i)];
+            if (cb.validSignal || !cb.quietSignal) continue;
+            const auto& p = base->probes[static_cast<std::size_t>(i)];
+            if (p.rms <= 1e-5) continue;
+
+            CoarseCand qc;
+            qc.binIndex = i;
+            qc.region = regionOf(i);
+            qc.isQuietPath = true;
+
+            // Friction in quiet region
+            const double hiShare = static_cast<double>(cb.bandShare[3]) +
+                                   static_cast<double>(cb.bandShare[4]) +
+                                   static_cast<double>(cb.bandShare[5]);
+            if (hiShare >= hiThresh) {
+                const double maxUpper = std::max({cb.bandShare[3], cb.bandShare[4], cb.bandShare[5]});
+                const double spread = (hiShare > 1e-6)
+                                          ? std::clamp(1.0 - (maxUpper / hiShare - 0.333) / 0.667, 0.0, 1.0)
+                                          : 0.0;
+                const double var = std::clamp(static_cast<double>(cb.bandVariation) * 2.5, 0.0, 1.0);
+                if (spread >= 0.15 || cb.bandShare[4] + cb.bandShare[5] >= 0.45) {
+                    qc.evidenceMask |= static_cast<std::uint8_t>(1u << 2);
+                    qc.evidence[2] = static_cast<float>(std::clamp(0.50 * hiShare + 0.35 * spread + 0.15 * var, 0.05, 1.0));
+                }
+            }
+            // Transition in quiet region (20ms band flux)
+            if (cb.spectralFlux >= static_cast<float>(fluxMin)) {
+                qc.evidenceMask |= static_cast<std::uint8_t>(1u << 4);
+                qc.evidence[4] = static_cast<float>(std::clamp(static_cast<double>(cb.spectralFlux) / std::max(0.25, fluxMin * 1.6), 0.05, 1.0));
+            }
+            // Tail in quiet region (preceded by higher peak 20..120ms earlier, decaying smoothly)
+            if (i >= 2 && i + 3 < count) {
+                double prevPk = 0.0;
+                for (int j = std::max(0, i - 12); j <= i - 2; ++j) {
+                    prevPk = std::max(prevPk, base->probes[static_cast<std::size_t>(j)].rms);
+                }
+                if (prevPk >= p.rms * 1.25) {
+                    int dec = 0, chk = 0;
+                    double prevE = p.rms;
+                    for (int j = i + 1; j <= std::min(count - 1, i + 6); ++j) {
+                        const double curE = base->probes[static_cast<std::size_t>(j)].rms;
+                        if (curE <= prevE * 1.02) ++dec;
+                        ++chk;
+                        prevE = curE;
+                    }
+                    const double endE = base->probes[static_cast<std::size_t>(std::min(count - 1, i + chk))].rms;
+                    if (chk >= 3 && dec >= chk - 1 && endE < p.rms * 0.88) {
+                        qc.evidenceMask |= static_cast<std::uint8_t>(1u << 3);
+                        qc.evidence[3] = static_cast<float>(std::clamp((p.rms - endE) / std::max(p.rms, 1e-12), 0.05, 1.0));
+                    }
+                }
+            }
+            if (qc.evidenceMask != 0) {
+                double best = 0.0;
+                int bestP = 2;
+                for (int k = 0; k < 5; ++k) {
+                    if (qc.evidence[static_cast<std::size_t>(k)] > best) {
+                        best = qc.evidence[static_cast<std::size_t>(k)];
+                        bestP = k;
+                    }
+                }
+                qc.quality = best * 0.90;
+                qc.primaryPath = bestP;
+                quietCands.push_back(qc);
+            }
+        }
+    }
+
     // Finalize quality & primaryPath per merged coarse candidate
     for (auto& cc : mergedBins) {
         double best = 0.0;
@@ -1413,7 +1843,48 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
         for (auto& pk : picked) coarsePool.push_back(std::move(pk));
     }
 
-    // Cap coarsePool at coarseBudget (96 max)
+    // Cap regular coarsePool, then merge up to 1/4 coarseBudget of quiet-region candidates (P5.5 B2)
+    if (isMultiV2 && !quietCands.empty()) {
+        std::sort(quietCands.begin(), quietCands.end(), [](const CoarseCand& a, const CoarseCand& b) {
+            const auto qa = static_cast<std::int64_t>(std::llround(a.quality * 1e6));
+            const auto qb = static_cast<std::int64_t>(std::llround(b.quality * 1e6));
+            if (qa != qb) return qa > qb;
+            return a.binIndex < b.binIndex;
+        });
+        const int quietCap = std::max(1, coarseBudget / 4);
+        int quietAdded = 0;
+        for (const auto& qc : quietCands) {
+            if (quietAdded >= quietCap) break;
+            const core::Frame st = base->probes[static_cast<std::size_t>(qc.binIndex)].start;
+            bool overlaps = false;
+            for (const auto& ex : coarsePool) {
+                if (std::llabs(st - base->probes[static_cast<std::size_t>(ex.binIndex)].start) < minOverlapFrames) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            if (static_cast<int>(coarsePool.size()) >= coarseBudget) {
+                // Replace lowest-quality regular coarse candidate if quietCap not yet reached
+                auto minIt = std::min_element(coarsePool.begin(), coarsePool.end(),
+                                              [](const CoarseCand& a, const CoarseCand& b) {
+                                                  if (a.isQuietPath != b.isQuietPath) return !a.isQuietPath;
+                                                  return a.quality < b.quality;
+                                              });
+                if (minIt != coarsePool.end() && !minIt->isQuietPath) {
+                    *minIt = qc;
+                    ++quietAdded;
+                } else {
+                    break;
+                }
+            } else {
+                coarsePool.push_back(qc);
+                ++quietAdded;
+            }
+        }
+        idx.quietCoarseCount = quietAdded;
+    }
+
     if (static_cast<int>(coarsePool.size()) > coarseBudget) {
         std::sort(coarsePool.begin(), coarsePool.end(), [](const CoarseCand& a, const CoarseCand& b) {
             const auto qa = static_cast<std::int64_t>(std::llround(a.quality * 1e6));
@@ -1575,18 +2046,24 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
                     pc.utility = pc.quality;
                 }
                 if (static_cast<int>(selectedCoarse.size()) >= detailBudget) {
-                    // Evict lowest-utility non-protected candidate to stay within detailBudget!
-                    int evictIdx = -1;
-                    double minU = std::numeric_limits<double>::infinity();
-                    for (int k = static_cast<int>(selectedCoarse.size()) - 1; k >= 0; --k) {
-                        if (selectedCoarse[static_cast<std::size_t>(k)].isProtected) continue;
-                        if (selectedCoarse[static_cast<std::size_t>(k)].utility < minU) {
-                            minU = selectedCoarse[static_cast<std::size_t>(k)].utility;
-                            evictIdx = k;
+                    // SOUND-P5.5 B1: in multi-v2, expand detailBudget up to maxDetailBudget before evicting!
+                    if (isMultiV2 && detailBudget < maxDetailBudget) {
+                        ++detailBudget;
+                        selectedCoarse.push_back(std::move(pc));
+                    } else {
+                        // Evict lowest-utility non-protected candidate to stay within detailBudget!
+                        int evictIdx = -1;
+                        double minU = std::numeric_limits<double>::infinity();
+                        for (int k = static_cast<int>(selectedCoarse.size()) - 1; k >= 0; --k) {
+                            if (selectedCoarse[static_cast<std::size_t>(k)].isProtected) continue;
+                            if (selectedCoarse[static_cast<std::size_t>(k)].utility < minU) {
+                                minU = selectedCoarse[static_cast<std::size_t>(k)].utility;
+                                evictIdx = k;
+                            }
                         }
-                    }
-                    if (evictIdx >= 0) {
-                        selectedCoarse[static_cast<std::size_t>(evictIdx)] = std::move(pc);
+                        if (evictIdx >= 0) {
+                            selectedCoarse[static_cast<std::size_t>(evictIdx)] = std::move(pc);
+                        }
                     }
                 } else {
                     selectedCoarse.push_back(std::move(pc));
@@ -1602,12 +2079,12 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
     entries.reserve(selectedCoarse.size());
     std::unordered_set<std::string> emittedIds;
 
-    for (const auto& sc : selectedCoarse) {
+    auto measureCoarseEntry = [&](const CoarseCand& sc) -> bool {
         if (cancel) cancel->throwIfCancelled();
         const auto& probe = base->probes[static_cast<std::size_t>(sc.binIndex)];
         const std::string cid = makeCandidateId(inf.contentFingerprint, inf.firstSourceFrame,
                                                 inf.endSourceFrame, probe.start, sc.attack);
-        if (emittedIds.contains(cid)) continue;
+        if (emittedIds.contains(cid)) return false;
         emittedIds.insert(cid);
 
         MeasuredCandidate mc = featureProvider
@@ -1627,17 +2104,239 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
         e.selectionUtility = sc.utility;
         e.timbre = std::move(mc.timbre);
         e.sourceFeatures = std::move(mc.sourceFeatures);
+        e.componentKind = ComponentKind::Raw;
+        e.isQuietPath = sc.isQuietPath;
         entries.push_back(std::move(e));
+        return true;
+    };
+
+    for (const auto& sc : selectedCoarse) {
+        measureCoarseEntry(sc);
+    }
+
+    // SOUND-P5.5 B1: Adaptive detail expansion (2R -> 4R, max 48) in multi-v2 when role-distinct
+    // valid Bodies fall below (Kick 3, Snare 4, Hat 4, Texture 4) or near-duplicates >= 1/3!
+    if (isMultiV2 && static_cast<int>(entries.size()) < maxDetailBudget) {
+        static constexpr std::array<int, 4> kRoleTarget{3, 4, 4, 4};
+
+        auto analyzeRoleBodies = [&](std::array<int, 4>& distinctOut, int& nearDupOut) {
+            distinctOut.fill(0);
+            nearDupOut = 0;
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                if (entries[i].componentKind != ComponentKind::Raw) continue;
+                double minD = std::numeric_limits<double>::infinity();
+                for (std::size_t j = 0; j < entries.size(); ++j) {
+                    if (i == j || entries[j].componentKind != ComponentKind::Raw) continue;
+                    minD = std::min(minD, sourceFeatureDistance(entries[i].sourceFeatures,
+                                                                entries[j].sourceFeatures));
+                }
+                if (std::isfinite(minD) && minD <= 0.08) ++nearDupOut;
+            }
+            for (int r = 0; r < 4; ++r) {
+                std::vector<const CandidateEntry*> reps;
+                for (const auto& e : entries) {
+                    if (e.componentKind != ComponentKind::Raw || !e.sourceFeatures.hasDetailedFeatures) continue;
+                    if (e.sourceFeatures.affinity[static_cast<std::size_t>(r)] < 0.28f) continue;
+                    bool dup = false;
+                    for (const auto* prev : reps) {
+                        if (sourceFeatureDistance(e.sourceFeatures, prev->sourceFeatures) <= 0.08) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) reps.push_back(&e);
+                }
+                distinctOut[static_cast<std::size_t>(r)] = static_cast<int>(reps.size());
+            }
+        };
+
+        auto coarseRoleFit = [&](const CoarseCand& cc, int r) -> double {
+            const auto& cb = base->coarse[static_cast<std::size_t>(cc.binIndex)];
+            if (r == 0) return static_cast<double>(cb.bandShare[0]) * 0.65 + static_cast<double>(cc.evidence[0]) * 0.35;
+            if (r == 1) {
+                const double mid = static_cast<double>(cb.bandShare[1] + cb.bandShare[2] + cb.bandShare[3]);
+                return mid * 0.50 + static_cast<double>(cc.evidence[0]) * 0.25 + static_cast<double>(cc.evidence[2]) * 0.25;
+            }
+            if (r == 2) {
+                const double hi = static_cast<double>(cb.bandShare[4] + cb.bandShare[5]);
+                return hi * 0.55 + static_cast<double>(cc.evidence[2]) * 0.45;
+            }
+            return 0.35 * static_cast<double>(cc.evidence[4]) + 0.35 * static_cast<double>(cc.evidence[3]) +
+                   0.30 * static_cast<double>(cc.evidence[2]);
+        };
+
+        while (static_cast<int>(entries.size()) < maxDetailBudget) {
+            if (cancel) cancel->throwIfCancelled();
+            std::array<int, 4> distBefore{};
+            int ndBefore = 0;
+            analyzeRoleBodies(distBefore, ndBefore);
+
+            bool anyDeficit = false;
+            for (int r = 0; r < 4; ++r) {
+                if (distBefore[static_cast<std::size_t>(r)] < kRoleTarget[static_cast<std::size_t>(r)]) {
+                    anyDeficit = true;
+                    break;
+                }
+            }
+            const bool highNearDup = (!entries.empty() && ndBefore * 3 >= static_cast<int>(entries.size()));
+            if (!anyDeficit && !highNearDup) break;
+
+            const int stepLimit = std::min(effRegions, maxDetailBudget - static_cast<int>(entries.size()));
+            int addedThisRound = 0;
+            for (int step = 0; step < stepLimit; ++step) {
+                int bestIdx = -1;
+                double bestScore = -1.0;
+                for (std::size_t i = 0; i < coarsePool.size(); ++i) {
+                    if (usedPool[i]) continue;
+                    const auto& cc = coarsePool[i];
+                    const core::Frame st = base->probes[static_cast<std::size_t>(cc.binIndex)].start;
+                    bool ov = false;
+                    for (const auto& e : entries) {
+                        if (std::llabs(st - e.binStartFrame) < minOverlapFrames) { ov = true; break; }
+                    }
+                    if (ov) {
+                        usedPool[i] = true;
+                        continue;
+                    }
+                    double roleBonus = 0.0;
+                    for (int r = 0; r < 4; ++r) {
+                        if (distBefore[static_cast<std::size_t>(r)] < kRoleTarget[static_cast<std::size_t>(r)]) {
+                            roleBonus = std::max(roleBonus, coarseRoleFit(cc, r));
+                        }
+                    }
+                    const double regBonus =
+                        (cc.region >= 0 && cc.region < effRegions &&
+                         !seenRegion[static_cast<std::size_t>(cc.region)])
+                            ? 0.20
+                            : 0.0;
+                    const double sc = 0.45 * cc.quality + 0.35 * roleBonus + regBonus;
+                    const auto qs = static_cast<std::int64_t>(std::llround(sc * 1e6));
+                    const auto qb = static_cast<std::int64_t>(std::llround(bestScore * 1e6));
+                    if (bestIdx < 0 || qs > qb ||
+                        (qs == qb && cc.binIndex < coarsePool[static_cast<std::size_t>(bestIdx)].binIndex)) {
+                        bestIdx = static_cast<int>(i);
+                        bestScore = sc;
+                    }
+                }
+                if (bestIdx < 0) break;
+                usedPool[static_cast<std::size_t>(bestIdx)] = true;
+                auto chosen = coarsePool[static_cast<std::size_t>(bestIdx)];
+                chosen.utility = bestScore;
+                if (chosen.region >= 0 && chosen.region < effRegions) {
+                    seenRegion[static_cast<std::size_t>(chosen.region)] = true;
+                }
+                if (measureCoarseEntry(chosen)) ++addedThisRound;
+            }
+            if (addedThisRound == 0) break;
+
+            std::array<int, 4> distAfter{};
+            int ndAfter = 0;
+            analyzeRoleBodies(distAfter, ndAfter);
+            bool gained = false;
+            for (int r = 0; r < 4; ++r) {
+                if (distBefore[static_cast<std::size_t>(r)] < kRoleTarget[static_cast<std::size_t>(r)] &&
+                    distAfter[static_cast<std::size_t>(r)] > distBefore[static_cast<std::size_t>(r)]) {
+                    gained = true;
+                    break;
+                }
+            }
+            const int distinctTotalBefore = static_cast<int>(entries.size()) - addedThisRound - ndBefore;
+            const int distinctTotalAfter = static_cast<int>(entries.size()) - ndAfter;
+            if (!gained && distinctTotalAfter <= distinctTotalBefore) break;
+        }
+    }
+
+    // SOUND-P5.5 B2: Overlapping residual component inspection (multi-v2 only, max 8 detail windows).
+    // Extracts short friction/transient residuals buried under strong sustained harmonics.
+    int residualCount = 0;
+    if (isMultiV2 && !entries.empty()) {
+        std::vector<std::size_t> inspectOrder;
+        inspectOrder.reserve(entries.size());
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].componentKind != ComponentKind::Raw) continue;
+            if (entries[i].sourceFeatures.observedMs < 25.0f) continue;
+            inspectOrder.push_back(i);
+        }
+        auto residualPriority = [&](std::size_t i) -> double {
+            const auto& sf = entries[i].sourceFeatures;
+            const double sus = std::max(static_cast<double>(sf.evidence[1]),
+                                        sf.periodicityValid ? static_cast<double>(sf.periodicity) : 0.0);
+            const double upper = static_cast<double>(sf.bandShare[3] + sf.bandShare[4] + sf.bandShare[5]);
+            const double fricHint = std::max(static_cast<double>(sf.evidence[2]),
+                                             static_cast<double>(sf.evidence[4]));
+            // Prioritize windows where sustained tone & upper-band / friction / transition coexist
+            return 0.50 * sus + 0.30 * std::min(1.0, upper * 3.0) + 0.20 * fricHint;
+        };
+        std::sort(inspectOrder.begin(), inspectOrder.end(), [&](std::size_t a, std::size_t b) {
+            const auto pa = static_cast<std::int64_t>(std::llround(residualPriority(a) * 1e6));
+            const auto pb = static_cast<std::int64_t>(std::llround(residualPriority(b) * 1e6));
+            if (pa != pb) return pa > pb;
+            return entries[a].id < entries[b].id;
+        });
+
+        const std::size_t maxInspect = std::min<std::size_t>(8, inspectOrder.size());
+        std::vector<CandidateEntry> residualEntries;
+        for (std::size_t k = 0; k < maxInspect; ++k) {
+            if (cancel) cancel->throwIfCancelled();
+            const auto& parent = entries[inspectOrder[k]];
+            const auto& probe = base->probes[static_cast<std::size_t>(parent.binIndex)];
+            const auto win = gatherWindow(reader, probe, parent.attack);
+            const int pcmLen = static_cast<int>(win.pcm[0].size());
+            const int validEnd = std::max(0, pcmLen - win.zeroPadTailFrames);
+            const int obsFrames = std::max(1, static_cast<int>(std::llround(
+                                                  parent.sourceFeatures.observedMs * inf.engineHz / 1000.0)));
+            const int obsEnd = std::clamp(win.hit + obsFrames, win.hit, validEnd);
+
+            auto res = extractResidualWindow(win.pcm, inf.engineHz, win.hit, obsEnd);
+            if (!res.valid) continue;
+
+            CandidateWindow resWin = win;
+            resWin.pcm = std::move(res.pcm);
+            std::array<float, 5> resEv = parent.sourceFeatures.evidence;
+            resEv[1] = 0.0f; // sustained harmonic suppressed
+            resEv[2] = std::max(resEv[2], static_cast<float>(std::clamp(res.highRatioAfter, 0.25, 1.0)));
+            const auto resMc = measureWindowPcm(resWin, inf.engineHz, *base, resEv,
+                                                static_cast<std::uint8_t>(1u << 2));
+            if (sourceFeatureDistance(resMc.sourceFeatures, parent.sourceFeatures) <= 0.08) {
+                continue; // must actually differ from original!
+            }
+            const core::Frame obsEndAbs = parent.impactFrame + std::max<core::Frame>(1, obsEnd - win.hit);
+            const std::string rid = makeResidualCandidateId(parent.id, parent.impactFrame, obsEndAbs, kResidualVersion);
+            if (emittedIds.contains(rid)) continue;
+            emittedIds.insert(rid);
+
+            CandidateEntry re;
+            re.id = rid;
+            re.attack = false;
+            re.binIndex = parent.binIndex;
+            re.binStartFrame = parent.binStartFrame;
+            re.impactFrame = parent.impactFrame;
+            re.sourceFrame = parent.sourceFrame;
+            re.score = std::clamp(res.highRatioAfter * 0.6 + std::min(1.0, res.temporalContrast / 4.0) * 0.4,
+                                  0.1, 1.0);
+            re.selectionUtility = re.score * 0.90;
+            re.timbre = std::move(resMc.timbre);
+            re.sourceFeatures = std::move(resMc.sourceFeatures);
+            re.componentKind = ComponentKind::Residual;
+            re.parentCandidateId = parent.id;
+            re.processingVersion = std::string(kResidualVersion);
+            re.isQuietPath = parent.isQuietPath;
+            residualEntries.push_back(std::move(re));
+            ++residualCount;
+        }
+        for (auto& re : residualEntries) entries.push_back(std::move(re));
     }
     const auto tMeasure1 = Clock::now();
 
     // Stage 3: Compute pairwise fine distances & mark near-duplicates (<= 0.08, SOUND-P1 §5.2).
+    // Note: residual components are compared separately so they are never counted as duplicate Bodies.
     int nearDups = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         double bestDist = std::numeric_limits<double>::infinity();
         std::string bestId;
         for (std::size_t j = 0; j < entries.size(); ++j) {
             if (i == j) continue;
+            if (entries[i].componentKind != entries[j].componentKind) continue;
             const double d = sourceFeatureDistance(entries[i].sourceFeatures, entries[j].sourceFeatures);
             if (d < bestDist || (std::abs(d - bestDist) < 1e-9 && entries[j].id < bestId)) {
                 bestDist = d;
@@ -1648,7 +2347,9 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
             entries[i].sourceFeatures.nearestId = bestId;
             entries[i].sourceFeatures.nearestDistance = static_cast<float>(bestDist);
             entries[i].sourceFeatures.nearDuplicate = (bestDist <= 0.08);
-            if (entries[i].sourceFeatures.nearDuplicate) ++nearDups;
+            if (entries[i].componentKind == ComponentKind::Raw && entries[i].sourceFeatures.nearDuplicate) {
+                ++nearDups;
+            }
         }
     }
 
@@ -1661,8 +2362,10 @@ SourceIndex selectFromBaseScan(const io::SourceReader& reader,
     });
 
     idx.detailedCount = static_cast<int>(entries.size());
+    idx.residualCount = residualCount;
     idx.nearDuplicateCount = nearDups;
     idx.candidates = std::move(entries);
+    idx.candidatePoolFingerprint = computeCandidatePoolFingerprint(idx);
     idx.measureMs = elapsedMs(tMeasure0, tMeasure1);
     idx.selectMs = elapsedMs(tSelect0, tMeasure0);
     idx.shortlistMs = idx.selectMs + idx.measureMs;

@@ -55,6 +55,13 @@ public:
                                        rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
                                        rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
                                        const rendering::ImprintSettings& imprint = {});
+    // SOUND-P5.5 A4: shared lazy Transfer surface-variant provider (used by GUI, CLI & session restore).
+    rendering::TransferSurfaceProviderFn makeTransferSurfaceProvider(
+        const io::SourceReader&, const analysis::SourceIndex&, const rendering::MacroSettings&,
+        core::CancelToken* = nullptr,
+        rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
+        rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
+        const rendering::ImprintSettings& imprint = {});
 
 private:
     using Value = std::variant<Component, Shot>;
@@ -76,16 +83,18 @@ private:
     std::string targetKey_;
     Target target_;
 
-    // Separated immutable base scan + per-input bounded feature cache (<= 96) + selection cache
+    // Separated immutable base scan + per-input bounded pure feature cache + selection cache
     std::string baseScanKey_;
     BaseScan baseScan_;
     std::string featureInputKey_;
     std::unordered_map<std::string, analysis::MeasuredCandidate> featureCache_;
     std::string sourceIndexKey_;
     Index sourceIndex_;
+    std::string unprotectedIndexKey_;
+    Index unprotectedIndex_;
 
-    // SOUND-P5 lightweight SOURCE-level caches (independent of slot swaps, TARGET, Fidelity, and m!)
-    std::string imprintSourceKey_;
+    // SOUND-P5 / P5.5 lightweight SOURCE-level caches (fixed unprotected base selection, independent of slot swaps & m!)
+    std::string imprintEnvKey_;
     std::optional<rendering::CommonKitEnvelope> commonEnvCache_;
     std::array<std::optional<rendering::RoleGapGoal>, 4> roleGoalCache_{};
     std::unordered_map<std::string, rendering::ImprintPlan> imprintPlanCache_;
@@ -93,6 +102,7 @@ private:
     Value* find(const std::string&);
     void insert(std::string, Value, size_t);
     BaseScan scanBaseLocked(const io::SourceReader&, core::CancelToken*);
+    Index scanLocked(const io::SourceReader&, const analysis::IndexOptions&, core::CancelToken*);
     Component getComponentLocked(const io::SourceReader&, const analysis::SourceIndex&,
                                  const analysis::CandidateEntry&, core::CancelToken*);
     Shot prepareSingleLocked(const io::SourceReader&, const analysis::SourceIndex&,

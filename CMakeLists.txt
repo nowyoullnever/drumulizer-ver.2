@@ -139,6 +139,11 @@ target_link_libraries(sound_p5_smoke PRIVATE d2_app)
 d2_configure_target(sound_p5_smoke)
 add_test(NAME v2_sound_p5_smoke COMMAND sound_p5_smoke)
 
+add_executable(sound_p5_5_smoke native/tests/sound_p5_5_smoke.cpp)
+target_link_libraries(sound_p5_5_smoke PRIVATE d2_app)
+d2_configure_target(sound_p5_5_smoke)
+add_test(NAME v2_sound_p5_5_smoke COMMAND sound_p5_5_smoke)
+
 # Optional JUCE 8 Standalone Windows GUI Application (Drumulizer.exe)
 set(DRUMULIZER_JUCE_DIR "" CACHE PATH "Path to local JUCE 8 source checkout")
 if(DRUMULIZER_JUCE_DIR AND EXISTS "${DRUMULIZER_JUCE_DIR}/CMakeLists.txt")

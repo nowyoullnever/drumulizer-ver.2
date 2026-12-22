@@ -48,19 +48,27 @@ struct Take {
     std::array<std::optional<rendering::LayerPick>, 4> fallbacks{};
     std::shared_ptr<const rendering::PreparedShot> shot;
     double distance = 0.0;
+    double affinity = 0.0; // P1 role affinity [0..1] for SOUND-P5.5 C1 weighting
 };
 
 struct HitChoice {
     core::Frame anchorFrame = 0;
+    std::int64_t tick = 0;
     rhythm::SlotRole role = rhythm::SlotRole::Kick;
     std::uint32_t roleOrdinal = 0;
     std::string takeId;
+    std::string planId; // SOUND-P5.5 §5: confirmed choice binds planId, not bare takeId
     double velocity = 0.0;
     double toneAmount = 0.0;
 };
 
 struct VariationConfig {
-    std::array<int, kKitSlotCount> maxTakes{4, 6, 8, 8}; // Kick 4, Snare 6, Hat 8, Texture 8
+    std::array<int, kKitSlotCount> maxTakes{4, 6, 8, 8};       // takes-v1 caps
+    std::array<int, kKitSlotCount> maxTakesV2{8, 12, 16, 16};  // SOUND-P5.5 B3/C1 caps
+    std::array<double, kKitSlotCount> bodyShareV50{0.25, 0.35, 0.50, 0.65};
+    std::array<double, kKitSlotCount> bodyShareV100{0.45, 0.60, 0.75, 0.85};
+    std::array<int, kKitSlotCount> recentHistory{4, 4, 8, 8};
+    std::array<double, kKitSlotCount> roleDistScale{1.0, 1.0, 1.15, 1.30}; // Hat x1.15, Texture x1.30
     int maxPlanMultiplier = 3;
     double maxAffinityDrop = 0.15;
     double bodyDistBase = 0.12;
@@ -82,6 +90,7 @@ struct KitSlot {
     std::string candidateId;
     bool locked = false;
     bool bodyLocked = false;
+    bool attackLocked = false; // SOUND-P5.5 C2: Lock Attack + Body
     bool filled = false;
     std::uint64_t surfaceRevision = 0;
     std::uint64_t slotRevision = 0; // local per-slot revision (SOUND-P4 §3)
@@ -118,25 +127,28 @@ ActiveKit buildActiveKit(
     const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans = {},
     rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
     bool preserveExisting = false,
-    const rendering::ImprintSettings& imprint = {});
+    const rendering::ImprintSettings& imprint = {},
+    const std::array<bool, kKitSlotCount>& attackLocks = {},
+    bool applyMaterialXyBias = false);
 
-// Plan and lazily prepare ONLY the unique takes actually selected by `pattern` for the current `variety` (SOUND-P4 §2 & §5).
+// Plan and lazily prepare ONLY the unique takes actually selected by `pattern`/`resolvedSequence` for `variety`.
 // Variety == 0 performs 0 extra shot preparations.
 void prepareLoopTakes(
     const io::SourceReader& reader, const analysis::SourceIndex& idx, ActiveKit& kit,
     const rhythm::RhythmPattern& pattern, int bpmMilli, int bars,
     const rendering::MacroSettings& macros, std::uint64_t kitSeed, double variety,
-    rendering::VariationVersion variation = rendering::VariationVersion::TakesV1,
+    rendering::VariationVersion variation = rendering::VariationVersion::TakesV2,
     rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
     rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
     PreparationService* service = nullptr, core::CancelToken* cancel = nullptr,
     const std::vector<HitChoice>* preserveChoices = nullptr,
     bool keepExistingTakePlans = false,
     const VariationConfig& cfg = {},
-    const rendering::ImprintSettings& imprint = {});
+    const rendering::ImprintSettings& imprint = {},
+    const rhythm::ResolvedSequence* resolvedSequence = nullptr);
 
 // Replace a single unlocked slot with another valid candidate (RND-04).
-// If bodyLocked (and not full-locked), delegates to replaceSlotSurface (SOUND-P2 §4).
+// If bodyLocked or attackLocked (and not full-locked), delegates to replaceSlotSurface.
 bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::SourceIndex &idx,
                           const rendering::MacroSettings &macros, std::uint64_t kitSeed,
                           std::uint64_t kitRevision, rhythm::SlotRole role, ActiveKit &kit,
@@ -144,9 +156,10 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
                           PreparationService *service = nullptr, core::CancelToken *cancel = nullptr,
                           rendering::AssemblyVersion assembly = rendering::AssemblyVersion::LayersV1,
                           rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
-                          const rendering::ImprintSettings& imprint = {});
+                          const rendering::ImprintSettings& imprint = {},
+                          bool applyMaterialXyBias = false);
 
-// Replace ONLY the auxiliary surface layers (Attack/Texture/Tail) while preserving Body ID (SOUND-P2 §4).
+// Replace ONLY the unlocked auxiliary surface layers while preserving Body (and Attack if attackLocked).
 // Returns false with NoAlternative without mutating slot or surfaceRevision if no valid alternative exists.
 bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIndex &idx,
                         const rendering::MacroSettings &macros, std::uint64_t kitSeed,
@@ -154,7 +167,8 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
                         std::string &outReason, PreparationService *service = nullptr,
                         core::CancelToken *cancel = nullptr,
                         rendering::ShapeVersion shape = rendering::ShapeVersion::ShapeV1,
-                        const rendering::ImprintSettings& imprint = {});
+                        const rendering::ImprintSettings& imprint = {},
+                        bool applyMaterialXyBias = false);
 
 struct LoopRenderTimings {
     double loadMs = 0.0;
@@ -171,8 +185,10 @@ struct LoopRenderResult {
     std::string reason;
     drum::Channels loopPcm;
     std::array<drum::Channels, kKitSlotCount> stems; // equal length N, uniform gain (EXP-03)
+    bool stemsRendered = true; // false in long-loop preview; export renders stems on demand with commonGain!
     ActiveKit kit;
     rhythm::RhythmPattern pattern;
+    rhythm::ResolvedSequence sequence; // SOUND-P5.5 D3: canonical resolved sequence
     std::string catalogVersion;
     int sampleRate = 48000;
     int channels = 2;
@@ -184,7 +200,7 @@ struct LoopRenderResult {
     core::Frame outputFrames = 0;
     double peak = 0.0;
     double commonGain = 1.0;
-    std::string variationVersion{rendering::kVariationTakes};
+    std::string variationVersion{rendering::kVariationTakesV2};
     double variety = 0.5;
     std::string imprintVersion{rendering::kImprintOff};
     double imprint = 0.0;
@@ -192,16 +208,21 @@ struct LoopRenderResult {
     LoopRenderTimings timings;
 };
 
-// Sample-accurate circular DRUMULIZE loop renderer (NOR-01..07, TIM-01..03, EXP-03, SOUND-P4).
+// Render a single stem buffer on-demand using exact confirmed hitChoices & commonGain (P5.5 D4).
+drum::Channels renderSingleStemFromLoop(const LoopRenderResult& loop, int slotIndex);
+
+// Sample-accurate circular DRUMULIZE loop renderer (NOR-01..07, TIM-01..03, EXP-03, SOUND-P4/P5.5).
 // Reuses the exact PreparedShot PCMs inside `kit` (primary and lazily prepared takes).
 LoopRenderResult renderDrumulizeLoop(
     const ActiveKit& kit, const rhythm::RhythmPattern& pattern, const std::string& catalogVersion,
     int bpmMilli, int bars, std::uint64_t seed, std::uint64_t rhythmRevision,
     std::uint64_t kitRevision, const rendering::MacroSettings& macros,
     core::CancelToken* cancel = nullptr, double variety = 0.0,
-    rendering::VariationVersion variation = rendering::VariationVersion::TakesV1,
+    rendering::VariationVersion variation = rendering::VariationVersion::TakesV2,
     const std::vector<HitChoice>* preserveChoices = nullptr,
-    const VariationConfig& cfg = {});
+    const VariationConfig& cfg = {},
+    const rhythm::ResolvedSequence* resolvedSequence = nullptr,
+    bool renderStems = true);
 
 struct SessionFileState {
     int schemaVersion = 2;
@@ -233,23 +254,27 @@ struct SessionFileState {
     double sensitivity = 50.0;
     std::string lastExportDir;
     std::string exportFormat = "float32";
-    std::string sourceSelectionVersion{analysis::kSelectionMulti};
+    std::string sourceSelectionVersion{analysis::kSelectionMultiV2};
     // SOUND-P2 session persistence (missing on load -> single-v0; unknown -> InputInvalid).
     std::string assemblyVersion{rendering::kAssemblyLayers};
     std::array<bool, kKitSlotCount> bodyLocks{};
+    std::array<bool, kKitSlotCount> attackLocks{}; // SOUND-P5.5 C2: Lock Attack + Body
     std::array<std::uint64_t, kKitSlotCount> surfaceRevisions{};
     std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> slotPlans{};
     // SOUND-P3 session persistence (missing on load -> off-v0; unknown -> InputInvalid).
     std::string shapeVersion{rendering::kShapeV1};
-    // SOUND-P4 session persistence (missing on load -> off-v0 & 0.0; unknown -> InputInvalid).
-    std::string variationVersion{rendering::kVariationTakes};
+    // SOUND-P4 / P5.5 session persistence (missing on load -> off-v0 & 0.0; unknown -> InputInvalid).
+    std::string variationVersion{rendering::kVariationTakesV2};
     double variety = 0.5;
     std::array<std::uint64_t, kKitSlotCount> slotRevisions{};
     std::array<std::vector<Take>, kKitSlotCount> slotTakes{};
     std::vector<HitChoice> hitChoices;
-    // SOUND-P5 session persistence (missing on load -> off-v0 & 0.0; unknown -> InputInvalid).
-    std::string imprintVersion{rendering::kImprintV1};
+    // SOUND-P5 / P5.5 session persistence (missing on load -> off-v0 & 0.0; unknown -> InputInvalid).
+    std::string imprintVersion{rendering::kImprintV2};
     double imprint = 0.35;
+    // SOUND-P5.5 D: sequence version & resolved sequence (missing on load -> legacy-v0; unknown -> InputInvalid).
+    std::string sequenceVersion{rhythm::kSequencePhrase};
+    std::optional<rhythm::ResolvedSequence> resolvedSequence;
 };
 
 // Save/load reproducible session JSON (SES-05, CLI-05). 64-bit seeds saved as decimal strings.

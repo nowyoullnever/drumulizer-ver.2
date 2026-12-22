@@ -16,20 +16,38 @@ namespace d2::analysis {
 
 inline constexpr std::string_view kSelectionLegacy = "legacy-v0";
 inline constexpr std::string_view kSelectionMulti = "multi-v1";
-inline constexpr std::string_view kBaseScanVersion = "scan-multi-v1";
-inline constexpr std::string_view kFeatureVersion = "src-feat-v1";
+inline constexpr std::string_view kSelectionMultiV2 = "multi-v2";
+inline constexpr std::string_view kBaseScanVersion = "scan-multi-v2";
+inline constexpr std::string_view kFeatureVersion = "src-feat-v2";
+inline constexpr std::string_view kResidualVersion = "res-v1";
 
-enum class SelectionVersion { LegacyV0, MultiV1 };
+enum class SelectionVersion { LegacyV0, MultiV1, MultiV2 };
 
 inline std::string_view selectionVersionString(SelectionVersion v) noexcept {
-    return (v == SelectionVersion::LegacyV0) ? kSelectionLegacy : kSelectionMulti;
+    if (v == SelectionVersion::LegacyV0) return kSelectionLegacy;
+    if (v == SelectionVersion::MultiV2) return kSelectionMultiV2;
+    return kSelectionMulti;
 }
 
 inline SelectionVersion parseSelectionVersion(std::string_view s) {
     if (s.empty() || s == kSelectionLegacy) return SelectionVersion::LegacyV0;
     if (s == kSelectionMulti) return SelectionVersion::MultiV1;
+    if (s == kSelectionMultiV2) return SelectionVersion::MultiV2;
     throw core::EngineError(core::ErrorCode::InputInvalid,
                             "Unsupported sourceSelectionVersion: " + std::string(s));
+}
+
+enum class ComponentKind : std::uint8_t { Raw = 0, Residual = 1 };
+
+inline std::string_view componentKindString(ComponentKind k) noexcept {
+    return (k == ComponentKind::Residual) ? "residual" : "raw";
+}
+
+inline ComponentKind parseComponentKind(std::string_view s) {
+    if (s.empty() || s == "raw") return ComponentKind::Raw;
+    if (s == "residual") return ComponentKind::Residual;
+    throw core::EngineError(core::ErrorCode::InputInvalid,
+                            "Unsupported componentKind: " + std::string(s));
 }
 
 struct TimbreFeatures {
@@ -46,8 +64,10 @@ struct CoarseBin {
     float brightRatio = 0.0f;          // share[3] + share[4] + share[5]
     float spectralFlux = 0.0f;         // positive L1 flux on normalized bandShare
     float bandVariation = 0.0f;        // short local band variation
+    float localNoiseFloorRms = 0.0f;   // ~1s surrounding 20th-percentile valid RMS floor (P5.5 B2)
     std::uint8_t validSignal = 0;
-    std::uint8_t pad_[3]{};
+    std::uint8_t quietSignal = 0;      // >= +6 dB above local floor & RMS > 1e-5, not edge click
+    std::uint8_t pad_[2]{};
 };
 static_assert(sizeof(CoarseBin) <= 128, "CoarseBin must stay <= 128 bytes");
 
@@ -132,6 +152,11 @@ struct CandidateEntry {
     double selectionUtility = 0.0;
     TimbreFeatures timbre;
     SourceFeatures sourceFeatures;
+    // SOUND-P5.5 B2: Residual component & quiet-path provenance
+    ComponentKind componentKind = ComponentKind::Raw;
+    std::string parentCandidateId;
+    std::string processingVersion;
+    bool isQuietPath = false;
 };
 
 struct SelectionDiagnostics {
@@ -167,9 +192,14 @@ struct SourceIndex {
     int effectiveRegions = 12;
     int coarseBudget = 96;
     int detailBudget = 24;
+    double sensitivity = 50.0;
+    bool hasProtectedIds = false;
+    std::string candidatePoolFingerprint; // A1: fingerprint of sorted candidates + intervals + features + scores
     std::array<int, 5> pathPassCounts{};
     int coarseCount = 0;
     int detailedCount = 0;
+    int residualCount = 0;
+    int quietCoarseCount = 0;
     int nearDuplicateCount = 0;
     std::size_t extraMemoryBytes = 0;
     SelectionDiagnostics diagnostics;
@@ -199,6 +229,34 @@ using FeatureProviderFn = std::function<MeasuredCandidate(const drum::Probe& pro
 std::string makeCandidateId(const std::string& fingerprint, core::Frame firstSourceFrame,
                             core::Frame endSourceFrame, core::Frame binStartFrame, bool attack,
                             std::string_view analysisVersion = core::kAnalysisVersion);
+
+// Deterministic residual candidate ID (SOUND-P5.5 B2: parent ID + range + componentKind + version).
+std::string makeResidualCandidateId(const std::string& parentCandidateId, core::Frame firstFrame,
+                                    core::Frame endFrame,
+                                    std::string_view processingVersion = kResidualVersion);
+
+// Recompute sensitivity-dependent coarse evidence & role affinities on pure measured SourceFeatures (P5.5 A1).
+void finalizeSourceFeatures(SourceFeatures& sf, const std::array<float, 5>& coarseEvidence,
+                            std::uint8_t evidenceMask) noexcept;
+
+// Residual component extraction from an overlapping sustain + short friction window (P5.5 B2).
+struct ResidualExtractionResult {
+    bool valid = false;
+    drum::Channels pcm;
+    double highRatioBefore = 0.0;
+    double highRatioAfter = 0.0;
+    double energyRatio = 0.0;
+    double changeRatio = 0.0;
+    double temporalContrast = 0.0;
+    std::string rejectReason;
+};
+
+ResidualExtractionResult extractResidualWindow(const drum::Channels& pcm, int fs, int hit,
+                                               int obsEnd,
+                                               const std::vector<drum::Parts>* stnParts = nullptr);
+
+// Compute deterministic fingerprint of a SourceIndex candidate pool (P5.5 A1).
+std::string computeCandidatePoolFingerprint(const SourceIndex& idx);
 
 // Single-pass sequential base scan producing drum::Probe + 10ms CoarseBin summaries (P1.1).
 BaseSourceScan scanBaseSource(const io::SourceReader& reader, core::CancelToken* cancel = nullptr,

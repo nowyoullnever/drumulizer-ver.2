@@ -109,6 +109,7 @@ private:
         bool kitLocked = false;
         std::array<bool, app::kKitSlotCount> slotLocks{};
         std::array<bool, app::kKitSlotCount> bodyLocks{};
+        std::array<bool, app::kKitSlotCount> attackLocks{};
         std::array<std::string, app::kKitSlotCount> candidateIds{};
         app::ActiveKit kitSnapshot; // preserves actual PreparedShot PCM parity!
         std::string sourceFingerprint;
@@ -121,8 +122,10 @@ private:
         double fidelity = 0.70;
         double sensitivity = 50.0;
         double variety = 0.5;
-        rendering::VariationVersion variationVersion = rendering::VariationVersion::TakesV1;
-        rendering::ImprintSettings imprint{rendering::ImprintVersion::ImprintV1, 0.35};
+        rendering::VariationVersion variationVersion = rendering::VariationVersion::TakesV2;
+        rendering::ImprintSettings imprint{rendering::ImprintVersion::ImprintV2, 0.35};
+        rhythm::SequenceVersion sequenceVersion = rhythm::SequenceVersion::PhraseV1;
+        std::optional<rhythm::ResolvedSequence> resolvedSequence;
         std::vector<app::HitChoice> hitChoices;
         std::uint64_t resultId = 0;
     };
@@ -435,15 +438,18 @@ private:
     bool kitLocked_ = false;
     std::array<bool, app::kKitSlotCount> slotLocks_{};
     std::array<bool, app::kKitSlotCount> bodyLocks_{};
+    std::array<bool, app::kKitSlotCount> attackLocks_{};
     rendering::MacroSettings macros_;
     double fidelity_ = 0.70;
     double sensitivity_ = 50.0;
     double variety_ = 0.5;
-    analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV1;
+    analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV2;
     rendering::AssemblyVersion assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
     rendering::ShapeVersion shapeVersion_ = rendering::ShapeVersion::ShapeV1;
-    rendering::VariationVersion variationVersion_ = rendering::VariationVersion::TakesV1;
-    rendering::ImprintSettings imprint_{rendering::ImprintVersion::ImprintV1, 0.35};
+    rendering::VariationVersion variationVersion_ = rendering::VariationVersion::TakesV2;
+    rendering::ImprintSettings imprint_{rendering::ImprintVersion::ImprintV2, 0.35};
+    rhythm::SequenceVersion sequenceVersion_ = rhythm::SequenceVersion::PhraseV1;
+    std::optional<rhythm::ResolvedSequence> lastResolvedSequence_;
     std::vector<app::HitChoice> lastHitChoices_;
     io::WavFormat exportFormat_ = io::WavFormat::Float32;
     bool detailsOpen_ = false;

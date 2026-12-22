@@ -4,10 +4,31 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace d2::rhythm {
+
+inline constexpr std::string_view kSequenceLegacy = "legacy-v0";
+inline constexpr std::string_view kSequencePhrase = "phrase-v1";
+inline constexpr std::int64_t kTicksPerQuarter = 480;
+inline constexpr std::int64_t kTicksPerBar = 4 * kTicksPerQuarter;      // 1920
+inline constexpr std::int64_t kTicksPerSection = 4 * kTicksPerBar;      // 7680
+
+enum class SequenceVersion { LegacyV0, PhraseV1 };
+
+inline std::string_view sequenceVersionString(SequenceVersion v) noexcept {
+    return (v == SequenceVersion::LegacyV0) ? kSequenceLegacy : kSequencePhrase;
+}
+
+inline SequenceVersion parseSequenceVersion(std::string_view s) {
+    if (s.empty() || s == kSequenceLegacy) return SequenceVersion::LegacyV0;
+    if (s == kSequencePhrase) return SequenceVersion::PhraseV1;
+    throw core::EngineError(core::ErrorCode::InputInvalid,
+                            "Unsupported sequenceVersion: " + std::string(s));
+}
 
 enum class SlotRole { Kick = 0, Snare = 1, Hat = 2, Texture = 3 };
 
@@ -61,9 +82,53 @@ struct RhythmPattern {
     std::string sourcePage;
     std::string conversionNote;
     bool distributionApproved = false;
+    bool isBuiltIn = true; // false for user-added patterns (P5.5 D1)
     std::vector<RhythmEvent> events;
     std::string timingHash; // SHA-256 of canonical timing events (independent of name/id)
 };
+
+// SOUND-P5.5 D3: Single shared resolved sequence consumed by UI, CLI, take prep, render & MIDI export.
+struct SequenceEvent {
+    std::int64_t tick = 0;  // absolute tick from loop start [0, endTick)
+    SlotRole role = SlotRole::Kick;
+    double velocity = 0.85;
+    std::uint32_t ordinal = 0; // per-role ordinal after sorting
+};
+
+struct SequenceSectionInfo {
+    std::string label; // "A", "B", "C", "A'"
+    int startBar = 0;
+    int bars = 4;
+    std::string structureHash;
+    double distanceFromA = 0.0;
+    std::string donorPatternId;
+    std::string note;
+};
+
+struct ResolvedSequence {
+    int bars = 2;
+    std::int64_t endTick = 2 * kTicksPerBar;
+    std::string sequenceVersion{kSequencePhrase};
+    std::string basePatternId;
+    std::string catalogFingerprint;
+    std::vector<SequenceEvent> events;
+    std::vector<SequenceSectionInfo> sections;
+    std::string structureHash; // role + tick ONLY (ignores velocity)
+    std::string contentHash;   // includes velocity & sequenceVersion
+};
+
+core::Frame anchorForTick(std::int64_t tick, core::Frame frames, std::int64_t endTick);
+
+// Jaccard structural distance 1 - |X∩Y|/|X∪Y| over (relTick, role) ONLY (velocity ignored).
+double sectionStructureDistance(std::span<const SequenceEvent> a, std::int64_t aStartTick,
+                                std::span<const SequenceEvent> b, std::int64_t bStartTick);
+
+// Structure hash over (tick, role, bars, endTick) ONLY (velocity-independent).
+std::string computeSequenceStructureHash(std::span<const SequenceEvent> events, int bars,
+                                         std::int64_t endTick);
+
+// Full content hash over version, basePatternId, bars, endTick, and (tick, role, velocity).
+std::string computeSequenceContentHash(const ResolvedSequence& seq);
 
 // Expand a pattern's phrasing cleanly across requested bar count into exact frame anchors.
 struct PlacedBeatEvent {
@@ -94,6 +159,7 @@ public:
     void addUserPatternFromFile(const std::filesystem::path& path);
 
     const std::string& version() const noexcept { return catalogVersion_; }
+    const std::string& fingerprint() const noexcept { return catalogFingerprint_; }
     const std::vector<RhythmPattern>& patterns() const noexcept { return patterns_; }
 
     std::vector<const RhythmPattern*> candidatesForBars(int bars) const;
@@ -105,11 +171,21 @@ public:
                                              const std::string& excludeTimingHash = {}) const;
 
 private:
+    void recomputeFingerprint();
     std::string catalogVersion_;
+    std::string catalogFingerprint_;
     std::vector<RhythmPattern> patterns_;
 };
 
-// Export verified timing events to a Standard MIDI File (SMF Format 0, PPQN=480) (EXP-04).
+// SOUND-P5.5 D1-D3: Single deterministic sequence resolver for 1/2/4/8/16 bars.
+ResolvedSequence resolveSequence(const RhythmCatalog& catalog, const RhythmPattern& basePattern,
+                                 int bars, std::uint64_t rhythmSeed, std::uint64_t rhythmRevision,
+                                 SequenceVersion version = SequenceVersion::PhraseV1,
+                                 const std::string& excludeStructureHash = {});
+
+// Export verified timing events to a Standard MIDI File (SMF Format 0, PPQN=480) (EXP-04, P5.5 D4).
+void exportMidiFile(const std::filesystem::path& path, const ResolvedSequence& sequence,
+                    int bpmMilli);
 void exportMidiFile(const std::filesystem::path& path, const RhythmPattern& pattern, int bpmMilli,
                     int bars);
 

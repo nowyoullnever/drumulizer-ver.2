@@ -35,19 +35,23 @@ struct MacroSettings {
 // Strict fidelity validator (FIX-03): accepts strictly finite [0.0, 1.0]. Never guesses 70 -> 0.70.
 double validateFidelity(double x);
 
-// ---------------- SOUND-P4: Multisample Variation & Velocity Tone ----------------
+// ---------------- SOUND-P4 / P5.5: Multisample Variation & Velocity Tone ----------------
 inline constexpr std::string_view kVariationOff = "off-v0";
 inline constexpr std::string_view kVariationTakes = "takes-v1";
+inline constexpr std::string_view kVariationTakesV2 = "takes-v2";
 
-enum class VariationVersion { OffV0, TakesV1 };
+enum class VariationVersion { OffV0, TakesV1, TakesV2 };
 
 inline std::string_view variationVersionString(VariationVersion v) noexcept {
-    return (v == VariationVersion::OffV0) ? kVariationOff : kVariationTakes;
+    if (v == VariationVersion::OffV0) return kVariationOff;
+    if (v == VariationVersion::TakesV2) return kVariationTakesV2;
+    return kVariationTakes;
 }
 
 inline VariationVersion parseVariationVersion(std::string_view s) {
     if (s == kVariationOff) return VariationVersion::OffV0;
     if (s == kVariationTakes) return VariationVersion::TakesV1;
+    if (s == kVariationTakesV2) return VariationVersion::TakesV2;
     throw core::EngineError(core::ErrorCode::InputInvalid,
                             "Unsupported variationVersion: " + std::string(s));
 }
@@ -120,6 +124,8 @@ struct LayerPick {
     double gainDb = 0.0;
     int fadeIn = 0;              // frames
     int fadeOut = 0;             // frames
+    analysis::ComponentKind componentKind = analysis::ComponentKind::Raw;
+    std::string processingVersion;
 
     bool operator==(const LayerPick&) const = default;
 };
@@ -132,6 +138,7 @@ struct ShotPlan {
     std::array<std::optional<LayerPick>, 4> layers{};
     std::uint64_t surfaceRevision = 0;
     bool bodyLocked = false;
+    bool attackLocked = false; // SOUND-P5.5 C2: Lock Attack + Body
 
     bool hasAuxiliaryLayers() const noexcept {
         return layers[1].has_value() || layers[2].has_value() || layers[3].has_value();
@@ -160,25 +167,34 @@ struct ShotPlanCandidates {
     std::array<std::optional<LayerPick>, 4> fallbacks{};
 };
 
+// Material XY selection bias helper (SOUND-P5.5 C2): returns bonus in [0, 0.10], 0 at center.
+double materialXySelectionBonus(const analysis::CandidateEntry& c, double materialX,
+                                double materialY) noexcept;
+
 ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::CandidateEntry& body,
                             int roleIndex, std::uint64_t kitSeed = 42, std::uint64_t surfaceRevision = 0,
                             bool replaceSurface = false, const ShotPlan* previousPlan = nullptr,
-                            const AssemblyConfig& cfg = {});
+                            const AssemblyConfig& cfg = {},
+                            const MacroSettings* selectionXyBias = nullptr);
 
-// ---------------- SOUND-P5: Source-Only Spectral Imprint & Selective Gap Fill ----------------
+// ---------------- SOUND-P5 / P5.5: Source-Only Spectral Imprint & Selective Gap Fill ----------------
 inline constexpr std::string_view kImprintOff = "off-v0";
 inline constexpr std::string_view kImprintV1 = "imprint-v1";
+inline constexpr std::string_view kImprintV2 = "imprint-v2";
 inline constexpr std::string_view kCommonEnvV1 = "common-v1";
 
-enum class ImprintVersion { OffV0, ImprintV1 };
+enum class ImprintVersion { OffV0, ImprintV1, ImprintV2 };
 
 inline std::string_view imprintVersionString(ImprintVersion v) noexcept {
-    return (v == ImprintVersion::OffV0) ? kImprintOff : kImprintV1;
+    if (v == ImprintVersion::OffV0) return kImprintOff;
+    if (v == ImprintVersion::ImprintV2) return kImprintV2;
+    return kImprintV1;
 }
 
 inline ImprintVersion parseImprintVersion(std::string_view s) {
     if (s == kImprintOff) return ImprintVersion::OffV0;
     if (s == kImprintV1) return ImprintVersion::ImprintV1;
+    if (s == kImprintV2) return ImprintVersion::ImprintV2;
     throw core::EngineError(core::ErrorCode::InputInvalid,
                             "Unsupported imprintVersion: " + std::string(s));
 }
@@ -196,7 +212,7 @@ struct ImprintSettings {
     double amount = 0.0; // finite [0, 1]
 
     bool active() const noexcept {
-        return version == ImprintVersion::ImprintV1 && std::isfinite(amount) && amount > 1e-9;
+        return version != ImprintVersion::OffV0 && std::isfinite(amount) && amount > 1e-9;
     }
     bool operator==(const ImprintSettings&) const = default;
 };
@@ -218,14 +234,18 @@ struct ImprintReport {
     std::string imprintFingerprint;
     std::optional<ImprintRange> envelopeDonor;
     std::optional<ImprintRange> fillDonor;
+    std::optional<ImprintRange> lowDonor; // SOUND-P5.5 A2: independent Kick low donor
     std::vector<std::string> commonCandidateIds;
     std::vector<int> filledErbBands;
     double deficitBefore = 0.0;
     double deficitAfter = 0.0;
+    double lowBefore = 0.0;
+    double lowAfter = 0.0;
     bool envelopeApplied = false;
     bool fillApplied = false;
     bool lowFillApplied = false;
     std::string omittedReason;
+    std::string lowOmittedReason;
 
     bool operator==(const ImprintReport&) const = default;
 };
@@ -357,6 +377,7 @@ struct ResynthEventReport {
     MatchDistance distance;
     double minDb = 0, maxDb = 0;
     std::string bestCandidateId;
+    std::string bestPlanId;
     double bestMatchError = 0.0;
     ImprintReport imprintReport;
 };
@@ -370,11 +391,16 @@ struct ResynthResult {
     double peak = 0.0;
 };
 
+// Optional lazy surface-variant provider for repeated Transfer Bodies (SOUND-P5.5 A4).
+using TransferSurfaceProviderFn =
+    std::function<std::vector<SourceMaterial>(const SourceMaterial& bestMat, int maxVariants)>;
+
 // Strictly consumes TargetAnalysis (NO TARGET PCM/path) + SOURCE materials only.
 ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                             std::span<const SourceMaterial> sourcePool, int fs, double fidelity,
                             const MacroSettings& settings, core::CancelToken* cancel = nullptr,
-                            double variety = 0.0, std::uint64_t variationSeed = 42);
+                            double variety = 0.0, std::uint64_t variationSeed = 42,
+                            const TransferSurfaceProviderFn& surfaceProvider = {});
 
 // ---------------- KIT Export (EX-01, EX-04, EX-05) ----------------
 struct KitExportItem {

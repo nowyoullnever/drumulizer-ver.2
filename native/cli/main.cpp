@@ -148,29 +148,30 @@ void writeTextFile(const fs::path& path, const std::string& text) {
 void printUsage() {
     std::cout << "Drumulizer v2 CLI (drumulizer-lab)\n"
               << "Commands:\n"
-              << "  loop           --source <wav> --out <dir> [--bpm 60..240] [--bars 1|2|4|8]\n"
+              << "  loop           --source <wav> --out <dir> [--bpm 60..240] [--bars 1|2|4|8|16]\n"
               << "                 [--seed U64] [--rhythm ID] [--rhythm-bank <json>]\n"
-              << "                 [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
-              << "                 [--variety 0..1] [--variation off-v0|takes-v1]\n"
-              << "                 [--imprint 0..1] [--imprint-version off-v0|imprint-v1]\n"
+              << "                 [--format float32|pcm24] [--selection legacy-v0|multi-v1|multi-v2]\n"
+              << "                 [--variety 0..1] [--variation off-v0|takes-v1|takes-v2]\n"
+              << "                 [--sequence legacy-v0|phrase-v1]\n"
+              << "                 [--imprint 0..1] [--imprint-version off-v0|imprint-v1|imprint-v2]\n"
               << "                 [--with-kit] [--with-stems] [--with-midi]\n"
               << "  render-session --session <session.json> --out <dir> [--rhythm-bank <json>]\n"
               << "  flux-compare   --source <wav> --out <flux.json>\n"
               << "  inspect        --source <wav> --out <index.json> [--first N] [--end M]\n"
-              << "                 [--sensitivity S] [--regions R] [--selection legacy-v0|multi-v1] [--diagnostics]\n"
+              << "                 [--sensitivity S] [--regions R] [--selection legacy-v0|multi-v1|multi-v2] [--diagnostics]\n"
               << "  compare        --source <wav> --candidate-id <ID> --out <dir> [--first N] [--end M]\n"
-              << "                 [--sensitivity S] [--selection legacy-v0|multi-v1] [--identity I] [--punch P] [--decay D]\n"
-              << "  bench          --source <wav> --repeat <N> --out <metrics.json> [--selection legacy-v0|multi-v1]\n"
-              << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24] [--selection legacy-v0|multi-v1]\n"
-              << "                 [--imprint 0..1] [--imprint-version off-v0|imprint-v1]\n"
+              << "                 [--sensitivity S] [--selection legacy-v0|multi-v1|multi-v2] [--identity I] [--punch P] [--decay D]\n"
+              << "  bench          --source <wav> --repeat <N> --out <metrics.json> [--selection legacy-v0|multi-v1|multi-v2]\n"
+              << "  export-kit     --source <wav> --out <dir> [--format float32|pcm24] [--selection legacy-v0|multi-v1|multi-v2]\n"
+              << "                 [--imprint 0..1] [--imprint-version off-v0|imprint-v1|imprint-v2]\n"
               << "  resynth        --source <wav> [--source <wav> ...] --target <wav> --out <dir>\n"
-              << "                 [--fidelity 0..1] [--variety 0..1] [--imprint 0..1] [--seed U64] [--selection legacy-v0|multi-v1]\n"
+              << "                 [--fidelity 0..1] [--variety 0..1] [--imprint 0..1] [--seed U64] [--selection legacy-v0|multi-v1|multi-v2]\n"
               << "                 [--identity I] [--punch P] [--decay D] [--character C] [--dirt R] [--mat-x X] [--mat-y Y]\n";
 }
 
 d2::analysis::SelectionVersion parseSelectionOpt(const std::vector<std::string>& args) {
     const auto s = getOpt(args, "--selection");
-    if (s.empty()) return d2::analysis::SelectionVersion::MultiV1;
+    if (s.empty()) return d2::analysis::SelectionVersion::MultiV2;
     return d2::analysis::parseSelectionVersion(s);
 }
 
@@ -188,8 +189,14 @@ d2::rendering::ShapeVersion parseShapeOpt(const std::vector<std::string>& args) 
 
 d2::rendering::VariationVersion parseVariationOpt(const std::vector<std::string>& args) {
     const auto s = getOpt(args, "--variation");
-    if (s.empty()) return d2::rendering::VariationVersion::TakesV1;
+    if (s.empty()) return d2::rendering::VariationVersion::TakesV2;
     return d2::rendering::parseVariationVersion(s);
+}
+
+d2::rhythm::SequenceVersion parseSequenceOpt(const std::vector<std::string>& args) {
+    const auto s = getOpt(args, "--sequence");
+    if (s.empty()) return d2::rhythm::SequenceVersion::PhraseV1;
+    return d2::rhythm::parseSequenceVersion(s);
 }
 
 double parseVarietyOpt(const std::vector<std::string>& args, double defaultVal = 0.5) {
@@ -202,11 +209,11 @@ d2::rendering::ImprintSettings parseImprintOpt(const std::vector<std::string>& a
                                                double defaultAmount = 0.35) {
     d2::rendering::ImprintSettings imp;
     const auto vs = getOpt(args, "--imprint-version");
-    imp.version = vs.empty() ? d2::rendering::ImprintVersion::ImprintV1
+    imp.version = vs.empty() ? d2::rendering::ImprintVersion::ImprintV2
                              : d2::rendering::parseImprintVersion(vs);
     const auto as = getOpt(args, "--imprint");
     imp.amount = as.empty()
-                     ? ((imp.version == d2::rendering::ImprintVersion::ImprintV1) ? defaultAmount : 0.0)
+                     ? ((imp.version != d2::rendering::ImprintVersion::OffV0) ? defaultAmount : 0.0)
                      : d2::rendering::validateImprint(parseStrictDouble(as, "--imprint"));
     if (imp.version == d2::rendering::ImprintVersion::OffV0) imp.amount = 0.0;
     return imp;
@@ -253,6 +260,7 @@ int cmdLoop(const std::vector<std::string>& args) {
     const auto asmVer = parseAssemblyOpt(args);
     const auto shpVer = parseShapeOpt(args);
     const auto varVer = parseVariationOpt(args);
+    const auto seqVer = parseSequenceOpt(args);
     const double variety = (varVer == d2::rendering::VariationVersion::OffV0)
                                ? 0.0
                                : parseVarietyOpt(args, 0.5);
@@ -282,15 +290,19 @@ int cmdLoop(const std::vector<std::string>& args) {
     } else {
         patPtr = &catalog.selectDeterministic(seed, 1, bars);
     }
+    const auto resolvedSeq = d2::rhythm::resolveSequence(catalog, *patPtr, bars, seed, 1, seqVer);
 
     const auto t2 = Clock::now();
     auto kit = d2::app::buildActiveKit(reader, idx, macros, seed, 0, nullptr, false, {}, {},
                                        nullptr, &prep, asmVer, {}, {}, shpVer, false, imprint);
     d2::app::prepareLoopTakes(reader, idx, kit, *patPtr, bpmMilli, bars, macros, seed, variety,
-                              varVer, asmVer, shpVer, &prep, nullptr, nullptr, false, {}, imprint);
+                              varVer, asmVer, shpVer, &prep, nullptr, nullptr, false, {}, imprint,
+                              &resolvedSeq);
     const auto t3 = Clock::now();
+    const bool wantStems = hasFlag(args, "--with-stems");
     auto loop = d2::app::renderDrumulizeLoop(kit, *patPtr, catalog.version(), bpmMilli, bars, seed,
-                                             1, 0, macros, nullptr, variety, varVer);
+                                             1, 0, macros, nullptr, variety, varVer, nullptr, {},
+                                             &resolvedSeq, wantStems);
     loop.timings.loadMs = elapsedMs(t0, t1);
     loop.timings.scanMs = idx.scanMs;
     loop.timings.shortlistMs = idx.shortlistMs;
@@ -335,6 +347,7 @@ int cmdLoop(const std::vector<std::string>& args) {
         const auto& sl = loop.kit.slots[static_cast<std::size_t>(i)];
         ses.kitCandidateIds[static_cast<std::size_t>(i)] = sl.candidateId;
         ses.bodyLocks[static_cast<std::size_t>(i)] = sl.bodyLocked;
+        ses.attackLocks[static_cast<std::size_t>(i)] = sl.attackLocked;
         ses.surfaceRevisions[static_cast<std::size_t>(i)] = sl.surfaceRevision;
         ses.slotRevisions[static_cast<std::size_t>(i)] = sl.slotRevision;
         if (!sl.plan.bodyId.empty()) ses.slotPlans[static_cast<std::size_t>(i)] = sl.plan;
@@ -349,6 +362,8 @@ int cmdLoop(const std::vector<std::string>& args) {
     ses.variety = variety;
     ses.imprintVersion = std::string(d2::rendering::imprintVersionString(imprint.version));
     ses.imprint = imprint.amount;
+    ses.sequenceVersion = std::string(d2::rhythm::sequenceVersionString(seqVer));
+    ses.resolvedSequence = loop.sequence;
     ses.hitChoices = loop.hitChoices;
     d2::app::saveSessionJson(bRes.outputDir / "session.json", ses);
     return 0;
@@ -419,11 +434,18 @@ int cmdRenderSession(const std::vector<std::string>& args) {
                                     "Rhythm pattern in session not found: " + ses.rhythmId);
     }
 
+    const auto seqVer = d2::rhythm::parseSequenceVersion(ses.sequenceVersion);
+    const auto resolvedSeq =
+        ses.resolvedSequence.has_value()
+            ? *ses.resolvedSequence
+            : d2::rhythm::resolveSequence(catalog, *pat, ses.bars, ses.rhythmSeed,
+                                          ses.rhythmRevision, seqVer);
+
     std::vector<std::string> forced(ses.kitCandidateIds.begin(), ses.kitCandidateIds.end());
     auto kit = d2::app::buildActiveKit(reader, idx, ses.macros, ses.kitSeed, ses.kitRevision,
                                        nullptr, ses.kitLocked, ses.slotLocks, forced, nullptr,
                                        &prep, asmVer, ses.bodyLocks, ses.slotPlans, shpVer, false,
-                                       sesImprint);
+                                       sesImprint, ses.attackLocks);
     bool hasSavedTakes = false;
     for (int i = 0; i < d2::app::kKitSlotCount; ++i) {
         auto& sl = kit.slots[static_cast<std::size_t>(i)];
@@ -436,11 +458,12 @@ int cmdRenderSession(const std::vector<std::string>& args) {
     const auto* savedChoices = ses.hitChoices.empty() ? nullptr : &ses.hitChoices;
     d2::app::prepareLoopTakes(reader, idx, kit, *pat, ses.bpmMilli, ses.bars, ses.macros,
                               ses.kitSeed, ses.variety, varVer, asmVer, shpVer, &prep, nullptr,
-                              savedChoices, hasSavedTakes, {}, sesImprint);
+                              savedChoices, hasSavedTakes, {}, sesImprint, &resolvedSeq);
     const auto loop = d2::app::renderDrumulizeLoop(kit, *pat, catalog.version(), ses.bpmMilli,
                                                    ses.bars, ses.rhythmSeed, ses.rhythmRevision,
                                                    ses.kitRevision, ses.macros, nullptr,
-                                                   ses.variety, varVer, savedChoices);
+                                                   ses.variety, varVer, savedChoices, {},
+                                                   &resolvedSeq, false);
     if (!loop.ok) throw d2::core::EngineError(loop.status, loop.reason);
 
     d2::app::BundleExportOptions eopts;
@@ -862,33 +885,61 @@ int cmdResynth(const std::vector<std::string>& args) {
     int fs = 0;
     int primarySourceHz = 0;
     std::vector<std::string> inputFingerprints;
+    std::vector<std::unique_ptr<d2::io::WavSourceReader>> readers;
+    std::vector<d2::app::PreparationService::Index> indices;
     std::vector<d2::rendering::SourceMaterial> pool;
 
     for (std::size_t sIdx = 0; sIdx < srcList.size(); ++sIdx) {
-        const d2::io::WavSourceReader srcReader(utf8ToPath(srcList[sIdx]), d2::core::Role::Source);
+        auto srcReader = std::make_unique<d2::io::WavSourceReader>(utf8ToPath(srcList[sIdx]), d2::core::Role::Source);
         if (sIdx == 0) {
-            fs = srcReader.info().engineHz;
-            primarySourceHz = srcReader.info().sourceHz;
-        } else if (srcReader.info().engineHz != fs) {
+            fs = srcReader->info().engineHz;
+            primarySourceHz = srcReader->info().sourceHz;
+        } else if (srcReader->info().engineHz != fs) {
             throw d2::core::EngineError(
                 d2::core::ErrorCode::InvalidPcm,
                 "Multiple --source inputs must share the same internal engine sample rate");
         }
-        inputFingerprints.push_back(srcReader.info().contentFingerprint);
+        inputFingerprints.push_back(srcReader->info().contentFingerprint);
         d2::analysis::IndexOptions iopts;
         iopts.selection = parseSelectionOpt(args);
-        const auto index = prep.scan(srcReader, iopts);
+        const auto index = prep.scan(*srcReader, iopts);
         const auto& srcIdx = *index;
         for (const auto& c : srcIdx.candidates) {
-            auto mat = prep.material(srcReader, srcIdx, c, macros, nullptr, asmVer, shpVer, imprint);
+            auto mat = prep.material(*srcReader, srcIdx, c, macros, nullptr, asmVer, shpVer, imprint);
             if (multiSource)
                 mat.candidateId = "s" + std::to_string(sIdx + 1) + "_" + c.id;
             pool.push_back(std::move(mat));
         }
+        readers.push_back(std::move(srcReader));
+        indices.push_back(index);
+    }
+
+    // SOUND-P5.5 A4: Shared lazy Transfer surface-variant provider (same helper as GUI & session restore!)
+    d2::rendering::TransferSurfaceProviderFn surfProvider;
+    if (!readers.empty() && !indices.empty()) {
+        if (!multiSource) {
+            surfProvider = prep.makeTransferSurfaceProvider(*readers[0], *indices[0], macros,
+                                                            nullptr, asmVer, shpVer, imprint);
+        } else {
+            surfProvider = [&](const d2::rendering::SourceMaterial& bestMat, int maxVars) {
+                for (std::size_t si = 0; si < readers.size(); ++si) {
+                    if (bestMat.sourceFingerprint == readers[si]->info().contentFingerprint) {
+                        auto fn = prep.makeTransferSurfaceProvider(*readers[si], *indices[si], macros,
+                                                                   nullptr, asmVer, shpVer, imprint);
+                        auto out = fn(bestMat, maxVars);
+                        for (auto& sm : out) {
+                            sm.candidateId = "s" + std::to_string(si + 1) + "_" + sm.candidateId;
+                        }
+                        return out;
+                    }
+                }
+                return std::vector<d2::rendering::SourceMaterial>{};
+            };
+        }
     }
 
     const auto res = d2::rendering::renderResynth(targetAnalysis, pool, fs, fidelity, macros,
-                                                  nullptr, variety, seed);
+                                                  nullptr, variety, seed, surfProvider);
     const fs::path outDir = utf8ToPath(outStr);
     fs::create_directories(outDir);
     const d2::core::Frame outFrames =
@@ -941,6 +992,7 @@ int cmdResynth(const std::vector<std::string>& args) {
         js << "    {\"targetOnsetFrame\": " << pl.targetOnsetFrame
            << ", \"outputOnsetFrame\": " << pl.outputOnsetFrame
            << ", \"bestCandidateId\": " << d2::core::json::quote(pl.bestCandidateId)
+           << ", \"bestPlanId\": " << d2::core::json::quote(pl.bestPlanId)
            << ", \"bestMatchError\": " << d2::core::json::number(pl.bestMatchError)
            << ", \"candidateId\": " << d2::core::json::quote(pl.chosenCandidateId)
            << ", \"planId\": " << d2::core::json::quote(pl.chosenPlanId)
@@ -962,6 +1014,10 @@ int cmdResynth(const std::vector<std::string>& args) {
            << (ir.envelopeDonor.has_value() ? d2::core::json::quote(ir.envelopeDonor->candidateId) : "null")
            << ", \"fillDonorId\": "
            << (ir.fillDonor.has_value() ? d2::core::json::quote(ir.fillDonor->candidateId) : "null")
+           << ", \"lowDonorId\": "
+           << (ir.lowDonor.has_value() ? d2::core::json::quote(ir.lowDonor->candidateId) : "null")
+           << ", \"lowFillApplied\": " << (ir.lowFillApplied ? "true" : "false")
+           << ", \"lowOmittedReason\": " << d2::core::json::quote(ir.lowOmittedReason)
            << ", \"filledErbCount\": " << ir.filledErbBands.size()
            << ", \"deficitBefore\": " << d2::core::json::number(ir.deficitBefore)
            << ", \"deficitAfter\": " << d2::core::json::number(ir.deficitAfter)

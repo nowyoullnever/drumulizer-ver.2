@@ -7,10 +7,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace d2::app {
@@ -39,11 +41,14 @@ double bufPeak(const drum::Channels& chs) noexcept {
 
 // Compute role affinity score (lower is better match).
 // Uses P1 multi-res SourceFeatures::affinity when available; preserves P0 ranking for legacy-v0!
-double roleScore(rhythm::SlotRole role, const analysis::CandidateEntry& c) noexcept {
+double roleScore(rhythm::SlotRole role, const analysis::CandidateEntry& c,
+                 const rendering::MacroSettings* xyBias = nullptr) noexcept {
+    const double bias = xyBias ? rendering::materialXySelectionBonus(c, xyBias->materialX, xyBias->materialY) : 0.0;
     if (c.sourceFeatures.hasDetailedFeatures) {
         const std::size_t rIdx = static_cast<std::size_t>(role);
         if (rIdx < c.sourceFeatures.affinity.size()) {
-            return 1.0 - std::clamp(static_cast<double>(c.sourceFeatures.affinity[rIdx]), 0.0, 1.0);
+            const double aff = std::clamp(static_cast<double>(c.sourceFeatures.affinity[rIdx]) + bias, 0.0, 1.0);
+            return 1.0 - aff;
         }
     }
     const double cent = c.timbre.spectralCentroidHz;
@@ -61,11 +66,12 @@ double roleScore(rhythm::SlotRole role, const analysis::CandidateEntry& c) noexc
     return 1.0;
 }
 
-// Strict-weak-ordering quantized comparison (SOUND-P1 §5.1).
+// Strict-weak-ordering quantized comparison (SOUND-P1 §5.1, P5.5 C2 XY selection bias).
 bool betterRoleRank(rhythm::SlotRole role, const analysis::CandidateEntry& a,
-                    const analysis::CandidateEntry& b) noexcept {
-    const auto qa = static_cast<std::int64_t>(std::llround(roleScore(role, a) * 1e6));
-    const auto qb = static_cast<std::int64_t>(std::llround(roleScore(role, b) * 1e6));
+                    const analysis::CandidateEntry& b,
+                    const rendering::MacroSettings* xyBias = nullptr) noexcept {
+    const auto qa = static_cast<std::int64_t>(std::llround(roleScore(role, a, xyBias) * 1e6));
+    const auto qb = static_cast<std::int64_t>(std::llround(roleScore(role, b, xyBias) * 1e6));
     if (qa != qb) return qa < qb;
     return a.id < b.id;
 }
@@ -506,13 +512,101 @@ void ensurePrimaryTake(KitSlot& slot) {
     }
 }
 
+double rankTake(double role, double quality, double minDist, double novelty) noexcept {
+    return 0.40 * std::clamp(role, 0.0, 1.0) +
+           0.20 * std::clamp(quality, 0.0, 1.0) +
+           0.30 * std::clamp(minDist, 0.0, 1.0) +
+           0.10 * std::clamp(novelty, 0.0, 1.0);
+}
+
+double candidateTakeQuality(const analysis::CandidateEntry& c) noexcept {
+    const double obsNorm = std::clamp(static_cast<double>(c.sourceFeatures.observedMs) / 160.0, 0.0, 1.0);
+    const double sigNorm = std::clamp(c.score, 0.0, 1.0);
+    const double cleanAtk = (c.sourceFeatures.truncationReason == "next_attack") ? 0.50 : 1.0;
+    return std::clamp((obsNorm + sigNorm + cleanAtk) / 3.0, 0.0, 1.0);
+}
+
+int candidateRegionOf(const analysis::SourceIndex& idx, const analysis::CandidateEntry& c) noexcept {
+    const int nProbes = static_cast<int>(idx.probes.size());
+    const int effR = std::max(1, idx.effectiveRegions);
+    if (nProbes <= 0) return 0;
+    return std::clamp(c.binIndex * effR / nProbes, 0, effR - 1);
+}
+
+double surfaceLayerDiff(const analysis::SourceIndex& idx, const rendering::ShotPlan& a,
+                        const rendering::ShotPlan& b) noexcept {
+    auto findEntry = [&](const std::string& cid) -> const analysis::CandidateEntry* {
+        for (const auto& c : idx.candidates) {
+            if (c.id == cid) return &c;
+        }
+        return nullptr;
+    };
+    double maxDiff = 0.0;
+    for (int l = 1; l <= 3; ++l) {
+        const auto& la = a.layers[static_cast<std::size_t>(l)];
+        const auto& lb = b.layers[static_cast<std::size_t>(l)];
+        if (la == lb) continue;
+        if (la.has_value() != lb.has_value()) {
+            maxDiff = std::max(maxDiff, 0.45);
+            continue;
+        }
+        if (la->candidateId != lb->candidateId) {
+            const auto* ca = findEntry(la->candidateId);
+            const auto* cb = findEntry(lb->candidateId);
+            if (ca && cb && ca->sourceFeatures.hasDetailedFeatures && cb->sourceFeatures.hasDetailedFeatures) {
+                maxDiff = std::max(maxDiff, analysis::sourceFeatureDistance(ca->sourceFeatures, cb->sourceFeatures));
+            } else {
+                maxDiff = std::max(maxDiff, 0.35);
+            }
+        }
+    }
+    return maxDiff;
+}
+
+rhythm::ResolvedSequence buildLegacySequence(const rhythm::RhythmPattern& pattern, int bars) {
+    rhythm::ResolvedSequence seq;
+    seq.bars = bars;
+    seq.endTick = static_cast<std::int64_t>(bars) * rhythm::kTicksPerBar;
+    seq.sequenceVersion = std::string(rhythm::kSequenceLegacy);
+    seq.basePatternId = pattern.id;
+    int phraseBars = 1;
+    for (const auto& e : pattern.events) phraseBars = std::max(phraseBars, e.bar + 1);
+    std::map<std::pair<std::int64_t, int>, double> merged;
+    for (int tileBar = 0; tileBar < bars; tileBar += phraseBars) {
+        for (const auto& e : pattern.events) {
+            const int absBar = tileBar + e.bar;
+            if (absBar >= bars || e.velocity <= 1e-6) continue;
+            const std::int64_t tick = static_cast<std::int64_t>(
+                std::llround((static_cast<double>(absBar * pattern.timeSigNum) + e.beat) *
+                             static_cast<double>(rhythm::kTicksPerQuarter)));
+            if (tick < 0 || tick >= seq.endTick) continue;
+            auto k = std::make_pair(tick, static_cast<int>(e.role));
+            auto it = merged.find(k);
+            if (it == merged.end() || e.velocity > it->second) merged[k] = e.velocity;
+        }
+    }
+    std::array<std::uint32_t, 4> ord{};
+    for (const auto& [kr, vel] : merged) {
+        seq.events.push_back({kr.first, static_cast<rhythm::SlotRole>(kr.second), vel,
+                              ord[static_cast<std::size_t>(kr.second)]++});
+    }
+    seq.structureHash = rhythm::computeSequenceStructureHash(seq.events, bars, seq.endTick);
+    seq.contentHash = rhythm::computeSequenceContentHash(seq);
+    return seq;
+}
+
 void planSlotTakes(const analysis::SourceIndex& idx, const ActiveKit& kit, int sIdx,
                    std::uint64_t kitSeed, rendering::AssemblyVersion assembly,
-                   const VariationConfig& cfg, KitSlot& slot) {
+                   rendering::VariationVersion variation, const VariationConfig& cfg,
+                   KitSlot& slot,
+                   const std::unordered_set<std::string>* rejectedPlanIds = nullptr,
+                   bool preserveExistingValidTakes = false) {
     ensurePrimaryTake(slot);
     if (!slot.filled || !slot.shot || idx.candidates.empty()) return;
 
-    const int maxTakes = std::max(1, cfg.maxTakes[static_cast<std::size_t>(sIdx)]);
+    const bool isV2 = (variation == rendering::VariationVersion::TakesV2);
+    const int maxTakes = std::max(1, isV2 ? cfg.maxTakesV2[static_cast<std::size_t>(sIdx)]
+                                          : cfg.maxTakes[static_cast<std::size_t>(sIdx)]);
     const int maxEvals = maxTakes * std::max(1, cfg.maxPlanMultiplier);
     int evalCount = 0;
 
@@ -526,50 +620,87 @@ void planSlotTakes(const analysis::SourceIndex& idx, const ActiveKit& kit, int s
     }
     if (!primaryCand) return;
 
+    slot.takes[0].affinity = primaryCand->sourceFeatures.hasDetailedFeatures
+                                 ? static_cast<double>(primaryCand->sourceFeatures.affinity[static_cast<std::size_t>(sIdx)])
+                                 : 1.0;
+
     // Collect other roles' locked primary IDs (excluded from RelatedBody!)
     std::unordered_set<std::string> otherLockedPrimaryIds;
     for (int i = 0; i < kKitSlotCount; ++i) {
         if (i == sIdx) continue;
         const auto& os = kit.slots[static_cast<std::size_t>(i)];
-        if ((os.locked || os.bodyLocked) && !os.candidateId.empty()) {
+        if ((os.locked || os.bodyLocked || os.attackLocked) && !os.candidateId.empty()) {
             otherLockedPrimaryIds.insert(os.candidateId);
         }
     }
 
     std::unordered_set<std::string> seenPlanIds;
     if (!slot.plan.planId.empty()) seenPlanIds.insert(slot.plan.planId);
+    if (rejectedPlanIds) {
+        for (const auto& rpid : *rejectedPlanIds) seenPlanIds.insert(rpid);
+    }
 
-    // 1. Plan Surface candidates (same Body ID & interval, changing Attack/Texture/Tail one part first).
+    std::vector<Take> keptExisting;
+    if (preserveExistingValidTakes && slot.takes.size() > 1) {
+        for (std::size_t i = 1; i < slot.takes.size(); ++i) {
+            const auto& t = slot.takes[i];
+            if (!t.plan.planId.empty() && !seenPlanIds.contains(t.plan.planId)) {
+                seenPlanIds.insert(t.plan.planId);
+                keptExisting.push_back(t);
+            }
+        }
+    }
+
+    const bool bodyIsLocked = slot.bodyLocked || slot.attackLocked;
+
+    // 1. Plan Surface candidates (same Body ID & interval, respecting attackLocked!).
     std::vector<Take> surfaceCands;
     if (assembly == rendering::AssemblyVersion::LayersV1 &&
         primaryCand->sourceFeatures.hasDetailedFeatures) {
-        const int surfEvalLimit = std::max(2, maxEvals / 2);
+        const int surfEvalLimit = std::max(4, maxEvals / 2);
         rendering::ShotPlan prevSurf = slot.plan;
+        prevSurf.bodyLocked = bodyIsLocked;
+        prevSurf.attackLocked = slot.attackLocked;
+        const int firstEditableLayer = slot.attackLocked ? 2 : 1; // C2: attackLocked -> only Texture(2)/Tail(3)
+
         for (int step = 1; step <= surfEvalLimit && evalCount < maxEvals; ++step) {
             const std::uint64_t rev = slot.surfaceRevision + static_cast<std::uint64_t>(step);
             auto planned = rendering::planShot(idx, *primaryCand, sIdx, kitSeed, rev, true, &prevSurf);
             ++evalCount;
-            planned.plan.bodyLocked = slot.bodyLocked;
+            planned.plan.bodyLocked = bodyIsLocked;
+            planned.plan.attackLocked = slot.attackLocked;
 
-            // First try changing a single auxiliary layer from Primary (Attack -> Texture -> Tail)
             bool addedSingle = false;
             if (slot.plan.layers[0].has_value()) {
-                for (int l = 1; l <= 3 && evalCount < maxEvals; ++l) {
+                for (int l = firstEditableLayer; l <= 3 && evalCount < maxEvals; ++l) {
                     const auto li = static_cast<std::size_t>(l);
                     if (planned.plan.layers[li] == slot.plan.layers[li]) continue;
                     rendering::ShotPlan single = slot.plan;
                     single.layers[li] = planned.plan.layers[li];
                     single.surfaceRevision = rev;
-                    single.bodyLocked = slot.bodyLocked;
+                    single.bodyLocked = bodyIsLocked;
+                    single.attackLocked = slot.attackLocked;
                     single.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
                                                              idx.endSourceFrame, idx.engineHz, single);
                     if (single.planId.empty() || seenPlanIds.contains(single.planId)) continue;
+                    // B3: compare Surface takes by the changed layer's actual material difference!
+                    const double diffFromPrimary = surfaceLayerDiff(idx, slot.plan, single);
+                    if (isV2 && diffFromPrimary <= 0.08) continue;
+                    bool dupSurf = false;
+                    if (isV2) {
+                        for (const auto& ex : surfaceCands) {
+                            if (surfaceLayerDiff(idx, ex.plan, single) <= 0.08) { dupSurf = true; break; }
+                        }
+                    }
+                    if (dupSurf) continue;
                     seenPlanIds.insert(single.planId);
                     Take t;
                     t.kind = TakeKind::Surface;
                     t.plan = std::move(single);
                     t.fallbacks = planned.fallbacks;
-                    t.distance = 0.06 + 0.02 * static_cast<double>(l - 1);
+                    t.distance = isV2 ? std::clamp(diffFromPrimary, 0.05, 0.40)
+                                      : (0.06 + 0.02 * static_cast<double>(l - 1));
+                    t.affinity = slot.takes[0].affinity;
                     surfaceCands.push_back(std::move(t));
                     addedSingle = true;
                     if (static_cast<int>(surfaceCands.size()) >= maxTakes) break;
@@ -579,23 +710,28 @@ void planSlotTakes(const analysis::SourceIndex& idx, const ActiveKit& kit, int s
 
             if (!addedSingle && !planned.plan.planId.empty() && !seenPlanIds.contains(planned.plan.planId) &&
                 planned.plan.hasAuxiliaryLayers()) {
-                seenPlanIds.insert(planned.plan.planId);
-                prevSurf = planned.plan;
-                Take t;
-                t.kind = TakeKind::Surface;
-                t.plan = std::move(planned.plan);
-                t.fallbacks = planned.fallbacks;
-                t.distance = 0.10;
-                surfaceCands.push_back(std::move(t));
-                if (static_cast<int>(surfaceCands.size()) >= maxTakes) break;
+                const double diffFromPrimary = surfaceLayerDiff(idx, slot.plan, planned.plan);
+                if (!isV2 || diffFromPrimary > 0.08) {
+                    seenPlanIds.insert(planned.plan.planId);
+                    prevSurf = planned.plan;
+                    Take t;
+                    t.kind = TakeKind::Surface;
+                    t.plan = std::move(planned.plan);
+                    t.fallbacks = planned.fallbacks;
+                    t.distance = isV2 ? std::clamp(diffFromPrimary, 0.05, 0.40) : 0.10;
+                    t.affinity = slot.takes[0].affinity;
+                    surfaceCands.push_back(std::move(t));
+                    if (static_cast<int>(surfaceCands.size()) >= maxTakes) break;
+                }
             }
         }
     }
 
     // 2. Plan RelatedBody candidates (different source region suitable for same role).
     std::vector<Take> relatedCands;
-    if (!slot.bodyLocked && idx.candidates.size() > 1) {
-        const double maxAllowedDist = cfg.bodyDistBase + cfg.bodyDistSlope; // max at v=1.0 (0.36)
+    if (!bodyIsLocked && idx.candidates.size() > 1) {
+        const double distScale = isV2 ? cfg.roleDistScale[static_cast<std::size_t>(sIdx)] : 1.0;
+        const double maxAllowedDist = (cfg.bodyDistBase + cfg.bodyDistSlope) * distScale;
         const core::Frame minIntervalGap = static_cast<core::Frame>(std::llround(0.015 * idx.engineHz));
         const double primaryAff = primaryCand->sourceFeatures.hasDetailedFeatures
                                       ? static_cast<double>(primaryCand->sourceFeatures.affinity[static_cast<std::size_t>(sIdx)])
@@ -605,90 +741,226 @@ void planSlotTakes(const analysis::SourceIndex& idx, const ActiveKit& kit, int s
             std::size_t idx = 0;
             double dist = 1.0;
             double rScore = 1.0;
+            double aff = 0.0;
+            double quality = 0.5;
+            int region = 0;
         };
         std::vector<ScoredCand> eligible;
         for (std::size_t ci = 0; ci < idx.candidates.size(); ++ci) {
             const auto& c = idx.candidates[ci];
             if (c.id == slot.candidateId) continue;
+            // B2: Residual from same region is NEVER counted as a new Body!
+            if (c.componentKind == analysis::ComponentKind::Residual) continue;
             if (otherLockedPrimaryIds.contains(c.id)) continue;
             if (std::abs(c.impactFrame - primaryCand->impactFrame) <= minIntervalGap) continue;
+            const double cAff = c.sourceFeatures.hasDetailedFeatures
+                                    ? static_cast<double>(c.sourceFeatures.affinity[static_cast<std::size_t>(sIdx)])
+                                    : std::clamp(1.0 - roleScore(slot.role, c), 0.0, 1.0);
             if (primaryCand->sourceFeatures.hasDetailedFeatures && c.sourceFeatures.hasDetailedFeatures) {
-                const double cAff = static_cast<double>(c.sourceFeatures.affinity[static_cast<std::size_t>(sIdx)]);
                 if (primaryAff - cAff > cfg.maxAffinityDrop) continue;
             }
             if (!passesRoleSourceGuard(slot.role, *primaryCand, c)) continue;
             const double d = sameInstrumentDistance(slot.role, *primaryCand, c, cfg);
             if (d > maxAllowedDist) continue;
-            eligible.push_back({ci, d, roleScore(slot.role, c)});
+            eligible.push_back({ci, d, roleScore(slot.role, c), cAff,
+                                candidateTakeQuality(c), candidateRegionOf(idx, c)});
         }
 
-        std::sort(eligible.begin(), eligible.end(), [&](const ScoredCand& a, const ScoredCand& b) {
-            const auto da = static_cast<std::int64_t>(std::llround(a.dist * 1e6));
-            const auto db = static_cast<std::int64_t>(std::llround(b.dist * 1e6));
-            if (da != db) return da < db;
-            const auto ra = static_cast<std::int64_t>(std::llround(a.rScore * 1e6));
-            const auto rb = static_cast<std::int64_t>(std::llround(b.rScore * 1e6));
-            if (ra != rb) return ra < rb;
-            return idx.candidates[a.idx].id < idx.candidates[b.idx].id;
-        });
-
-        std::vector<core::Frame> usedImpacts{primaryCand->impactFrame};
-        for (const auto& sc : eligible) {
-            if (evalCount >= maxEvals || static_cast<int>(relatedCands.size()) >= maxTakes) break;
-            const auto& c = idx.candidates[sc.idx];
-            bool dupInterval = false;
-            for (core::Frame imp : usedImpacts) {
-                if (std::abs(c.impactFrame - imp) <= minIntervalGap) {
-                    dupInterval = true;
-                    break;
+        if (isV2 && !eligible.empty()) {
+            // SOUND-P5.5 B3: Cluster near-duplicates (<= 0.08) keeping the highest-affinity representative!
+            std::sort(eligible.begin(), eligible.end(), [&](const ScoredCand& a, const ScoredCand& b) {
+                const auto aa = static_cast<std::int64_t>(std::llround(a.aff * 1e6));
+                const auto ab = static_cast<std::int64_t>(std::llround(b.aff * 1e6));
+                if (aa != ab) return aa > ab;
+                if (idx.candidates[a.idx].impactFrame != idx.candidates[b.idx].impactFrame)
+                    return idx.candidates[a.idx].impactFrame < idx.candidates[b.idx].impactFrame;
+                return idx.candidates[a.idx].id < idx.candidates[b.idx].id;
+            });
+            std::vector<ScoredCand> deduped;
+            for (const auto& sc : eligible) {
+                const auto& c = idx.candidates[sc.idx];
+                // Never treat a near-duplicate of Primary as a separate Body!
+                if (primaryCand->sourceFeatures.hasDetailedFeatures && c.sourceFeatures.hasDetailedFeatures &&
+                    analysis::sourceFeatureDistance(primaryCand->sourceFeatures, c.sourceFeatures) <= 0.08) {
+                    continue;
                 }
-            }
-            if (dupInterval) continue;
-
-            rendering::ShotPlanCandidates planned;
-            if (assembly == rendering::AssemblyVersion::SingleV0 || !c.sourceFeatures.hasDetailedFeatures) {
-                planned.plan.bodyId = c.id;
-                planned.plan.assemblyVersion = std::string(rendering::kAssemblySingle);
-                planned.plan.roleIndex = sIdx;
-                planned.plan.bodyLocked = false;
-                planned.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
-                                                               idx.endSourceFrame, idx.engineHz, planned.plan);
-                ++evalCount;
-            } else {
-                planned = rendering::planShot(idx, c, sIdx, kitSeed, 0, false, nullptr);
-                ++evalCount;
-                // SOUND-P4 §2: Prefer preserving one existing surface layer from Primary if non-overlapping!
-                if (planned.plan.layers[0].has_value()) {
-                    const auto& newBody = *planned.plan.layers[0];
-                    for (int l = 1; l <= 3; ++l) {
-                        const auto li = static_cast<std::size_t>(l);
-                        const auto& primLayer = slot.plan.layers[li];
-                        if (!primLayer.has_value()) continue;
-                        if (primLayer->candidateId == c.id) continue;
-                        if (intervalsOverlap(primLayer->first, primLayer->end, newBody.first, newBody.end)) continue;
-                        planned.plan.layers[li] = primLayer;
-                        planned.plan.planId = rendering::computePlanId(
-                            idx.contentFingerprint, idx.firstSourceFrame, idx.endSourceFrame,
-                            idx.engineHz, planned.plan);
+                bool inCluster = false;
+                for (const auto& rep : deduped) {
+                    const auto& rc = idx.candidates[rep.idx];
+                    if (c.sourceFeatures.hasDetailedFeatures && rc.sourceFeatures.hasDetailedFeatures &&
+                        analysis::sourceFeatureDistance(c.sourceFeatures, rc.sourceFeatures) <= 0.08) {
+                        inCluster = true;
                         break;
                     }
                 }
+                if (!inCluster) deduped.push_back(sc);
             }
 
-            if (planned.plan.planId.empty() || seenPlanIds.contains(planned.plan.planId)) continue;
-            seenPlanIds.insert(planned.plan.planId);
-            usedImpacts.push_back(c.impactFrame);
-            Take t;
-            t.kind = TakeKind::RelatedBody;
-            t.plan = std::move(planned.plan);
-            t.fallbacks = planned.fallbacks;
-            t.distance = sc.dist;
-            relatedCands.push_back(std::move(t));
+            // Greedy diversity ranking using exact spec B3 rankTake(role, quality, minDist, novelty)!
+            std::vector<const analysis::CandidateEntry*> selectedEntries{primaryCand};
+            std::vector<core::Frame> usedImpacts{primaryCand->impactFrame};
+            std::unordered_set<int> usedRegions{candidateRegionOf(idx, *primaryCand)};
+            std::vector<bool> picked(deduped.size(), false);
+            const core::Frame eventGap = static_cast<core::Frame>(std::llround(0.050 * idx.engineHz));
+
+            while (evalCount < maxEvals && static_cast<int>(relatedCands.size()) < maxTakes) {
+                int bestPos = -1;
+                double bestRank = -1.0;
+                for (std::size_t k = 0; k < deduped.size(); ++k) {
+                    if (picked[k]) continue;
+                    const auto& sc = deduped[k];
+                    const auto& c = idx.candidates[sc.idx];
+                    bool dupInt = false;
+                    for (core::Frame imp : usedImpacts) {
+                        if (std::abs(c.impactFrame - imp) <= minIntervalGap) { dupInt = true; break; }
+                    }
+                    if (dupInt) { picked[k] = true; continue; }
+
+                    double minFeatD = 1.0;
+                    for (const auto* sel : selectedEntries) {
+                        if (sel->sourceFeatures.hasDetailedFeatures && c.sourceFeatures.hasDetailedFeatures) {
+                            minFeatD = std::min(minFeatD,
+                                                analysis::sourceFeatureDistance(sel->sourceFeatures, c.sourceFeatures));
+                        } else {
+                            minFeatD = std::min(minFeatD, sc.dist);
+                        }
+                    }
+                    const double minDistNorm = std::min(1.0, minFeatD / 0.30);
+                    double novelty = 1.0;
+                    if (usedRegions.contains(sc.region)) {
+                        bool sameEvent = false;
+                        for (core::Frame imp : usedImpacts) {
+                            if (std::abs(c.impactFrame - imp) <= eventGap) { sameEvent = true; break; }
+                        }
+                        novelty = sameEvent ? 0.0 : 0.5;
+                    }
+                    const double rk = rankTake(sc.aff, sc.quality, minDistNorm, novelty);
+                    const auto qk = static_cast<std::int64_t>(std::llround(rk * 1e6));
+                    const auto qb = static_cast<std::int64_t>(std::llround(bestRank * 1e6));
+                    if (bestPos < 0 || qk > qb ||
+                        (qk == qb && (c.impactFrame < idx.candidates[deduped[static_cast<std::size_t>(bestPos)].idx].impactFrame ||
+                                      (c.impactFrame == idx.candidates[deduped[static_cast<std::size_t>(bestPos)].idx].impactFrame &&
+                                       c.id < idx.candidates[deduped[static_cast<std::size_t>(bestPos)].idx].id)))) {
+                        bestPos = static_cast<int>(k);
+                        bestRank = rk;
+                    }
+                }
+                if (bestPos < 0) break;
+                picked[static_cast<std::size_t>(bestPos)] = true;
+                const auto& sc = deduped[static_cast<std::size_t>(bestPos)];
+                const auto& c = idx.candidates[sc.idx];
+
+                rendering::ShotPlanCandidates planned;
+                if (assembly == rendering::AssemblyVersion::SingleV0 || !c.sourceFeatures.hasDetailedFeatures) {
+                    planned.plan.bodyId = c.id;
+                    planned.plan.assemblyVersion = std::string(rendering::kAssemblySingle);
+                    planned.plan.roleIndex = sIdx;
+                    planned.plan.bodyLocked = false;
+                    planned.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                                                   idx.endSourceFrame, idx.engineHz, planned.plan);
+                    ++evalCount;
+                } else {
+                    planned = rendering::planShot(idx, c, sIdx, kitSeed, 0, false, nullptr);
+                    ++evalCount;
+                    if (planned.plan.layers[0].has_value()) {
+                        const auto& newBody = *planned.plan.layers[0];
+                        for (int l = 1; l <= 3; ++l) {
+                            const auto li = static_cast<std::size_t>(l);
+                            const auto& primLayer = slot.plan.layers[li];
+                            if (!primLayer.has_value() || primLayer->candidateId == c.id) continue;
+                            if (intervalsOverlap(primLayer->first, primLayer->end, newBody.first, newBody.end)) continue;
+                            planned.plan.layers[li] = primLayer;
+                            planned.plan.planId = rendering::computePlanId(
+                                idx.contentFingerprint, idx.firstSourceFrame, idx.endSourceFrame,
+                                idx.engineHz, planned.plan);
+                            break;
+                        }
+                    }
+                }
+                if (planned.plan.planId.empty() || seenPlanIds.contains(planned.plan.planId)) continue;
+                seenPlanIds.insert(planned.plan.planId);
+                selectedEntries.push_back(&c);
+                usedImpacts.push_back(c.impactFrame);
+                usedRegions.insert(sc.region);
+                Take t;
+                t.kind = TakeKind::RelatedBody;
+                t.plan = std::move(planned.plan);
+                t.fallbacks = planned.fallbacks;
+                t.distance = sc.dist;
+                t.affinity = sc.aff;
+                relatedCands.push_back(std::move(t));
+            }
+        } else {
+            // Legacy takes-v1 nearest-distance sort preserved for old sessions.
+            std::sort(eligible.begin(), eligible.end(), [&](const ScoredCand& a, const ScoredCand& b) {
+                const auto da = static_cast<std::int64_t>(std::llround(a.dist * 1e6));
+                const auto db = static_cast<std::int64_t>(std::llround(b.dist * 1e6));
+                if (da != db) return da < db;
+                const auto ra = static_cast<std::int64_t>(std::llround(a.rScore * 1e6));
+                const auto rb = static_cast<std::int64_t>(std::llround(b.rScore * 1e6));
+                if (ra != rb) return ra < rb;
+                return idx.candidates[a.idx].id < idx.candidates[b.idx].id;
+            });
+
+            std::vector<core::Frame> usedImpacts{primaryCand->impactFrame};
+            for (const auto& sc : eligible) {
+                if (evalCount >= maxEvals || static_cast<int>(relatedCands.size()) >= maxTakes) break;
+                const auto& c = idx.candidates[sc.idx];
+                bool dupInterval = false;
+                for (core::Frame imp : usedImpacts) {
+                    if (std::abs(c.impactFrame - imp) <= minIntervalGap) { dupInterval = true; break; }
+                }
+                if (dupInterval) continue;
+
+                rendering::ShotPlanCandidates planned;
+                if (assembly == rendering::AssemblyVersion::SingleV0 || !c.sourceFeatures.hasDetailedFeatures) {
+                    planned.plan.bodyId = c.id;
+                    planned.plan.assemblyVersion = std::string(rendering::kAssemblySingle);
+                    planned.plan.roleIndex = sIdx;
+                    planned.plan.bodyLocked = false;
+                    planned.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                                                   idx.endSourceFrame, idx.engineHz, planned.plan);
+                    ++evalCount;
+                } else {
+                    planned = rendering::planShot(idx, c, sIdx, kitSeed, 0, false, nullptr);
+                    ++evalCount;
+                    if (planned.plan.layers[0].has_value()) {
+                        const auto& newBody = *planned.plan.layers[0];
+                        for (int l = 1; l <= 3; ++l) {
+                            const auto li = static_cast<std::size_t>(l);
+                            const auto& primLayer = slot.plan.layers[li];
+                            if (!primLayer.has_value() || primLayer->candidateId == c.id) continue;
+                            if (intervalsOverlap(primLayer->first, primLayer->end, newBody.first, newBody.end)) continue;
+                            planned.plan.layers[li] = primLayer;
+                            planned.plan.planId = rendering::computePlanId(
+                                idx.contentFingerprint, idx.firstSourceFrame, idx.endSourceFrame,
+                                idx.engineHz, planned.plan);
+                            break;
+                        }
+                    }
+                }
+                if (planned.plan.planId.empty() || seenPlanIds.contains(planned.plan.planId)) continue;
+                seenPlanIds.insert(planned.plan.planId);
+                usedImpacts.push_back(c.impactFrame);
+                Take t;
+                t.kind = TakeKind::RelatedBody;
+                t.plan = std::move(planned.plan);
+                t.fallbacks = planned.fallbacks;
+                t.distance = sc.dist;
+                t.affinity = sc.aff;
+                relatedCands.push_back(std::move(t));
+            }
         }
     }
 
-    // 3. Interleave Surface & RelatedBody up to maxTakes so BOTH kinds get >=1 slot when both exist!
-    slot.takes.resize(1); // keep Primary at [0]
+    // 3. Reconstruct takes: keep Primary at [0], keep any already-validated takes (for A3 refill),
+    //    then interleave Surface & RelatedBody up to maxTakes guaranteeing >=1 of each when both exist!
+    slot.takes.resize(1);
+    for (auto& kt : keptExisting) {
+        if (static_cast<int>(slot.takes.size()) < maxTakes) {
+            slot.takes.push_back(std::move(kt));
+        }
+    }
     std::size_t si = 0, ri = 0;
     bool takeRelatedNext = false;
     while (static_cast<int>(slot.takes.size()) < maxTakes &&
@@ -710,6 +982,8 @@ void planSlotTakes(const analysis::SourceIndex& idx, const ActiveKit& kit, int s
 
 struct SelectedHit {
     std::size_t eventIndex = 0;
+    std::int64_t tick = 0;
+    core::Frame anchorFrame = 0;
     int slotIndex = 0;
     std::uint32_t roleOrdinal = 0;
     std::size_t takeIndex = 0;
@@ -719,19 +993,30 @@ struct SelectedHit {
     double toneAmount = 0.0;
 };
 
-// Deterministic hit selection shared between lazy take preparation and final loop rendering (SOUND-P4 §3).
-std::vector<SelectedHit> selectLoopHits(
-    const ActiveKit& kit, const rhythm::RhythmPattern& pattern,
-    const std::vector<rhythm::PlacedBeatEvent>& events, double variety,
-    rendering::VariationVersion variation, const std::vector<HitChoice>* preserveChoices,
-    const VariationConfig& cfg) {
-    const double v = (variation == rendering::VariationVersion::TakesV1) ? std::clamp(variety, 0.0, 1.0) : 0.0;
+double targetBodyShareV2(int sIdx, double v, const VariationConfig& cfg) noexcept {
+    if (v <= 0.25) return 0.0;
+    const double s50 = cfg.bodyShareV50[static_cast<std::size_t>(sIdx)];
+    const double s100 = cfg.bodyShareV100[static_cast<std::size_t>(sIdx)];
+    if (v <= 0.50) {
+        return s50 * ((v - 0.25) / 0.25);
+    }
+    return s50 + (s100 - s50) * ((v - 0.50) / 0.50);
+}
 
-    // Optional preserved choice lookup: (slotIdx, roleOrdinal) -> takeId
-    std::map<std::pair<int, std::uint32_t>, std::string> preservedMap;
+// Deterministic hit selection shared between lazy take preparation and final loop rendering (SOUND-P4/P5.5 C1).
+std::vector<SelectedHit> selectLoopHits(
+    const ActiveKit& kit, const rhythm::ResolvedSequence& seq, core::Frame totalFrames,
+    double variety, rendering::VariationVersion variation,
+    const std::vector<HitChoice>* preserveChoices, const VariationConfig& cfg) {
+    const bool isV2 = (variation == rendering::VariationVersion::TakesV2);
+    const bool activeVar = (variation == rendering::VariationVersion::TakesV1 || isV2);
+    const double v = activeVar ? std::clamp(variety, 0.0, 1.0) : 0.0;
+
+    // Confirmed choice lookup by (slotIdx, roleOrdinal) -> (planId, takeId) (P5.5 §5)
+    std::map<std::pair<int, std::uint32_t>, std::pair<std::string, std::string>> preservedMap;
     if (preserveChoices) {
         for (const auto& hc : *preserveChoices) {
-            preservedMap[{static_cast<int>(hc.role), hc.roleOrdinal}] = hc.takeId;
+            preservedMap[{static_cast<int>(hc.role), hc.roleOrdinal}] = {hc.planId, hc.takeId};
         }
     }
 
@@ -741,150 +1026,424 @@ std::vector<SelectedHit> selectLoopHits(
     for (int s = 0; s < kKitSlotCount; ++s) {
         const auto& sl = kit.slots[static_cast<std::size_t>(s)];
         if (!sl.filled || sl.takes.size() <= 1 || v <= 0.0) continue;
-        const double maxBodyDist = cfg.bodyDistBase + cfg.bodyDistSlope * v;
+        const bool bLocked = sl.bodyLocked || sl.attackLocked;
+        const double distScale = isV2 ? cfg.roleDistScale[static_cast<std::size_t>(s)] : 1.0;
+        const double maxBodyDist = (cfg.bodyDistBase + cfg.bodyDistSlope * v) * distScale;
         for (std::size_t ti = 1; ti < sl.takes.size(); ++ti) {
             const auto& t = sl.takes[ti];
             if (t.kind == TakeKind::Surface) {
+                if (sl.attackLocked && t.plan.layers[1] != sl.plan.layers[1]) continue;
                 surfacePools[static_cast<std::size_t>(s)].push_back(ti);
-            } else if (t.kind == TakeKind::RelatedBody && !sl.bodyLocked &&
+            } else if (t.kind == TakeKind::RelatedBody && !bLocked &&
                        v > cfg.bodyUnlockVariety && t.distance <= maxBodyDist) {
                 relatedPools[static_cast<std::size_t>(s)].push_back(ti);
             }
         }
     }
 
+    // Build audible hit list with deterministic hashes (independent of `variety`!)
     std::vector<SelectedHit> hits;
-    hits.reserve(events.size());
+    hits.reserve(seq.events.size());
     std::array<std::uint32_t, kKitSlotCount> ordinals{};
-    std::array<std::size_t, kKitSlotCount> lastTakeIdx{};
-    std::array<bool, kKitSlotCount> hasLast{};
     std::array<std::vector<std::size_t>, kKitSlotCount> roleHitIndices{};
 
-    for (std::size_t ei = 0; ei < events.size(); ++ei) {
-        const auto& ev = events[ei];
+    const std::string seqIdForHash =
+        isV2 ? (!seq.contentHash.empty() ? seq.contentHash : seq.basePatternId) : seq.basePatternId;
+
+    for (std::size_t ei = 0; ei < seq.events.size(); ++ei) {
+        const auto& ev = seq.events[ei];
         const int sIdx = static_cast<int>(ev.role);
         const auto& sl = kit.slots[static_cast<std::size_t>(sIdx)];
         if (!sl.filled || !sl.shot || sl.shot->pcm.empty()) continue;
-        if (ev.velocity <= 0.0) continue; // Silent hits excluded from audible ordinal!
+        if (ev.velocity <= 0.0) continue;
 
         const std::uint32_t ord = ordinals[static_cast<std::size_t>(sIdx)]++;
-        const std::string key = "takes-v1|" + kit.sourceFingerprint + "|" +
+        const std::string key = (isV2 ? "takes-v2|" : "takes-v1|") + kit.sourceFingerprint + "|" +
                                 std::to_string(kit.firstSourceFrame) + ":" +
                                 std::to_string(kit.endSourceFrame) + "|" + sl.plan.planId + "|" +
                                 std::to_string(sl.slotRevision) + "|" + std::to_string(sIdx) +
-                                "|" + pattern.id + "|" + std::to_string(ord);
+                                "|" + seqIdForHash + "|" + std::to_string(ord);
         const std::uint64_t h0 = splitmix64(hashToU64(key));
         const std::uint64_t h1 = splitmix64(h0);
         const std::uint64_t h2 = splitmix64(h1);
-        const double uAlt = u64ToUnit(h0);
-        const double uKind = u64ToUnit(h1);
-        const std::uint64_t uPick = h2;
-
-        const auto& sPool = surfacePools[static_cast<std::size_t>(sIdx)];
-        const auto& rPool = relatedPools[static_cast<std::size_t>(sIdx)];
-
-        std::size_t chosenTake = 0; // Primary
-        bool usedPreserved = false;
-
-        // Check preserved choice (session restore, lock, or macro update)
-        if (v > 0.0 && !preservedMap.empty()) {
-            auto it = preservedMap.find({sIdx, ord});
-            if (it != preservedMap.end()) {
-                for (std::size_t ti = 0; ti < sl.takes.size(); ++ti) {
-                    if (sl.takes[ti].id == it->second) {
-                        const auto kind = sl.takes[ti].kind;
-                        const bool allowed =
-                            (kind == TakeKind::Primary) ||
-                            (kind == TakeKind::Surface) ||
-                            (kind == TakeKind::RelatedBody && !sl.bodyLocked && v > cfg.bodyUnlockVariety &&
-                             sl.takes[ti].distance <= cfg.bodyDistBase + cfg.bodyDistSlope * v);
-                        if (allowed) {
-                            chosenTake = ti;
-                            usedPreserved = true;
-                        } else if (kind == TakeKind::RelatedBody && sl.bodyLocked && !sPool.empty()) {
-                            // Body lock replaced RelatedBody choice with valid Surface!
-                            chosenTake = sPool[static_cast<std::size_t>(uPick % sPool.size())];
-                            usedPreserved = true;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (!usedPreserved && ord > 0 && v > 0.0 && (!sPool.empty() || !rPool.empty())) {
-            if (uAlt < cfg.altProbScale * v) {
-                const std::vector<std::size_t>* pool = nullptr;
-                if (!sPool.empty() && !rPool.empty()) {
-                    const double pRelated =
-                        std::clamp((v - cfg.bodyUnlockVariety) / (1.0 - cfg.bodyUnlockVariety), 0.0, 1.0) *
-                        cfg.relatedCondWeight;
-                    pool = (uKind < pRelated) ? &rPool : &sPool;
-                } else {
-                    pool = !rPool.empty() ? &rPool : &sPool;
-                }
-                if (pool && !pool->empty()) {
-                    std::size_t pick = (*pool)[static_cast<std::size_t>(uPick % pool->size())];
-                    if (hasLast[static_cast<std::size_t>(sIdx)] &&
-                        pick == lastTakeIdx[static_cast<std::size_t>(sIdx)] && pool->size() > 1) {
-                        pick = (*pool)[static_cast<std::size_t>((uPick + 1ULL) % pool->size())];
-                    }
-                    chosenTake = pick;
-                }
-            }
-        }
-
-        lastTakeIdx[static_cast<std::size_t>(sIdx)] = chosenTake;
-        hasLast[static_cast<std::size_t>(sIdx)] = true;
 
         SelectedHit sh;
         sh.eventIndex = ei;
+        sh.tick = ev.tick;
+        sh.anchorFrame = rhythm::anchorForTick(ev.tick, totalFrames, seq.endTick);
         sh.slotIndex = sIdx;
         sh.roleOrdinal = ord;
-        sh.takeIndex = chosenTake;
-        sh.uAlt = uAlt;
-        sh.uPick = uPick;
+        sh.takeIndex = 0; // Primary default
+        sh.uAlt = u64ToUnit(h0);
+        sh.uPick = h2;
         sh.velocity = ev.velocity;
         sh.toneAmount = (v > 0.0) ? rendering::hitTone(ev.velocity, v) : 0.0;
         roleHitIndices[static_cast<std::size_t>(sIdx)].push_back(hits.size());
         hits.push_back(sh);
+        (void)h1;
     }
 
-    // Minimum-variation guarantee (SOUND-P4 §3):
-    // At v >= 0.50 with >= 4 audible hits for a role and available alternatives, guarantee >= 1 alternative
-    // (preferring RelatedBody when unlocked & available), always keeping ordinal 0 as Primary!
-    if (v >= cfg.minVarVarietyThreshold && preservedMap.empty()) {
-        for (int s = 0; s < kKitSlotCount; ++s) {
-            const auto& sl = kit.slots[static_cast<std::size_t>(s)];
-            const auto& rHits = roleHitIndices[static_cast<std::size_t>(s)];
-            const auto& sPool = surfacePools[static_cast<std::size_t>(s)];
-            const auto& rPool = relatedPools[static_cast<std::size_t>(s)];
-            if (static_cast<int>(rHits.size()) < cfg.minVarHitThreshold) continue;
-            if (sPool.empty() && rPool.empty()) continue;
+    // Apply preserved choices first when valid (P5.5 §5: bind by planId when present, honoring locks!).
+    std::vector<bool> hitPreserved(hits.size(), false);
+    if (v > 0.0 && !preservedMap.empty()) {
+        for (std::size_t hi = 0; hi < hits.size(); ++hi) {
+            auto& sh = hits[hi];
+            const int sIdx = sh.slotIndex;
+            const auto& sl = kit.slots[static_cast<std::size_t>(sIdx)];
+            const bool bLocked = sl.bodyLocked || sl.attackLocked;
+            const double distScale = isV2 ? cfg.roleDistScale[static_cast<std::size_t>(sIdx)] : 1.0;
+            const double maxBodyDist = (cfg.bodyDistBase + cfg.bodyDistSlope * v) * distScale;
 
-            bool hasAnyAlt = false;
-            bool hasRelated = false;
-            for (std::size_t hi : rHits) {
-                const std::size_t ti = hits[hi].takeIndex;
-                if (ti > 0 && ti < sl.takes.size()) {
-                    hasAnyAlt = true;
-                    if (sl.takes[ti].kind == TakeKind::RelatedBody) hasRelated = true;
+            auto it = preservedMap.find({sIdx, sh.roleOrdinal});
+            if (it == preservedMap.end()) continue;
+            const auto& [wantPlanId, wantTakeId] = it->second;
+            for (std::size_t ti = 0; ti < sl.takes.size(); ++ti) {
+                const bool match = !wantPlanId.empty() ? (sl.takes[ti].plan.planId == wantPlanId)
+                                                       : (sl.takes[ti].id == wantTakeId);
+                if (!match) continue;
+                const auto kind = sl.takes[ti].kind;
+                const bool allowed =
+                    (kind == TakeKind::Primary) ||
+                    (kind == TakeKind::Surface && (!sl.attackLocked || sl.takes[ti].plan.layers[1] == sl.plan.layers[1])) ||
+                    (kind == TakeKind::RelatedBody && !bLocked && v > cfg.bodyUnlockVariety &&
+                     sl.takes[ti].distance <= maxBodyDist);
+                if (allowed) {
+                    sh.takeIndex = ti;
+                    hitPreserved[hi] = true;
+                } else if (kind == TakeKind::RelatedBody && bLocked &&
+                           !surfacePools[static_cast<std::size_t>(sIdx)].empty()) {
+                    const auto& sp = surfacePools[static_cast<std::size_t>(sIdx)];
+                    sh.takeIndex = sp[static_cast<std::size_t>(sh.uPick % sp.size())];
+                    hitPreserved[hi] = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if (v <= 0.0) {
+        return hits; // V=0: Primary only, toneAmount=0!
+    }
+
+    if (!isV2) {
+        // Legacy SOUND-P4 takes-v1 selection preserved for backward compatibility!
+        std::array<std::size_t, kKitSlotCount> lastTakeIdx{};
+        std::array<bool, kKitSlotCount> hasLast{};
+        for (std::size_t hi = 0; hi < hits.size(); ++hi) {
+            auto& sh = hits[hi];
+            const int sIdx = sh.slotIndex;
+            const auto& sPool = surfacePools[static_cast<std::size_t>(sIdx)];
+            const auto& rPool = relatedPools[static_cast<std::size_t>(sIdx)];
+            if (!hitPreserved[hi] && sh.roleOrdinal > 0 && (!sPool.empty() || !rPool.empty())) {
+                if (sh.uAlt < cfg.altProbScale * v) {
+                    const std::vector<std::size_t>* pool = nullptr;
+                    if (!sPool.empty() && !rPool.empty()) {
+                        const double pRelated =
+                            std::clamp((v - cfg.bodyUnlockVariety) / (1.0 - cfg.bodyUnlockVariety), 0.0, 1.0) *
+                            cfg.relatedCondWeight;
+                        const double uKind = u64ToUnit(splitmix64(sh.uPick ^ 0x517cc1b727220a95ULL));
+                        pool = (uKind < pRelated) ? &rPool : &sPool;
+                    } else {
+                        pool = !rPool.empty() ? &rPool : &sPool;
+                    }
+                    if (pool && !pool->empty()) {
+                        std::size_t pick = (*pool)[static_cast<std::size_t>(sh.uPick % pool->size())];
+                        if (hasLast[static_cast<std::size_t>(sIdx)] &&
+                            pick == lastTakeIdx[static_cast<std::size_t>(sIdx)] && pool->size() > 1) {
+                            pick = (*pool)[static_cast<std::size_t>((sh.uPick + 1ULL) % pool->size())];
+                        }
+                        sh.takeIndex = pick;
+                    }
                 }
             }
-            if (!sl.bodyLocked && !rPool.empty() && !hasRelated) {
-                // Pick the non-first hit with smallest uAlt (deterministic, variety-independent)
-                std::size_t bestHi = rHits[1];
-                for (std::size_t k = 2; k < rHits.size(); ++k) {
-                    if (hits[rHits[k]].uAlt < hits[bestHi].uAlt) bestHi = rHits[k];
+            lastTakeIdx[static_cast<std::size_t>(sIdx)] = sh.takeIndex;
+            hasLast[static_cast<std::size_t>(sIdx)] = true;
+        }
+        if (v >= cfg.minVarVarietyThreshold && preservedMap.empty()) {
+            for (int s = 0; s < kKitSlotCount; ++s) {
+                const auto& sl = kit.slots[static_cast<std::size_t>(s)];
+                const auto& rHits = roleHitIndices[static_cast<std::size_t>(s)];
+                const auto& sPool = surfacePools[static_cast<std::size_t>(s)];
+                const auto& rPool = relatedPools[static_cast<std::size_t>(s)];
+                if (static_cast<int>(rHits.size()) < cfg.minVarHitThreshold) continue;
+                if (sPool.empty() && rPool.empty()) continue;
+                bool hasAnyAlt = false, hasRelated = false;
+                for (std::size_t hi : rHits) {
+                    const std::size_t ti = hits[hi].takeIndex;
+                    if (ti > 0 && ti < sl.takes.size()) {
+                        hasAnyAlt = true;
+                        if (sl.takes[ti].kind == TakeKind::RelatedBody) hasRelated = true;
+                    }
                 }
-                hits[bestHi].takeIndex = rPool[static_cast<std::size_t>(hits[bestHi].uPick % rPool.size())];
-            } else if (!hasAnyAlt) {
-                const auto& pool = (!sl.bodyLocked && !rPool.empty()) ? rPool : sPool;
-                std::size_t bestHi = rHits[1];
-                for (std::size_t k = 2; k < rHits.size(); ++k) {
-                    if (hits[rHits[k]].uAlt < hits[bestHi].uAlt) bestHi = rHits[k];
+                if (!sl.bodyLocked && !rPool.empty() && !hasRelated) {
+                    std::size_t bestHi = rHits[1];
+                    for (std::size_t k = 2; k < rHits.size(); ++k)
+                        if (hits[rHits[k]].uAlt < hits[bestHi].uAlt) bestHi = rHits[k];
+                    hits[bestHi].takeIndex = rPool[static_cast<std::size_t>(hits[bestHi].uPick % rPool.size())];
+                } else if (!hasAnyAlt) {
+                    const auto& pool = (!sl.bodyLocked && !rPool.empty()) ? rPool : sPool;
+                    std::size_t bestHi = rHits[1];
+                    for (std::size_t k = 2; k < rHits.size(); ++k)
+                        if (hits[rHits[k]].uAlt < hits[bestHi].uAlt) bestHi = rHits[k];
+                    hits[bestHi].takeIndex = pool[static_cast<std::size_t>(hits[bestHi].uPick % pool.size())];
                 }
-                hits[bestHi].takeIndex = pool[static_cast<std::size_t>(hits[bestHi].uPick % pool.size())];
+            }
+        }
+        return hits;
+    }
+
+    // ---------------- SOUND-P5.5 C1: takes-v2 Direct Target Share & History Allocator ----------------
+    const int numSections = std::max(1, (seq.bars + 3) / 4);
+
+    for (int s = 0; s < kKitSlotCount; ++s) {
+        const auto& sl = kit.slots[static_cast<std::size_t>(s)];
+        const auto& rHits = roleHitIndices[static_cast<std::size_t>(s)];
+        const auto& sPool = surfacePools[static_cast<std::size_t>(s)];
+        const auto& rPool = relatedPools[static_cast<std::size_t>(s)];
+        const int N = static_cast<int>(rHits.size());
+        if (N <= 1 || (sPool.empty() && rPool.empty())) continue;
+
+        const bool bLocked = sl.bodyLocked || sl.attackLocked;
+        const int minPrimary = (N >= 4) ? std::max(1, static_cast<int>(std::ceil(static_cast<double>(N) * 0.15))) : 1;
+
+        // Count already-preserved hits
+        int preservedRelated = 0;
+        int preservedSurface = 0;
+        for (std::size_t hi : rHits) {
+            if (!hitPreserved[hi]) continue;
+            const std::size_t ti = hits[hi].takeIndex;
+            if (ti > 0 && ti < sl.takes.size()) {
+                if (sl.takes[ti].kind == TakeKind::RelatedBody) ++preservedRelated;
+                else if (sl.takes[ti].kind == TakeKind::Surface) ++preservedSurface;
+            }
+        }
+
+        // 1. Target total RelatedBody hits = round(N * share(s, v)), NO extra alt-prob multiplication!
+        const double desiredBodyShare = targetBodyShareV2(s, v, cfg);
+        int targetRelated = 0;
+        if (!bLocked && !rPool.empty()) {
+            targetRelated = static_cast<int>(std::llround(static_cast<double>(N) * desiredBodyShare));
+            if (v >= 0.50 && N >= 4 && targetRelated < 1) targetRelated = 1;
+            targetRelated = std::min(targetRelated, std::max(0, N - minPrimary));
+        }
+        const int relatedShortfall =
+            (!bLocked && rPool.empty() && desiredBodyShare > 0.0)
+                ? std::min(std::max(0, N - minPrimary),
+                           static_cast<int>(std::llround(static_cast<double>(N) * desiredBodyShare)))
+                : 0;
+
+        // 2. Target total Surface hits = round((remaining - minPrimary) * 0.60 * v) + any RelatedBody shortfall
+        int targetSurface = 0;
+        if (!sPool.empty()) {
+            const int remForSurf = std::max(0, N - minPrimary - targetRelated);
+            targetSurface = static_cast<int>(std::llround(static_cast<double>(remForSurf) * 0.60 * v)) +
+                            relatedShortfall;
+            if (v >= 0.50 && N >= 4 && targetRelated == 0 && targetSurface < 1) targetSurface = 1;
+            targetSurface = std::min(targetSurface, remForSurf);
+        }
+
+        // Priority score for being assigned an alternative (higher = better alt slot; lower = keep Primary).
+        auto altPriority = [&](std::size_t hi) -> double {
+            const auto& sh = hits[hi];
+            if (sh.roleOrdinal == 0) return -1e9; // Hit 0 is ALWAYS Primary!
+            const std::int64_t barTick = sh.tick % rhythm::kTicksPerBar;
+            const std::int64_t secTick = sh.tick % rhythm::kTicksPerSection;
+            double score = 1.0 - std::clamp(sh.velocity, 0.0, 1.0); // weaker hits prefer alts!
+            // Keep Primary on strong Kick downbeats & main Snare backbeats (beats 2 & 4)
+            if (s == 0 && (barTick == 0 || sh.velocity >= 0.92)) score -= 0.45;
+            if (s == 1 && ((barTick == rhythm::kTicksPerQuarter || barTick == 3 * rhythm::kTicksPerQuarter) &&
+                           sh.velocity >= 0.88)) {
+                score -= 0.45;
+            }
+            // Prefer section transitions (last 2 beats of a 4-bar section or first beat of a new section)
+            if (secTick >= 3 * rhythm::kTicksPerBar + 2 * rhythm::kTicksPerQuarter) score += 0.30;
+            else if (sh.tick >= rhythm::kTicksPerSection && secTick < rhythm::kTicksPerQuarter) score += 0.20;
+            // Offbeat / ghost syncopation bonus
+            if (barTick % rhythm::kTicksPerQuarter != 0) score += 0.25;
+            // Deterministic tie-breaker (independent of variety)
+            score += (1.0 - sh.uAlt) * 0.15;
+            return score;
+        };
+
+        // 3. Distribute remaining RelatedBody quota proportionally across 4-bar sections (largest-remainder)!
+        std::vector<int> secTotal(static_cast<std::size_t>(numSections), 0);
+        std::vector<std::vector<std::size_t>> secAvail(static_cast<std::size_t>(numSections));
+        for (std::size_t hi : rHits) {
+            const int secIdx = std::clamp(static_cast<int>(hits[hi].tick / rhythm::kTicksPerSection),
+                                          0, numSections - 1);
+            ++secTotal[static_cast<std::size_t>(secIdx)];
+            if (!hitPreserved[hi] && hits[hi].roleOrdinal > 0) {
+                secAvail[static_cast<std::size_t>(secIdx)].push_back(hi);
+            }
+        }
+
+        const int needRelated = std::max(0, targetRelated - preservedRelated);
+        std::vector<int> secRelQuota(static_cast<std::size_t>(numSections), 0);
+        if (needRelated > 0) {
+            std::vector<std::pair<double, int>> rems;
+            int assigned = 0;
+            for (int sec = 0; sec < numSections; ++sec) {
+                const double exact = static_cast<double>(needRelated) *
+                                     static_cast<double>(secTotal[static_cast<std::size_t>(sec)]) /
+                                     static_cast<double>(N);
+                const int base = std::min(static_cast<int>(std::floor(exact)),
+                                          static_cast<int>(secAvail[static_cast<std::size_t>(sec)].size()));
+                secRelQuota[static_cast<std::size_t>(sec)] = base;
+                assigned += base;
+                rems.push_back({exact - std::floor(exact), sec});
+            }
+            std::sort(rems.begin(), rems.end(), [](const auto& a, const auto& b) {
+                if (std::abs(a.first - b.first) > 1e-9) return a.first > b.first;
+                return a.second < b.second;
+            });
+            for (const auto& [remVal, sec] : rems) {
+                if (assigned >= needRelated) break;
+                if (secRelQuota[static_cast<std::size_t>(sec)] <
+                    static_cast<int>(secAvail[static_cast<std::size_t>(sec)].size())) {
+                    ++secRelQuota[static_cast<std::size_t>(sec)];
+                    ++assigned;
+                }
+            }
+            // If any section capped out, spill remaining quota to sections with free hits
+            for (int sec = 0; sec < numSections && assigned < needRelated; ++sec) {
+                while (assigned < needRelated &&
+                       secRelQuota[static_cast<std::size_t>(sec)] <
+                           static_cast<int>(secAvail[static_cast<std::size_t>(sec)].size())) {
+                    ++secRelQuota[static_cast<std::size_t>(sec)];
+                    ++assigned;
+                }
+            }
+        }
+
+        // Tag which hits are assigned RelatedBody vs Surface vs Primary
+        // 0 = Primary, 1 = Surface, 2 = RelatedBody
+        std::vector<int> hitKindPlan(rHits.size(), 0);
+        std::unordered_map<std::size_t, std::size_t> hiToLocal;
+        for (std::size_t li = 0; li < rHits.size(); ++li) hiToLocal[rHits[li]] = li;
+
+        for (int sec = 0; sec < numSections; ++sec) {
+            auto cands = secAvail[static_cast<std::size_t>(sec)];
+            std::sort(cands.begin(), cands.end(), [&](std::size_t a, std::size_t b) {
+                const double pa = altPriority(a), pb = altPriority(b);
+                if (std::abs(pa - pb) > 1e-9) return pa > pb;
+                return hits[a].roleOrdinal < hits[b].roleOrdinal;
+            });
+            const int q = secRelQuota[static_cast<std::size_t>(sec)];
+            for (int k = 0; k < q && k < static_cast<int>(cands.size()); ++k) {
+                hitKindPlan[hiToLocal[cands[static_cast<std::size_t>(k)]]] = 2;
+            }
+        }
+
+        const int needSurface = std::max(0, targetSurface - preservedSurface);
+        if (needSurface > 0) {
+            std::vector<std::size_t> remCands;
+            for (std::size_t li = 0; li < rHits.size(); ++li) {
+                const std::size_t hi = rHits[li];
+                if (hitPreserved[hi] || hits[hi].roleOrdinal == 0 || hitKindPlan[li] != 0) continue;
+                remCands.push_back(hi);
+            }
+            std::sort(remCands.begin(), remCands.end(), [&](std::size_t a, std::size_t b) {
+                const double pa = altPriority(a), pb = altPriority(b);
+                if (std::abs(pa - pb) > 1e-9) return pa > pb;
+                return hits[a].roleOrdinal < hits[b].roleOrdinal;
+            });
+            for (int k = 0; k < needSurface && k < static_cast<int>(remCands.size()); ++k) {
+                hitKindPlan[hiToLocal[remCands[static_cast<std::size_t>(k)]]] = 1;
+            }
+        }
+
+        // 4. Assign concrete takes chronologically with history (4/4/8/8), unused-Body preference on new section,
+        //    no consecutive identical alt when another exists, and affinity*(unused?1.5:1)/(1+recentCount)!
+        const std::size_t histCap = static_cast<std::size_t>(std::max(1, cfg.recentHistory[static_cast<std::size_t>(s)]));
+        std::deque<std::string> recentBodies;
+        std::deque<std::string> recentPlans;
+        std::unordered_set<std::string> usedBodyIds{sl.plan.bodyId};
+        std::unordered_set<std::string> usedPlanIds{sl.plan.planId};
+        std::string lastAltPlan;
+        int prevSec = -1;
+        bool newSectionFreshBodyUsed = true;
+
+        auto pickWeightedFromPool = [&](const std::vector<std::size_t>& pool, bool isRelated,
+                                        bool preferUnusedBody, std::uint64_t uPick) -> std::size_t {
+            if (pool.size() == 1) return pool[0];
+            std::vector<std::size_t> filtered;
+            for (std::size_t ti : pool) {
+                if (sl.takes[ti].plan.planId != lastAltPlan) filtered.push_back(ti);
+            }
+            if (filtered.empty()) filtered = pool;
+
+            if (isRelated && preferUnusedBody) {
+                std::vector<std::size_t> unusedPool;
+                for (std::size_t ti : filtered) {
+                    if (!usedBodyIds.contains(sl.takes[ti].plan.bodyId)) unusedPool.push_back(ti);
+                }
+                if (!unusedPool.empty()) filtered = std::move(unusedPool);
+            }
+
+            std::vector<double> weights;
+            weights.reserve(filtered.size());
+            double wSum = 0.0;
+            for (std::size_t ti : filtered) {
+                const auto& tk = sl.takes[ti];
+                const bool unused = isRelated ? !usedBodyIds.contains(tk.plan.bodyId)
+                                              : !usedPlanIds.contains(tk.plan.planId);
+                int recCnt = 0;
+                if (isRelated) {
+                    for (const auto& b : recentBodies) if (b == tk.plan.bodyId) ++recCnt;
+                } else {
+                    for (const auto& p : recentPlans) if (p == tk.plan.planId) ++recCnt;
+                }
+                const double aff = std::max(0.05, tk.affinity > 0.0 ? tk.affinity : (1.0 - tk.distance));
+                const double w = aff * (unused ? 1.5 : 1.0) / (1.0 + static_cast<double>(recCnt));
+                weights.push_back(w);
+                wSum += w;
+            }
+            if (wSum <= 1e-12) {
+                return filtered[static_cast<std::size_t>(uPick % filtered.size())];
+            }
+            const double r = u64ToUnit(uPick) * wSum;
+            double acc = 0.0;
+            for (std::size_t i = 0; i < filtered.size(); ++i) {
+                acc += weights[i];
+                if (r <= acc || i + 1 == filtered.size()) return filtered[i];
+            }
+            return filtered.back();
+        };
+
+        for (std::size_t li = 0; li < rHits.size(); ++li) {
+            const std::size_t hi = rHits[li];
+            auto& sh = hits[hi];
+            const int curSec = std::clamp(static_cast<int>(sh.tick / rhythm::kTicksPerSection),
+                                          0, numSections - 1);
+            if (curSec != prevSec) {
+                prevSec = curSec;
+                newSectionFreshBodyUsed = (curSec == 0);
+            }
+
+            if (!hitPreserved[hi]) {
+                if (hitKindPlan[li] == 2 && !rPool.empty()) {
+                    sh.takeIndex = pickWeightedFromPool(rPool, true, !newSectionFreshBodyUsed, sh.uPick);
+                    if (!usedBodyIds.contains(sl.takes[sh.takeIndex].plan.bodyId)) {
+                        newSectionFreshBodyUsed = true;
+                    }
+                } else if (hitKindPlan[li] == 1 && !sPool.empty()) {
+                    sh.takeIndex = pickWeightedFromPool(sPool, false, false, sh.uPick);
+                } else {
+                    sh.takeIndex = 0;
+                }
+            }
+
+            const auto& chosenTk = sl.takes[sh.takeIndex];
+            if (sh.takeIndex > 0) {
+                lastAltPlan = chosenTk.plan.planId;
+                usedBodyIds.insert(chosenTk.plan.bodyId);
+                usedPlanIds.insert(chosenTk.plan.planId);
+                recentBodies.push_back(chosenTk.plan.bodyId);
+                if (recentBodies.size() > histCap) recentBodies.pop_front();
+                recentPlans.push_back(chosenTk.plan.planId);
+                if (recentPlans.size() > histCap) recentPlans.pop_front();
+            } else {
+                lastAltPlan.clear();
             }
         }
     }
@@ -916,14 +1475,17 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
                      rendering::AssemblyVersion assembly, rendering::ShapeVersion shape,
                      const rendering::ShotPlan* preservePlan, KitSlot& slot,
                      PreparationService& preparation, core::CancelToken* cancel,
-                     const rendering::ImprintSettings& imprint = {}) {
+                     const rendering::ImprintSettings& imprint = {},
+                     const rendering::MacroSettings* xyBias = nullptr) {
     slot.candidateId = body.id;
+    const bool bLocked = slot.bodyLocked || slot.attackLocked;
     if (assembly == rendering::AssemblyVersion::SingleV0 || !body.sourceFeatures.hasDetailedFeatures) {
         slot.plan = rendering::ShotPlan{};
         slot.plan.bodyId = body.id;
         slot.plan.assemblyVersion = std::string(rendering::kAssemblySingle);
         slot.plan.roleIndex = slotIdx;
-        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.plan.bodyLocked = bLocked;
+        slot.plan.attackLocked = slot.attackLocked;
         slot.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
                                                     idx.endSourceFrame, idx.engineHz, slot.plan);
         if (shape == rendering::ShapeVersion::ShapeV1 || imprint.active()) {
@@ -934,19 +1496,24 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
         }
     } else if (preservePlan && preservePlan->bodyId == body.id && planValidForIndex(*preservePlan, idx)) {
         rendering::ShotPlan p = *preservePlan;
-        p.bodyLocked = slot.bodyLocked;
+        p.bodyLocked = bLocked;
+        p.attackLocked = slot.attackLocked;
         p.roleIndex = slotIdx;
         slot.shot = preparation.prepareAssembled(reader, idx, p, macros, cancel, 0, {}, shape, imprint);
         slot.plan = slot.shot->plan.planId.empty() ? p : slot.shot->plan;
-        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.plan.bodyLocked = bLocked;
+        slot.plan.attackLocked = slot.attackLocked;
         slot.surfaceRevision = slot.plan.surfaceRevision;
     } else {
-        auto planned = rendering::planShot(idx, body, slotIdx, kitSeed, slot.surfaceRevision, false, nullptr);
-        planned.plan.bodyLocked = slot.bodyLocked;
+        auto planned = rendering::planShot(idx, body, slotIdx, kitSeed, slot.surfaceRevision, false,
+                                           nullptr, {}, xyBias);
+        planned.plan.bodyLocked = bLocked;
+        planned.plan.attackLocked = slot.attackLocked;
         slot.shot = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
                                                  planned.fallbacks, shape, imprint);
         slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
-        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.plan.bodyLocked = bLocked;
+        slot.plan.attackLocked = slot.attackLocked;
         slot.surfaceRevision = slot.plan.surfaceRevision;
     }
     slot.filled = (slot.shot && slot.shot->peak > 1e-8);
@@ -963,9 +1530,12 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                          const std::array<bool, kKitSlotCount> &bodyLocks,
                          const std::array<std::optional<rendering::ShotPlan>, kKitSlotCount> &forcedPlans,
                          rendering::ShapeVersion shape, bool preserveExisting,
-                         const rendering::ImprintSettings& imprint) {
+                         const rendering::ImprintSettings& imprint,
+                         const std::array<bool, kKitSlotCount>& attackLocks,
+                         bool applyMaterialXyBias) {
     PreparationService local;
     auto &preparation = service ? *service : local;
+    const rendering::MacroSettings* xyBiasPtr = (applyMaterialXyBias && !preserveExisting) ? &macros : nullptr;
     ActiveKit kit;
     kit.sourceFingerprint = reader.info().contentFingerprint;
     kit.firstSourceFrame = idx.firstSourceFrame;
@@ -993,8 +1563,10 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
             return;
         }
         dst.takes.clear();
+        const bool bLocked = dst.bodyLocked || dst.attackLocked;
         for (const auto& t : prev->takes) {
-            if (t.kind == TakeKind::RelatedBody && dst.bodyLocked) continue;
+            if (t.kind == TakeKind::RelatedBody && bLocked) continue;
+            if (t.kind == TakeKind::Surface && dst.attackLocked && t.plan.layers[1] != dst.plan.layers[1]) continue;
             Take cp = t;
             cp.shot.reset(); // lazily hydrated with current macros in prepareLoopTakes
             dst.takes.push_back(std::move(cp));
@@ -1002,28 +1574,29 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         ensurePrimaryTake(dst);
     };
 
-    // Pass 1: reserve forced plans, forced IDs, full-locked/preserved slots, and body-locked slots FIRST.
+    // Pass 1: reserve forced plans, forced IDs, full-locked/preserved slots, and body/attack-locked slots FIRST.
     for (int s = 0; s < kKitSlotCount; ++s) {
         if (cancel) cancel->throwIfCancelled();
         auto& slot = kit.slots[static_cast<std::size_t>(s)];
         slot.role = kRoles[static_cast<std::size_t>(s)];
         slot.locked = slotLocks[static_cast<std::size_t>(s)];
-        slot.bodyLocked = bodyLocks[static_cast<std::size_t>(s)] ||
-                          (previous && previous->sourceFingerprint == kit.sourceFingerprint &&
-                           previous->slots[static_cast<std::size_t>(s)].bodyLocked);
-
-        const auto& forcedPlanOpt = forcedPlans[static_cast<std::size_t>(s)];
         const bool samePrevSource = (previous && previous->sourceFingerprint == kit.sourceFingerprint);
         const auto* prevSlot = samePrevSource ? &previous->slots[static_cast<std::size_t>(s)] : nullptr;
+        slot.attackLocked = attackLocks[static_cast<std::size_t>(s)] || (prevSlot && prevSlot->attackLocked);
+        slot.bodyLocked = bodyLocks[static_cast<std::size_t>(s)] || slot.attackLocked ||
+                          (prevSlot && prevSlot->bodyLocked);
+
+        const auto& forcedPlanOpt = forcedPlans[static_cast<std::size_t>(s)];
 
         if (forcedPlanOpt.has_value() && planValidForIndex(*forcedPlanOpt, idx) &&
             idToIdx.contains(forcedPlanOpt->bodyId)) {
             const std::size_t ci = idToIdx[forcedPlanOpt->bodyId];
             slot.surfaceRevision = forcedPlanOpt->surfaceRevision;
             slot.slotRevision = prevSlot ? prevSlot->slotRevision : 0;
-            slot.bodyLocked = forcedPlanOpt->bodyLocked || slot.bodyLocked;
+            slot.attackLocked = forcedPlanOpt->attackLocked || slot.attackLocked;
+            slot.bodyLocked = forcedPlanOpt->bodyLocked || slot.bodyLocked || slot.attackLocked;
             prepareSlotShot(reader, idx, idx.candidates[ci], s, macros, kitSeed, assembly, shape,
-                            &(*forcedPlanOpt), slot, preparation, cancel, imprint);
+                            &(*forcedPlanOpt), slot, preparation, cancel, imprint, nullptr);
             if (prevSlot && prevSlot->candidateId == slot.candidateId && prevSlot->plan.planId == slot.plan.planId) {
                 preserveSlotTakes(slot, prevSlot);
             } else {
@@ -1055,7 +1628,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
             slot.surfaceRevision = prevSlot->surfaceRevision;
             slot.slotRevision = prevSlot->slotRevision;
             keepTakesFromPrev = true;
-        } else if (prevSlot && slot.bodyLocked && !prevSlot->candidateId.empty()) {
+        } else if (prevSlot && (slot.bodyLocked || slot.attackLocked) && !prevSlot->candidateId.empty()) {
             keepId = prevSlot->candidateId;
             slot.surfaceRevision = prevSlot->surfaceRevision;
             slot.slotRevision = prevSlot->slotRevision;
@@ -1072,8 +1645,13 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
             const auto& c = idx.candidates[ci];
             if (rerollSurfaceOnly && prevSlot) {
                 const std::uint64_t nextSurfRev = prevSlot->surfaceRevision + 1;
-                auto planned = rendering::planShot(idx, c, s, kitSeed, nextSurfRev, true, &prevSlot->plan);
+                rendering::ShotPlan prevLockedPlan = prevSlot->plan;
+                prevLockedPlan.bodyLocked = true;
+                prevLockedPlan.attackLocked = slot.attackLocked;
+                auto planned = rendering::planShot(idx, c, s, kitSeed, nextSurfRev, true, &prevLockedPlan,
+                                                   {}, xyBiasPtr);
                 planned.plan.bodyLocked = true;
+                planned.plan.attackLocked = slot.attackLocked;
                 const bool changed = (planned.plan.planId != prevSlot->plan.planId);
                 slot.surfaceRevision = changed ? nextSurfRev : prevSlot->surfaceRevision;
                 slot.slotRevision = changed ? (prevSlot->slotRevision + 1) : prevSlot->slotRevision;
@@ -1082,6 +1660,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                                                          planned.fallbacks, shape, imprint);
                 slot.plan = slot.shot->plan.planId.empty() ? planned.plan : slot.shot->plan;
                 slot.plan.bodyLocked = true;
+                slot.plan.attackLocked = slot.attackLocked;
                 slot.plan.surfaceRevision = slot.surfaceRevision;
                 slot.filled = (slot.shot && slot.shot->peak > 1e-8);
                 if (changed) {
@@ -1092,7 +1671,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                 }
             } else {
                 prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, shape, preservePlan, slot,
-                                preparation, cancel, imprint);
+                                preparation, cancel, imprint, preservePlan ? nullptr : xyBiasPtr);
                 if (keepTakesFromPrev) {
                     preserveSlotTakes(slot, prevSlot);
                 } else {
@@ -1106,7 +1685,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         }
     }
 
-    // Pass 2: select remaining unlocked slots by role affinity + timbre-group diversity (within 0.15 affinity band).
+    // Pass 2: select remaining unlocked slots by role affinity (+ optional XY bias on explicit New Kit!) + diversity.
     for (int s = 0; s < kKitSlotCount; ++s) {
         if (slotAssigned[static_cast<std::size_t>(s)]) continue;
         if (cancel) cancel->throwIfCancelled();
@@ -1116,14 +1695,21 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         const bool samePrevSource = (previous && previous->sourceFingerprint == kit.sourceFingerprint);
         const auto* prevSlot = samePrevSource ? &previous->slots[static_cast<std::size_t>(s)] : nullptr;
 
-        std::vector<std::size_t> order(idx.candidates.size());
-        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::vector<std::size_t> order;
+        order.reserve(idx.candidates.size());
+        for (std::size_t i = 0; i < idx.candidates.size(); ++i) {
+            // B2: prefer raw bodies over same-region residuals for primary slots
+            if (idx.candidates[i].componentKind == analysis::ComponentKind::Raw) order.push_back(i);
+        }
+        if (order.empty()) {
+            for (std::size_t i = 0; i < idx.candidates.size(); ++i) order.push_back(i);
+        }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return betterRoleRank(slot.role, idx.candidates[a], idx.candidates[b]);
+            return betterRoleRank(slot.role, idx.candidates[a], idx.candidates[b], xyBiasPtr);
         });
 
         const std::string prevId = prevSlot ? prevSlot->candidateId : "";
-        const double bestScore = roleScore(slot.role, idx.candidates[order.front()]);
+        const double bestScore = roleScore(slot.role, idx.candidates[order.front()], xyBiasPtr);
         const bool useDiversityBand = idx.candidates[order.front()].sourceFeatures.hasDetailedFeatures;
 
         std::vector<std::size_t> pool;
@@ -1134,7 +1720,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
                 const auto& c = idx.candidates[idxVal];
                 if (usedIds.contains(c.id)) continue;
                 if (!prevId.empty() && c.id == prevId && order.size() > 1) continue;
-                if (roleScore(slot.role, c) - bestScore > 0.15) break;
+                if (roleScore(slot.role, c, xyBiasPtr) - bestScore > 0.15) break;
                 if (isNearDuplicateOfAny(idx, idxVal, usedIndices)) continue;
                 pool.push_back(idxVal);
                 if (pool.size() >= topK) break;
@@ -1168,7 +1754,7 @@ ActiveKit buildActiveKit(const io::SourceReader &reader, const analysis::SourceI
         slot.slotRevision = (prevSlot && prevSlot->candidateId != c.id) ? (prevSlot->slotRevision + 1)
                                                                         : (prevSlot ? prevSlot->slotRevision : 0);
         prepareSlotShot(reader, idx, c, s, macros, kitSeed, assembly, shape, nullptr, slot, preparation,
-                        cancel, imprint);
+                        cancel, imprint, xyBiasPtr);
         slot.takes.clear();
         ensurePrimaryTake(slot);
         usedIds.insert(c.id);
@@ -1191,29 +1777,37 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                       rendering::ShapeVersion shape, PreparationService* service,
                       core::CancelToken* cancel, const std::vector<HitChoice>* preserveChoices,
                       bool keepExistingTakePlans, const VariationConfig& cfg,
-                      const rendering::ImprintSettings& imprint) {
+                      const rendering::ImprintSettings& imprint,
+                      const rhythm::ResolvedSequence* resolvedSequence) {
     PreparationService local;
     auto& preparation = service ? *service : local;
 
     kit.firstSourceFrame = idx.firstSourceFrame;
     kit.endSourceFrame = idx.endSourceFrame;
 
-    const double v = (variation == rendering::VariationVersion::TakesV1)
-                         ? rendering::validateVariety(variety)
-                         : 0.0;
+    const bool activeVar = (variation == rendering::VariationVersion::TakesV1 ||
+                            variation == rendering::VariationVersion::TakesV2);
+    const double v = activeVar ? rendering::validateVariety(variety) : 0.0;
+
+    std::array<std::unordered_set<std::string>, kKitSlotCount> rejectedPlanIds{};
 
     // Ensure Primary take is always synced, and if v == 0 perform ZERO extra preparations!
     for (int s = 0; s < kKitSlotCount; ++s) {
         auto& sl = kit.slots[static_cast<std::size_t>(s)];
         ensurePrimaryTake(sl);
         if (v <= 0.0) continue;
-        if (sl.bodyLocked) {
-            std::erase_if(sl.takes, [](const Take& t) { return t.kind == TakeKind::RelatedBody; });
+        if (sl.bodyLocked || sl.attackLocked) {
+            std::erase_if(sl.takes, [&](const Take& t) {
+                if (t.kind == TakeKind::RelatedBody) return true;
+                if (sl.attackLocked && t.kind == TakeKind::Surface && t.plan.layers[1] != sl.plan.layers[1])
+                    return true;
+                return false;
+            });
             ensurePrimaryTake(sl);
         }
         // Plan candidate takes once per slot unless caller explicitly keeps existing/locked take plans.
         if (!keepExistingTakePlans && !sl.locked && sl.takes.size() <= 1 && sl.filled) {
-            planSlotTakes(idx, kit, s, kitSeed, assembly, cfg, sl);
+            planSlotTakes(idx, kit, s, kitSeed, assembly, variation, cfg, sl, &rejectedPlanIds[static_cast<std::size_t>(s)]);
         }
     }
 
@@ -1222,13 +1816,36 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
         return;
     }
 
-    const auto events = rhythm::expandPatternEvents(pattern, kit.sampleRate, bpmMilli, bars);
+    const rhythm::ResolvedSequence ownedSeq =
+        resolvedSequence ? *resolvedSequence : buildLegacySequence(pattern, bars);
+    const core::Frame totalFrames = rhythm::calculateLoopFrames(kit.sampleRate, bpmMilli, bars);
 
-    // Lazily prepare ONLY the unique takes actually selected by `selectLoopHits`.
-    // Discard any take that resolves to silent, duplicate planId, near-identical PCM, or fails rendered guard.
-    for (int pass = 0; pass < 10; ++pass) {
+    // SOUND-P5.5 A3: Maintain pre-P5 shots per slot so dedup runs at the EXACT pre-P5 stage
+    // EVEN WHEN imprint.active()! Level-only duplicates are rejected and refilled with next valid candidate.
+    std::array<std::unordered_map<std::string, std::shared_ptr<const rendering::PreparedShot>>, kKitSlotCount>
+        preP5Cache{};
+
+    auto getPreP5Shot = [&](int s, const rendering::ShotPlan& plan,
+                            const std::array<std::optional<rendering::LayerPick>, 4>& fb,
+                            const std::shared_ptr<const rendering::PreparedShot>& existingShot)
+        -> std::shared_ptr<const rendering::PreparedShot> {
+        const std::string key = !plan.planId.empty() ? plan.planId : plan.bodyId;
+        auto& mp = preP5Cache[static_cast<std::size_t>(s)];
+        if (auto it = mp.find(key); it != mp.end()) return it->second;
+        if (!imprint.active() && existingShot && existingShot->settings == macros &&
+            existingShot->shapeVersion == rendering::shapeVersionString(shape)) {
+            mp.emplace(key, existingShot);
+            return existingShot;
+        }
+        auto sh = preparation.prepareAssembled(reader, idx, plan, macros, cancel, 0, fb, shape,
+                                               rendering::ImprintSettings{});
+        if (sh) mp.emplace(key, sh);
+        return sh;
+    };
+
+    for (int pass = 0; pass < 12; ++pass) {
         if (cancel) cancel->throwIfCancelled();
-        const auto selected = selectLoopHits(kit, pattern, events, v, variation, preserveChoices, cfg);
+        const auto selected = selectLoopHits(kit, ownedSeq, totalFrames, v, variation, preserveChoices, cfg);
 
         std::array<std::unordered_set<std::size_t>, kKitSlotCount> neededIndices{};
         for (const auto& sh : selected) {
@@ -1241,10 +1858,15 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
         for (int s = 0; s < kKitSlotCount; ++s) {
             auto& sl = kit.slots[static_cast<std::size_t>(s)];
             if (!sl.filled || !sl.shot) continue;
+
+            // Ensure Primary pre-P5 shot is cached for A3 comparison!
+            const auto primaryPreP5 = getPreP5Shot(s, sl.plan, {}, sl.shot);
+
             std::vector<std::size_t> toDrop;
             for (std::size_t ti : neededIndices[static_cast<std::size_t>(s)]) {
                 if (cancel) cancel->throwIfCancelled();
                 auto& t = sl.takes[ti];
+                const std::string origPid = t.plan.planId;
                 const std::string wantImpVer = std::string(rendering::imprintVersionString(imprint.version));
                 const double wantImpAmt = imprint.active() ? imprint.amount : 0.0;
                 const bool shotMatchesP5 =
@@ -1253,50 +1875,65 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                     ((!imprint.active() && t.shot->imprintReport.amount <= 1e-9) ||
                      (imprint.active() && t.shot->imprintReport.imprintVersion == wantImpVer &&
                       std::abs(t.shot->imprintReport.amount - wantImpAmt) <= 1e-9));
-                if (shotMatchesP5) continue; // already prepared with matching P3 + P5 key!
+                if (shotMatchesP5) continue;
 
                 if (!planValidForIndex(t.plan, idx)) {
+                    if (!origPid.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(origPid);
                     toDrop.push_back(ti);
                     continue;
                 }
-                // SOUND-P5 §5: Keep P4 duplicate & rendered-guard checks on PRE-P5 PCM!
-                const auto preP5Shot = preparation.prepareAssembled(
-                    reader, idx, t.plan, macros, cancel, 0, t.fallbacks, shape,
-                    rendering::ImprintSettings{});
+
+                // Always prepare & compare at PRE-P5 stage (even when imprint.active() — SOUND-P5.5 A3)!
+                const auto preP5Shot = getPreP5Shot(s, t.plan, t.fallbacks, nullptr);
                 if (!preP5Shot || preP5Shot->peak <= 1e-8 || preP5Shot->activeRms <= 1e-6) {
+                    if (!origPid.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(origPid);
                     toDrop.push_back(ti);
                     continue;
                 }
                 const rendering::ShotPlan resolvedPlan =
                     preP5Shot->plan.planId.empty() ? t.plan : preP5Shot->plan;
 
-                // Reject duplicate resolved planId or near-identical pre-P5 PCM vs Primary / validated takes.
+                // Compare against Primary & every validated take at PRE-P5 stage (planId + interval + level-matched PCM!)
                 bool duplicate = false;
                 for (std::size_t oi = 0; oi < sl.takes.size(); ++oi) {
                     if (oi == ti) continue;
                     const auto& other = sl.takes[oi];
-                    if (!other.shot) continue;
+                    if (oi > 0 && !other.shot) continue;
                     if (!resolvedPlan.planId.empty() && resolvedPlan.planId == other.plan.planId) {
                         duplicate = true;
                         break;
                     }
-                    if (!imprint.active() && isNearIdenticalShotPcm(*preP5Shot, *other.shot)) {
+                    // Same Body interval + identical auxiliary layers => duplicate
+                    if (resolvedPlan.layers[0].has_value() && other.plan.layers[0].has_value() &&
+                        resolvedPlan.layers[0]->first == other.plan.layers[0]->first &&
+                        resolvedPlan.layers[0]->end == other.plan.layers[0]->end &&
+                        resolvedPlan.layers[0]->componentKind == other.plan.layers[0]->componentKind &&
+                        resolvedPlan.layers[1] == other.plan.layers[1] &&
+                        resolvedPlan.layers[2] == other.plan.layers[2] &&
+                        resolvedPlan.layers[3] == other.plan.layers[3]) {
+                        duplicate = true;
+                        break;
+                    }
+                    const auto otherPre = (oi == 0) ? primaryPreP5 : getPreP5Shot(s, other.plan, other.fallbacks, other.shot);
+                    if (otherPre && isNearIdenticalShotPcm(*preP5Shot, *otherPre)) {
                         duplicate = true;
                         break;
                     }
                 }
                 if (duplicate) {
+                    if (!origPid.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(origPid);
+                    if (!resolvedPlan.planId.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(resolvedPlan.planId);
                     toDrop.push_back(ti);
                     continue;
                 }
                 if (t.kind == TakeKind::RelatedBody) {
-                    const double maxBodyDist = cfg.bodyDistBase + cfg.bodyDistSlope * v;
-                    const auto primaryPreP5 =
-                        imprint.active()
-                            ? preparation.prepareAssembled(reader, idx, sl.plan, macros, cancel, 0, {},
-                                                           shape, rendering::ImprintSettings{})
-                            : sl.shot;
+                    const double distScale = (variation == rendering::VariationVersion::TakesV2)
+                                                 ? cfg.roleDistScale[static_cast<std::size_t>(s)]
+                                                 : 1.0;
+                    const double maxBodyDist = (cfg.bodyDistBase + cfg.bodyDistSlope * v) * distScale;
                     if (primaryPreP5 && !passesRenderedGuard(sl.role, *primaryPreP5, *preP5Shot, maxBodyDist)) {
+                        if (!origPid.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(origPid);
+                        if (!resolvedPlan.planId.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(resolvedPlan.planId);
                         toDrop.push_back(ti);
                         continue;
                     }
@@ -1313,6 +1950,7 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                                                        t.fallbacks, shape, imprint, prefEnv)
                         : preP5Shot;
                 if (!candShot || candShot->peak <= 1e-8 || candShot->activeRms <= 1e-6) {
+                    if (!origPid.empty()) rejectedPlanIds[static_cast<std::size_t>(s)].insert(origPid);
                     toDrop.push_back(ti);
                     continue;
                 }
@@ -1324,6 +1962,11 @@ void prepareLoopTakes(const io::SourceReader& reader, const analysis::SourceInde
                 std::sort(toDrop.rbegin(), toDrop.rend());
                 for (std::size_t idxDrop : toDrop) {
                     sl.takes.erase(sl.takes.begin() + static_cast<std::ptrdiff_t>(idxDrop));
+                }
+                // A3: Refill rejected take slots with next valid candidates (never re-picking rejectedPlanIds)!
+                if (!keepExistingTakePlans && !sl.locked) {
+                    planSlotTakes(idx, kit, s, kitSeed, assembly, variation, cfg, sl,
+                                  &rejectedPlanIds[static_cast<std::size_t>(s)], true);
                 }
                 removedAny = true;
             }
@@ -1339,9 +1982,11 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
                         rhythm::SlotRole role, ActiveKit &kit, core::ErrorCode &outCode,
                         std::string &outReason, PreparationService *service,
                         core::CancelToken *cancel, rendering::ShapeVersion shape,
-                        const rendering::ImprintSettings& imprint) {
+                        const rendering::ImprintSettings& imprint,
+                        bool applyMaterialXyBias) {
     PreparationService local;
     auto &preparation = service ? *service : local;
+    const rendering::MacroSettings* xyBiasPtr = applyMaterialXyBias ? &macros : nullptr;
     const int sIdx = static_cast<int>(role);
     auto& slot = kit.slots[static_cast<std::size_t>(sIdx)];
     if (slot.locked) {
@@ -1368,15 +2013,21 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
     }
 
     // Try up to 4 deterministic revisions to find an actually different audible surface combination!
+    // Honors slot.attackLocked (preserving Body & Attack verbatim — C2).
     const std::string prevPlanId = slot.plan.planId;
+    rendering::ShotPlan prevPlan = slot.plan;
+    prevPlan.bodyLocked = slot.bodyLocked || slot.attackLocked;
+    prevPlan.attackLocked = slot.attackLocked;
     for (std::uint64_t step = 1; step <= 4; ++step) {
         if (cancel) cancel->throwIfCancelled();
         const std::uint64_t candRev = slot.surfaceRevision + step;
-        auto planned = rendering::planShot(idx, *bodyCand, sIdx, kitSeed, candRev, true, &slot.plan);
+        auto planned = rendering::planShot(idx, *bodyCand, sIdx, kitSeed, candRev, true, &prevPlan,
+                                           {}, xyBiasPtr);
         if (planned.plan.planId == prevPlanId || !planned.plan.hasAuxiliaryLayers()) {
             continue;
         }
-        planned.plan.bodyLocked = slot.bodyLocked;
+        planned.plan.bodyLocked = slot.bodyLocked || slot.attackLocked;
+        planned.plan.attackLocked = slot.attackLocked;
         auto assembled = preparation.prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
                                                       planned.fallbacks, shape, imprint);
         if (!assembled || assembled->peak <= 1e-8) continue;
@@ -1385,7 +2036,8 @@ bool replaceSlotSurface(const io::SourceReader &reader, const analysis::SourceIn
 
         slot.shot = std::move(assembled);
         slot.plan = slot.shot->plan;
-        slot.plan.bodyLocked = slot.bodyLocked;
+        slot.plan.bodyLocked = slot.bodyLocked || slot.attackLocked;
+        slot.plan.attackLocked = slot.attackLocked;
         slot.surfaceRevision = candRev;
         slot.slotRevision += 1;
         slot.plan.surfaceRevision = candRev;
@@ -1412,9 +2064,11 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
                           core::ErrorCode &outCode, std::string &outReason, PreparationService *service,
                           core::CancelToken *cancel, rendering::AssemblyVersion assembly,
                           rendering::ShapeVersion shape,
-                          const rendering::ImprintSettings& imprint) {
+                          const rendering::ImprintSettings& imprint,
+                          bool applyMaterialXyBias) {
     PreparationService local;
     auto &preparation = service ? *service : local;
+    const rendering::MacroSettings* xyBiasPtr = applyMaterialXyBias ? &macros : nullptr;
     const int sIdx = static_cast<int>(role);
     auto& slot = kit.slots[static_cast<std::size_t>(sIdx)];
     if (slot.locked) {
@@ -1422,9 +2076,9 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
         outReason = "Slot is locked";
         return false;
     }
-    if (slot.bodyLocked) {
+    if (slot.bodyLocked || slot.attackLocked) {
         return replaceSlotSurface(reader, idx, macros, kitSeed, role, kit, outCode, outReason,
-                                  &preparation, cancel, shape, imprint);
+                                  &preparation, cancel, shape, imprint, applyMaterialXyBias);
     }
     if (idx.candidates.size() <= 1) {
         outCode = core::ErrorCode::NoAlternative;
@@ -1450,11 +2104,12 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
         }
     }
 
-    // Rank all eligible candidates (excluding current slot ID and other locked slots' IDs) by role affinity!
+    // Rank all eligible raw candidates (excluding current slot ID and other locked slots' IDs) by role affinity!
     std::vector<std::size_t> ranked;
     for (std::size_t i = 0; i < idx.candidates.size(); ++i) {
         const auto& cid = idx.candidates[i].id;
         if (cid == slot.candidateId || lockedOtherIds.contains(cid)) continue;
+        if (idx.candidates[i].componentKind == analysis::ComponentKind::Residual) continue;
         ranked.push_back(i);
     }
     if (ranked.empty()) {
@@ -1467,14 +2122,13 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     std::vector<std::size_t> alts;
     if (useRolePool) {
         std::sort(ranked.begin(), ranked.end(), [&](std::size_t a, std::size_t b) {
-            return betterRoleRank(role, idx.candidates[a], idx.candidates[b]);
+            return betterRoleRank(role, idx.candidates[a], idx.candidates[b], xyBiasPtr);
         });
-        const double bestScore = roleScore(role, idx.candidates[ranked.front()]);
+        const double bestScore = roleScore(role, idx.candidates[ranked.front()], xyBiasPtr);
         const std::size_t topK = std::min<std::size_t>(ranked.size(), 6);
-        // Prefer unused & non-duplicate timbre group within 0.15 affinity band
         for (std::size_t ci : ranked) {
             if (otherUsedIds.contains(idx.candidates[ci].id)) continue;
-            if (roleScore(role, idx.candidates[ci]) - bestScore > 0.15) break;
+            if (roleScore(role, idx.candidates[ci], xyBiasPtr) - bestScore > 0.15) break;
             if (isNearDuplicateOfAny(idx, ci, otherUsedIndices)) continue;
             alts.push_back(ci);
             if (alts.size() >= topK) break;
@@ -1504,7 +2158,7 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     slot.surfaceRevision = 0;
     slot.slotRevision += 1;
     prepareSlotShot(reader, idx, chosen, sIdx, macros, kitSeed, assembly, shape, nullptr, slot,
-                    preparation, cancel, imprint);
+                    preparation, cancel, imprint, xyBiasPtr);
     slot.takes.clear();
     ensurePrimaryTake(slot);
     int filled = 0;
@@ -1516,6 +2170,65 @@ bool replaceSingleKitSlot(const io::SourceReader &reader, const analysis::Source
     return true;
 }
 
+drum::Channels renderSingleStemFromLoop(const LoopRenderResult& loop, int slotIndex) {
+    const int chs = std::clamp(loop.channels, 1, 2);
+    const core::Frame totalFrames = std::max<core::Frame>(1, loop.outputFrames);
+    drum::Channels stem(static_cast<std::size_t>(chs),
+                        drum::Signal(static_cast<std::size_t>(totalFrames), 0.0));
+    if (slotIndex < 0 || slotIndex >= kKitSlotCount) return stem;
+    const auto& sl = loop.kit.slots[static_cast<std::size_t>(slotIndex)];
+    if (!sl.filled || !sl.shot || sl.shot->pcm.empty()) return stem;
+
+    std::map<std::pair<std::string, int>, drum::Channels> shapedCache;
+    const double v = (loop.variationVersion == rendering::kVariationTakes ||
+                      loop.variationVersion == rendering::kVariationTakesV2)
+                         ? std::clamp(loop.variety, 0.0, 1.0)
+                         : 0.0;
+
+    for (const auto& hc : loop.hitChoices) {
+        if (static_cast<int>(hc.role) != slotIndex || hc.velocity <= 0.0) continue;
+        const Take* foundTake = nullptr;
+        for (const auto& t : sl.takes) {
+            if (!hc.planId.empty() && t.plan.planId == hc.planId) { foundTake = &t; break; }
+            if (t.id == hc.takeId) { foundTake = &t; break; }
+        }
+        const auto& shot = (foundTake && foundTake->shot && !foundTake->shot->pcm.empty())
+                               ? *foundTake->shot
+                               : *sl.shot;
+        const std::string tkKey = foundTake ? foundTake->id : sl.candidateId;
+        const double normGain = takeNormGain(shot);
+
+        const drum::Channels* pcmPtr = &shot.pcm;
+        if (v > 0.0 && std::abs(hc.velocity - 0.65) > 1e-6) {
+            const int qVel = static_cast<int>(std::llround(std::clamp(hc.velocity, 0.0, 1.0) * 1000.0));
+            const auto ck = std::make_pair(tkKey, qVel);
+            auto it = shapedCache.find(ck);
+            if (it == shapedCache.end()) {
+                it = shapedCache
+                         .emplace(ck, rendering::shapeHitByVelocity(shot.pcm, loop.sampleRate,
+                                                                    shot.leadFrames, slotIndex,
+                                                                    hc.velocity, v))
+                         .first;
+            }
+            pcmPtr = &it->second;
+        }
+        const auto& pcm = *pcmPtr;
+        const int len = static_cast<int>(pcm[0].size());
+        const double gain = hc.velocity * normGain * loop.commonGain;
+        const core::Frame lead = static_cast<core::Frame>(shot.leadFrames);
+        for (int i = 0; i < len; ++i) {
+            const core::Frame dst =
+                rhythm::wrapDestinationFrame(hc.anchorFrame, static_cast<core::Frame>(i), lead, totalFrames);
+            for (int c = 0; c < chs; ++c) {
+                const std::size_t sc = std::min<std::size_t>(static_cast<std::size_t>(c), pcm.size() - 1);
+                stem[static_cast<std::size_t>(c)][static_cast<std::size_t>(dst)] +=
+                    pcm[sc][static_cast<std::size_t>(i)] * gain;
+            }
+        }
+    }
+    return stem;
+}
+
 LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmPattern& pattern,
                                      const std::string& catalogVersion, int bpmMilli, int bars,
                                      std::uint64_t seed, std::uint64_t rhythmRevision,
@@ -1524,16 +2237,20 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
                                      core::CancelToken* cancel, double variety,
                                      rendering::VariationVersion variation,
                                      const std::vector<HitChoice>* preserveChoices,
-                                     const VariationConfig& cfg) {
+                                     const VariationConfig& cfg,
+                                     const rhythm::ResolvedSequence* resolvedSequence,
+                                     bool renderStems) {
     const auto t0 = Clock::now();
-    const double v = (variation == rendering::VariationVersion::TakesV1)
-                         ? rendering::validateVariety(variety)
-                         : 0.0;
+    const bool activeVar = (variation == rendering::VariationVersion::TakesV1 ||
+                            variation == rendering::VariationVersion::TakesV2);
+    const double v = activeVar ? rendering::validateVariety(variety) : 0.0;
 
     LoopRenderResult res;
     res.kit = kit;
     for (auto& sl : res.kit.slots) ensurePrimaryTake(sl);
     res.pattern = pattern;
+    res.sequence = resolvedSequence ? *resolvedSequence : buildLegacySequence(pattern, bars);
+    res.stemsRendered = renderStems;
     res.catalogVersion = catalogVersion;
     res.sampleRate = kit.sampleRate;
     res.channels = std::clamp(kit.channels, 1, 2);
@@ -1563,14 +2280,16 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
     res.outputFrames = totalFrames;
     res.loopPcm.assign(static_cast<std::size_t>(res.channels),
                        drum::Signal(static_cast<std::size_t>(totalFrames), 0.0));
-    for (int s = 0; s < kKitSlotCount; ++s) {
-        res.stems[static_cast<std::size_t>(s)].assign(
-            static_cast<std::size_t>(res.channels),
-            drum::Signal(static_cast<std::size_t>(totalFrames), 0.0));
+    if (renderStems) {
+        for (int s = 0; s < kKitSlotCount; ++s) {
+            res.stems[static_cast<std::size_t>(s)].assign(
+                static_cast<std::size_t>(res.channels),
+                drum::Signal(static_cast<std::size_t>(totalFrames), 0.0));
+        }
     }
 
-    const auto events = rhythm::expandPatternEvents(pattern, res.sampleRate, bpmMilli, bars);
-    const auto selectedHits = selectLoopHits(res.kit, pattern, events, v, variation, preserveChoices, cfg);
+    const auto selectedHits = selectLoopHits(res.kit, res.sequence, totalFrames, v, variation,
+                                             preserveChoices, cfg);
     res.hitChoices.reserve(selectedHits.size());
 
     // Tiny render-local cache for velocity-shaped PCM keyed by (takeId, quantized velocity).
@@ -1578,7 +2297,6 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
 
     for (const auto& sh : selectedHits) {
         if (cancel) cancel->throwIfCancelled();
-        const auto& ev = events[sh.eventIndex];
         const std::size_t sIdx = static_cast<std::size_t>(sh.slotIndex);
         const auto& sl = res.kit.slots[sIdx];
         if (!sl.filled || !sl.shot || sl.shot->pcm.empty()) continue;
@@ -1593,8 +2311,8 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
         const double normGain = takeNormGain(shot);
 
         const drum::Channels* pcmPtr = &shot.pcm;
-        if (v > 0.0 && ev.velocity > 0.0 && std::abs(ev.velocity - 0.65) > 1e-6) {
-            const int qVel = static_cast<int>(std::llround(std::clamp(ev.velocity, 0.0, 1.0) * 1000.0));
+        if (v > 0.0 && sh.velocity > 0.0 && std::abs(sh.velocity - 0.65) > 1e-6) {
+            const int qVel = static_cast<int>(std::llround(std::clamp(sh.velocity, 0.0, 1.0) * 1000.0));
             const auto cacheKey = std::make_pair(take.id, qVel);
             auto it = shapedCache.find(cacheKey);
             if (it == shapedCache.end()) {
@@ -1602,7 +2320,7 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
                          .emplace(cacheKey,
                                   rendering::shapeHitByVelocity(shot.pcm, res.sampleRate,
                                                                 shot.leadFrames, sh.slotIndex,
-                                                                ev.velocity, v))
+                                                                sh.velocity, v))
                          .first;
             }
             pcmPtr = &it->second;
@@ -1610,39 +2328,45 @@ LoopRenderResult renderDrumulizeLoop(const ActiveKit& kit, const rhythm::RhythmP
 
         const auto& pcm = *pcmPtr;
         const int len = static_cast<int>(pcm[0].size());
-        const double gain = ev.velocity * normGain; // ev.velocity multiplied ONCE!
+        const double gain = sh.velocity * normGain; // velocity multiplied ONCE!
         const core::Frame lead = static_cast<core::Frame>(shot.leadFrames);
 
-        // TIM-02: circular wrap so impact lands EXACTLY on ev.anchorFrame; pre-roll & tail wrap ONCE.
+        // TIM-02: circular wrap so impact lands EXACTLY on sh.anchorFrame; pre-roll & tail wrap ONCE.
         for (int i = 0; i < len; ++i) {
             const core::Frame dst =
-                rhythm::wrapDestinationFrame(ev.anchorFrame, static_cast<core::Frame>(i), lead, totalFrames);
+                rhythm::wrapDestinationFrame(sh.anchorFrame, static_cast<core::Frame>(i), lead, totalFrames);
             for (int c = 0; c < res.channels; ++c) {
                 const std::size_t sc = std::min<std::size_t>(static_cast<std::size_t>(c), pcm.size() - 1);
                 const double val = pcm[sc][static_cast<std::size_t>(i)] * gain;
-                res.stems[sIdx][static_cast<std::size_t>(c)][static_cast<std::size_t>(dst)] += val;
+                if (renderStems) {
+                    res.stems[sIdx][static_cast<std::size_t>(c)][static_cast<std::size_t>(dst)] += val;
+                }
                 res.loopPcm[static_cast<std::size_t>(c)][static_cast<std::size_t>(dst)] += val;
             }
         }
 
         HitChoice hc;
-        hc.anchorFrame = ev.anchorFrame;
-        hc.role = ev.role;
+        hc.anchorFrame = sh.anchorFrame;
+        hc.tick = sh.tick;
+        hc.role = static_cast<rhythm::SlotRole>(sh.slotIndex);
         hc.roleOrdinal = sh.roleOrdinal;
         hc.takeId = take.id;
-        hc.velocity = ev.velocity;
-        hc.toneAmount = (v > 0.0) ? rendering::hitTone(ev.velocity, v) : 0.0;
+        hc.planId = take.plan.planId;
+        hc.velocity = sh.velocity;
+        hc.toneAmount = (v > 0.0) ? rendering::hitTone(sh.velocity, v) : 0.0;
         res.hitChoices.push_back(std::move(hc));
     }
 
-    // EXP-03: apply identical common gain cap (<= 0.95) across master LOOP and ALL 4 STEMS so sum(stems) == loop.
+    // EXP-03: apply identical common gain cap (<= 0.95) across master LOOP and stems so sum(stems) == loop.
     const double rawPeak = bufPeak(res.loopPcm);
     double commonGain = 1.0;
     if (rawPeak > 0.95) {
         commonGain = 0.95 / rawPeak;
         for (auto& ch : res.loopPcm) for (double& vSamp : ch) vSamp *= commonGain;
-        for (auto& stem : res.stems) {
-            for (auto& ch : stem) for (double& vSamp : ch) vSamp *= commonGain;
+        if (renderStems) {
+            for (auto& stem : res.stems) {
+                for (auto& ch : stem) for (double& vSamp : ch) vSamp *= commonGain;
+            }
         }
     }
     res.commonGain = commonGain;
@@ -1722,7 +2446,7 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
     js << "  \"exportFormat\": " << core::json::quote(st.exportFormat) << ",\n";
     js << "  \"sourceSelectionVersion\": "
        << core::json::quote(st.sourceSelectionVersion.empty()
-                                ? std::string(analysis::kSelectionMulti)
+                                ? std::string(analysis::kSelectionMultiV2)
                                 : st.sourceSelectionVersion)
        << ",\n";
     js << "  \"assemblyVersion\": "
@@ -1734,20 +2458,30 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
        << core::json::quote(st.shapeVersion.empty() ? std::string(rendering::kShapeV1) : st.shapeVersion)
        << ",\n";
     js << "  \"variationVersion\": "
-       << core::json::quote(st.variationVersion.empty() ? std::string(rendering::kVariationTakes)
+       << core::json::quote(st.variationVersion.empty() ? std::string(rendering::kVariationTakesV2)
                                                         : st.variationVersion)
        << ",\n";
     js << "  \"variety\": "
        << core::json::number(st.variety, std::numeric_limits<double>::max_digits10) << ",\n";
     js << "  \"imprintVersion\": "
-       << core::json::quote(st.imprintVersion.empty() ? std::string(rendering::kImprintV1)
+       << core::json::quote(st.imprintVersion.empty() ? std::string(rendering::kImprintV2)
                                                       : st.imprintVersion)
        << ",\n";
     js << "  \"imprint\": "
        << core::json::number(st.imprint, std::numeric_limits<double>::max_digits10) << ",\n";
+    js << "  \"sequenceVersion\": "
+       << core::json::quote(st.sequenceVersion.empty() ? std::string(rhythm::kSequencePhrase)
+                                                       : st.sequenceVersion)
+       << ",\n";
     js << "  \"bodyLocks\": [";
     for (int i = 0; i < kKitSlotCount; ++i) {
         js << (st.bodyLocks[static_cast<std::size_t>(i)] ? "true" : "false")
+           << (i + 1 < kKitSlotCount ? ", " : "");
+    }
+    js << "],\n";
+    js << "  \"attackLocks\": [";
+    for (int i = 0; i < kKitSlotCount; ++i) {
+        js << (st.attackLocks[static_cast<std::size_t>(i)] ? "true" : "false")
            << (i + 1 < kKitSlotCount ? ", " : "");
     }
     js << "],\n";
@@ -1771,6 +2505,7 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
            << ", \"roleIndex\": " << p.roleIndex
            << ", \"surfaceRevision\": " << p.surfaceRevision
            << ", \"bodyLocked\": " << (p.bodyLocked ? "true" : "false")
+           << ", \"attackLocked\": " << (p.attackLocked ? "true" : "false")
            << ", \"layers\": [";
         bool firstL = true;
         for (const auto& optL : p.layers) {
@@ -1779,6 +2514,9 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
             firstL = false;
             js << "{\"layer\": " << static_cast<int>(optL->layer)
                << ", \"candidateId\": " << core::json::quote(optL->candidateId)
+               << ", \"componentKind\": "
+               << core::json::quote(std::string(analysis::componentKindString(optL->componentKind)))
+               << ", \"processingVersion\": " << core::json::quote(optL->processingVersion)
                << ", \"first\": " << optL->first << ", \"end\": " << optL->end
                << ", \"sourceFirst\": " << optL->sourceFirst
                << ", \"sourceEnd\": " << optL->sourceEnd
@@ -1813,6 +2551,8 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
                << ", \"kind\": " << core::json::quote(std::string(takeKindName(t.kind)))
                << ", \"distance\": "
                << core::json::number(t.distance, std::numeric_limits<double>::max_digits10)
+               << ", \"affinity\": "
+               << core::json::number(t.affinity, std::numeric_limits<double>::max_digits10)
                << ", \"plan\": ";
             writePlan(t.plan);
             js << "}";
@@ -1820,13 +2560,33 @@ void saveSessionJson(const std::filesystem::path& path, const SessionFileState& 
         js << "]" << (i + 1 < kKitSlotCount ? ",\n" : "\n");
     }
     js << "  ],\n";
+    if (st.resolvedSequence.has_value()) {
+        const auto& seq = *st.resolvedSequence;
+        js << "  \"resolvedSequence\": {\"bars\": " << seq.bars
+           << ", \"endTick\": " << seq.endTick
+           << ", \"sequenceVersion\": " << core::json::quote(seq.sequenceVersion)
+           << ", \"basePatternId\": " << core::json::quote(seq.basePatternId)
+           << ", \"structureHash\": " << core::json::quote(seq.structureHash)
+           << ", \"contentHash\": " << core::json::quote(seq.contentHash)
+           << ", \"events\": [";
+        for (std::size_t i = 0; i < seq.events.size(); ++i) {
+            const auto& e = seq.events[i];
+            if (i > 0) js << ", ";
+            js << "{\"tick\": " << e.tick << ", \"role\": " << static_cast<int>(e.role)
+               << ", \"velocity\": " << core::json::number(e.velocity, std::numeric_limits<double>::max_digits10)
+               << ", \"ordinal\": " << e.ordinal << "}";
+        }
+        js << "]},\n";
+    }
     js << "  \"hitChoices\": [\n";
     for (std::size_t i = 0; i < st.hitChoices.size(); ++i) {
         const auto& hc = st.hitChoices[i];
         js << "    {\"anchorFrame\": " << hc.anchorFrame
+           << ", \"tick\": " << hc.tick
            << ", \"role\": " << static_cast<int>(hc.role)
            << ", \"roleOrdinal\": " << hc.roleOrdinal
            << ", \"takeId\": " << core::json::quote(hc.takeId)
+           << ", \"planId\": " << core::json::quote(hc.planId)
            << ", \"velocity\": "
            << core::json::number(hc.velocity, std::numeric_limits<double>::max_digits10)
            << ", \"toneAmount\": "
@@ -1966,6 +2726,11 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             if (bl->a[i].type == SJson::Bool) st.bodyLocks[i] = bl->a[i].b;
         }
     }
+    if (const auto* al = root.get("attackLocks"); al && al->type == SJson::Array) {
+        for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, al->a.size()); ++i) {
+            if (al->a[i].type == SJson::Bool) st.attackLocks[i] = al->a[i].b;
+        }
+    }
     if (const auto* sr = root.get("surfaceRevisions"); sr && sr->type == SJson::Array) {
         for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, sr->a.size()); ++i) {
             if (sr->a[i].type == SJson::Number) {
@@ -1997,6 +2762,8 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             plan.surfaceRevision = static_cast<std::uint64_t>(std::max<long long>(0LL, std::llround(v->n)));
         if (const auto* v = pj.get("bodyLocked"); v && v->type == SJson::Bool)
             plan.bodyLocked = v->b;
+        if (const auto* v = pj.get("attackLocked"); v && v->type == SJson::Bool)
+            plan.attackLocked = v->b;
         if (const auto* la = pj.get("layers"); la && la->type == SJson::Array) {
             for (const auto& lj : la->a) {
                 if (lj.type != SJson::Object) continue;
@@ -2007,6 +2774,10 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
                 if (lNum < 0 || lNum > 3) continue;
                 pk.layer = static_cast<rendering::Layer>(lNum);
                 if (const auto* v = lj.get("candidateId"); v && v->type == SJson::String) pk.candidateId = v->s;
+                if (const auto* v = lj.get("componentKind"); v && v->type == SJson::String)
+                    pk.componentKind = analysis::parseComponentKind(v->s);
+                if (const auto* v = lj.get("processingVersion"); v && v->type == SJson::String)
+                    pk.processingVersion = v->s;
                 if (const auto* v = lj.get("first"); v && v->type == SJson::Number)
                     pk.first = static_cast<core::Frame>(std::llround(v->n));
                 if (const auto* v = lj.get("end"); v && v->type == SJson::Number)
@@ -2059,13 +2830,16 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             }
             st.variety = rendering::validateVariety(varV->n);
         } else {
-            st.variety = (st.variationVersion == rendering::kVariationTakes) ? 0.5 : 0.0;
+            st.variety = (st.variationVersion == rendering::kVariationTakes ||
+                          st.variationVersion == rendering::kVariationTakesV2)
+                             ? 0.5
+                             : 0.0;
         }
     } else {
         st.variationVersion = std::string(rendering::kVariationOff);
         st.variety = 0.0;
     }
-    // Optional SOUND-P5 field: missing means off-v0 & imprint 0.0; unknown throws InputInvalid (SOUND-P5 §5)!
+    // Optional SOUND-P5 / P5.5 field: missing means off-v0 & imprint 0.0; unknown throws InputInvalid!
     if (const auto* iv = root.get("imprintVersion")) {
         if (iv->type != SJson::String) {
             throw core::EngineError(core::ErrorCode::InputInvalid, "imprintVersion must be string");
@@ -2078,11 +2852,57 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             }
             st.imprint = rendering::validateImprint(impV->n);
         } else {
-            st.imprint = (st.imprintVersion == rendering::kImprintV1) ? 0.35 : 0.0;
+            st.imprint = (st.imprintVersion == rendering::kImprintV1 ||
+                          st.imprintVersion == rendering::kImprintV2)
+                             ? 0.35
+                             : 0.0;
         }
     } else {
         st.imprintVersion = std::string(rendering::kImprintOff);
         st.imprint = 0.0;
+    }
+    // Optional SOUND-P5.5 D field: missing means legacy-v0 (preserves existing 8-bar repetition!); unknown throws!
+    if (const auto* seqv = root.get("sequenceVersion")) {
+        if (seqv->type != SJson::String) {
+            throw core::EngineError(core::ErrorCode::InputInvalid, "sequenceVersion must be string");
+        }
+        (void)rhythm::parseSequenceVersion(seqv->s);
+        st.sequenceVersion = seqv->s;
+    } else {
+        st.sequenceVersion = std::string(rhythm::kSequenceLegacy);
+    }
+    if (const auto* rsj = root.get("resolvedSequence"); rsj && rsj->type == SJson::Object) {
+        rhythm::ResolvedSequence seq;
+        if (const auto* v = rsj->get("bars"); v && v->type == SJson::Number)
+            seq.bars = static_cast<int>(std::llround(v->n));
+        if (const auto* v = rsj->get("endTick"); v && v->type == SJson::Number)
+            seq.endTick = static_cast<std::int64_t>(std::llround(v->n));
+        if (const auto* v = rsj->get("sequenceVersion"); v && v->type == SJson::String)
+            seq.sequenceVersion = v->s;
+        if (const auto* v = rsj->get("basePatternId"); v && v->type == SJson::String)
+            seq.basePatternId = v->s;
+        if (const auto* v = rsj->get("structureHash"); v && v->type == SJson::String)
+            seq.structureHash = v->s;
+        if (const auto* v = rsj->get("contentHash"); v && v->type == SJson::String)
+            seq.contentHash = v->s;
+        if (const auto* evs = rsj->get("events"); evs && evs->type == SJson::Array) {
+            for (const auto& ej : evs->a) {
+                if (ej.type != SJson::Object) continue;
+                rhythm::SequenceEvent se;
+                if (const auto* v = ej.get("tick"); v && v->type == SJson::Number)
+                    se.tick = static_cast<std::int64_t>(std::llround(v->n));
+                if (const auto* v = ej.get("role"); v && v->type == SJson::Number)
+                    se.role = static_cast<rhythm::SlotRole>(std::clamp(static_cast<int>(std::llround(v->n)), 0, 3));
+                if (const auto* v = ej.get("velocity"); v && v->type == SJson::Number)
+                    se.velocity = v->n;
+                if (const auto* v = ej.get("ordinal"); v && v->type == SJson::Number)
+                    se.ordinal = static_cast<std::uint32_t>(std::max<long long>(0LL, std::llround(v->n)));
+                seq.events.push_back(se);
+            }
+        }
+        if (seq.endTick > 0 && !seq.events.empty()) {
+            st.resolvedSequence = std::move(seq);
+        }
     }
     if (const auto* stk = root.get("slotTakes"); stk && stk->type == SJson::Array) {
         for (std::size_t i = 0; i < std::min<std::size_t>(kKitSlotCount, stk->a.size()); ++i) {
@@ -2095,6 +2915,8 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
                     t.kind = parseTakeKind(v->s);
                 if (const auto* v = tj.get("distance"); v && v->type == SJson::Number)
                     t.distance = v->n;
+                if (const auto* v = tj.get("affinity"); v && v->type == SJson::Number)
+                    t.affinity = v->n;
                 if (const auto* pj = tj.get("plan"); pj && pj->type == SJson::Object)
                     t.plan = parsePlan(*pj);
                 if (!t.id.empty() && !t.plan.bodyId.empty()) {
@@ -2109,6 +2931,8 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             HitChoice hc;
             if (const auto* v = hj.get("anchorFrame"); v && v->type == SJson::Number)
                 hc.anchorFrame = static_cast<core::Frame>(std::llround(v->n));
+            if (const auto* v = hj.get("tick"); v && v->type == SJson::Number)
+                hc.tick = static_cast<std::int64_t>(std::llround(v->n));
             if (const auto* v = hj.get("role"); v && v->type == SJson::Number) {
                 const int r = static_cast<int>(std::llround(v->n));
                 if (r >= 0 && r < kKitSlotCount) hc.role = static_cast<rhythm::SlotRole>(r);
@@ -2116,6 +2940,7 @@ SessionFileState loadSessionJson(const std::filesystem::path& path) {
             if (const auto* v = hj.get("roleOrdinal"); v && v->type == SJson::Number)
                 hc.roleOrdinal = static_cast<std::uint32_t>(std::max<long long>(0LL, std::llround(v->n)));
             if (const auto* v = hj.get("takeId"); v && v->type == SJson::String) hc.takeId = v->s;
+            if (const auto* v = hj.get("planId"); v && v->type == SJson::String) hc.planId = v->s;
             if (const auto* v = hj.get("velocity"); v && v->type == SJson::Number) hc.velocity = v->n;
             if (const auto* v = hj.get("toneAmount"); v && v->type == SJson::Number) hc.toneAmount = v->n;
             if (!hc.takeId.empty()) st.hitChoices.push_back(std::move(hc));
@@ -2166,7 +2991,13 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
             const std::string fname =
                 sanitizeWindowsFileName(std::to_string(s + 1) + "_" + rhythm::slotRoleName(sl.role)) +
                 ".wav";
-            const auto w = io::writeWavAtomic(stemDir / fname, loop.stems[static_cast<std::size_t>(s)],
+            drum::Channels onDemandStem;
+            const drum::Channels& stemRef =
+                (loop.stemsRendered && !loop.stems[static_cast<std::size_t>(s)].empty() &&
+                 !loop.stems[static_cast<std::size_t>(s)][0].empty())
+                    ? loop.stems[static_cast<std::size_t>(s)]
+                    : (onDemandStem = renderSingleStemFromLoop(loop, s));
+            const auto w = io::writeWavAtomic(stemDir / fname, stemRef,
                                               loop.sampleRate, opts.format, false);
             io::verifyWavFile(w.finalPath, loop.sampleRate, loop.channels, loop.outputFrames);
             out.stemPaths.push_back(w.finalPath);
@@ -2223,7 +3054,11 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
 
     if (opts.exportMidi) {
         const auto midiPath = finalDir / "pattern.mid";
-        rhythm::exportMidiFile(midiPath, loop.pattern, loop.bpmMilli, loop.bars);
+        if (loop.sequence.endTick > 0 && !loop.sequence.events.empty()) {
+            rhythm::exportMidiFile(midiPath, loop.sequence, loop.bpmMilli);
+        } else {
+            rhythm::exportMidiFile(midiPath, loop.pattern, loop.bpmMilli, loop.bars);
+        }
         out.midiPath = midiPath;
     }
 
@@ -2246,6 +3081,23 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
         js << "  \"seed\": " << core::json::quote(std::to_string(loop.seed)) << ",\n";
         js << "  \"rhythmId\": " << core::json::quote(loop.pattern.id) << ",\n";
         js << "  \"rhythmHash\": " << core::json::quote(loop.pattern.timingHash) << ",\n";
+        js << "  \"sequenceVersion\": " << core::json::quote(loop.sequence.sequenceVersion) << ",\n";
+        js << "  \"sequenceStructureHash\": " << core::json::quote(loop.sequence.structureHash) << ",\n";
+        js << "  \"sequenceContentHash\": " << core::json::quote(loop.sequence.contentHash) << ",\n";
+        js << "  \"sequenceEndTick\": " << loop.sequence.endTick << ",\n";
+        js << "  \"sections\": [";
+        for (std::size_t si = 0; si < loop.sequence.sections.size(); ++si) {
+            const auto& sec = loop.sequence.sections[si];
+            if (si > 0) js << ", ";
+            js << "{\"label\": " << core::json::quote(sec.label)
+               << ", \"startBar\": " << sec.startBar
+               << ", \"bars\": " << sec.bars
+               << ", \"structureHash\": " << core::json::quote(sec.structureHash)
+               << ", \"distanceFromA\": " << core::json::number(sec.distanceFromA)
+               << ", \"donorPatternId\": " << core::json::quote(sec.donorPatternId)
+               << ", \"note\": " << core::json::quote(sec.note) << "}";
+        }
+        js << "],\n";
         js << "  \"catalogVersion\": " << core::json::quote(loop.catalogVersion) << ",\n";
         js << "  \"kitFingerprint\": " << core::json::quote(loop.kit.kitFingerprint) << ",\n";
         js << "  \"variationVersion\": " << core::json::quote(loop.variationVersion) << ",\n";
@@ -2342,7 +3194,19 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
                     } else {
                         js << "null";
                     }
-                    js << ", \"commonCandidateIds\": [";
+                    js << ", \"lowDonor\": ";
+                    if (ir.lowDonor.has_value()) {
+                        js << "{\"candidateId\": " << core::json::quote(ir.lowDonor->candidateId)
+                           << ", \"first\": " << ir.lowDonor->first
+                           << ", \"end\": " << ir.lowDonor->end << "}";
+                    } else {
+                        js << "null";
+                    }
+                    js << ", \"lowBefore\": " << core::json::number(ir.lowBefore)
+                       << ", \"lowAfter\": " << core::json::number(ir.lowAfter)
+                       << ", \"lowFillApplied\": " << (ir.lowFillApplied ? "true" : "false")
+                       << ", \"lowOmittedReason\": " << core::json::quote(ir.lowOmittedReason)
+                       << ", \"commonCandidateIds\": [";
                     for (std::size_t ci = 0; ci < ir.commonCandidateIds.size(); ++ci) {
                         js << (ci ? ", " : "") << core::json::quote(ir.commonCandidateIds[ci]);
                     }
@@ -2365,9 +3229,11 @@ BundleExportResult exportLoopBundle(const std::filesystem::path& baseDir,
         for (std::size_t i = 0; i < loop.hitChoices.size(); ++i) {
             const auto& hc = loop.hitChoices[i];
             js << "    {\"anchorFrame\": " << hc.anchorFrame
+               << ", \"tick\": " << hc.tick
                << ", \"role\": " << core::json::quote(rhythm::slotRoleName(hc.role))
                << ", \"roleOrdinal\": " << hc.roleOrdinal
                << ", \"takeId\": " << core::json::quote(hc.takeId)
+               << ", \"planId\": " << core::json::quote(hc.planId)
                << ", \"velocity\": " << core::json::number(hc.velocity)
                << ", \"toneAmount\": " << core::json::number(hc.toneAmount) << "}"
                << (i + 1 < loop.hitChoices.size() ? "," : "") << "\n";

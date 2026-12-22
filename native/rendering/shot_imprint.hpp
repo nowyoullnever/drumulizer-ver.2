@@ -50,12 +50,14 @@ struct RoleGapGoal {
 
 // Immutable P5 donor plan chosen independently of current Imprint amount `m` (SOUND-P5 §2.4 & §5).
 struct ImprintPlan {
-    std::string imprintVersion{kImprintV1};
+    std::string imprintVersion{kImprintV2};
     std::string imprintFingerprint;
     std::optional<ImprintRange> envelopeDonor;
     std::optional<ImprintRange> fillDonor;
+    std::optional<ImprintRange> lowDonor; // SOUND-P5.5 A2: independent Kick low-end donor
     std::vector<std::string> commonCandidateIds;
     std::string omittedReason;
+    std::string lowOmittedReason;
 };
 
 // Compute canonical P5 donor/plan fingerprint (separate from P2 planId!).
@@ -82,7 +84,8 @@ ImprintPlan planShotImprint(const io::SourceReader& reader, const analysis::Sour
                             const CommonKitEnvelope* commonEnv, const RoleGapGoal* roleGoal,
                             const analysis::BaseSourceScan* baseScan = nullptr,
                             const std::optional<ImprintRange>& preferredEnvelopeDonor = std::nullopt,
-                            core::CancelToken* cancel = nullptr);
+                            core::CancelToken* cancel = nullptr,
+                            ImprintVersion version = ImprintVersion::ImprintV2);
 
 // Apply P5.2 (attack-preserving time-varying ERB envelope transfer) + P5.3 (selective TF gap filling)
 // to a post-P3 PreparedShot using clean SOURCE donor ranges only.

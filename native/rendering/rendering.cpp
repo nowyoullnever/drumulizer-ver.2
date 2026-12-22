@@ -5,11 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <numbers>
 #include <sstream>
+#include <unordered_map>
 
 namespace d2::rendering {
 namespace {
@@ -723,7 +725,8 @@ MatchDistance compareEvents(const analysis::TargetEvent &source, const analysis:
 ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                             std::span<const SourceMaterial> sourcePool, int fs, double fidelity,
                             const MacroSettings& settings, core::CancelToken* cancel,
-                            double variety, std::uint64_t variationSeed) {
+                            double variety, std::uint64_t variationSeed,
+                            const TransferSurfaceProviderFn& surfaceProvider) {
     validateMacro(settings);
     fidelity = validateFidelity(fidelity); // FIX-03: strict [0, 1]
     variety = validateVariety(variety);
@@ -776,10 +779,29 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
     }
 
     struct RenderedShot {
-        const SourceMaterial *item;
+        const SourceMaterial* item = nullptr;
+        std::string candidateId;
+        std::string bodyId;
+        std::string planId;
+        std::string identityKey;
         std::shared_ptr<const PreparedShot> shot;
-        double gain;
+        double gain = 1.0;
     };
+    auto makeShotEntry = [&](const SourceMaterial* item,
+                             std::shared_ptr<const PreparedShot> shot) -> RenderedShot {
+        RenderedShot rs;
+        rs.item = item;
+        rs.candidateId = item ? item->candidateId : shot->candidateId;
+        rs.bodyId = (shot && !shot->plan.bodyId.empty()) ? shot->plan.bodyId : rs.candidateId;
+        rs.planId = (shot && !shot->plan.planId.empty())
+                        ? shot->plan.planId
+                        : (item ? item->planId : std::string{});
+        const std::string impFp = shot ? shot->imprintReport.imprintFingerprint : std::string{};
+        rs.identityKey = rs.bodyId + "|" + rs.planId + "|" + impFp;
+        rs.shot = std::move(shot);
+        return rs;
+    };
+
     std::vector<RenderedShot> rawShots;
     double maxShotRms = 0;
     for (const auto* item : usable) {
@@ -797,13 +819,13 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
                 prepareShot(item->candidateId, item->sourceFingerprint, item->attack, w, item->parts, fs,
                             settings, item->timbre));
         }
-        if (shot->pcm.size()>2 || shot->pcm.front().empty() ||
-            shot->pcm.front().size()!=shot->pcm.back().size() || shot->leadFrames<0 ||
-            static_cast<size_t>(shot->leadFrames)>=shot->pcm.front().size() ||
+        if (shot->pcm.size() > 2 || shot->pcm.front().empty() ||
+            shot->pcm.front().size() != shot->pcm.back().size() || shot->leadFrames < 0 ||
+            static_cast<size_t>(shot->leadFrames) >= shot->pcm.front().size() ||
             !std::isfinite(shot->activeRms) || !std::isfinite(shot->peak))
             continue;
         maxShotRms = std::max(maxShotRms, shot->activeRms);
-        rawShots.push_back({item, std::move(shot), 1});
+        rawShots.push_back(makeShotEntry(item, std::move(shot)));
     }
 
     constexpr double kMinAbsRms = 1e-4;
@@ -829,13 +851,15 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
         return res;
     }
 
-    std::string prevBestId;
-    std::string prevChosenId;
+    // SOUND-P5.5 A4: lazy surface variants cached once per repeated Body, shared across events.
+    std::unordered_map<std::string, std::vector<RenderedShot>> lazySurfacesByBody;
+    std::deque<std::string> recentBestBodies; // last 4 TARGET events
+    std::string prevChosenKey;
     std::uint32_t eventOrdinal = 0;
 
     for (const auto& ev : target.events) {
         if (cancel) cancel->throwIfCancelled();
-        if (ev.onsetFrame<0 || ev.onsetFrame>=target.durationFrames ||
+        if (ev.onsetFrame < 0 || ev.onsetFrame >= target.durationFrames ||
             !std::isfinite(ev.strength) || ev.strength < 0 || ev.strength > 1)
             continue;
         const core::Frame anchorFrame = scaleFrame(ev.onsetFrame);
@@ -857,63 +881,119 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
         if (!std::isfinite(bestErr))
             continue;
 
-        // SOUND-P4 §4 Transfer Variety: only consider close alternatives when the same best candidate
-        // repeats, within tolerance 0.06 * variety * (1 - fidelity). variety==0 or fidelity==1 keeps exact best!
-        std::size_t chosenIdx = bestIdx;
+        const RenderedShot* chosenPtr = &baseShots[bestIdx];
         MatchDistance distance = bestDist;
         double chosenErr = bestErr;
-        const std::string& bestCid = baseShots[bestIdx].item->candidateId;
+        const std::string& bestCid = baseShots[bestIdx].candidateId;
+        const std::string& bestBodyId = baseShots[bestIdx].bodyId;
+        const std::string& bestPlanId = baseShots[bestIdx].planId;
+        const std::string& bestKey = baseShots[bestIdx].identityKey;
         const double tol = 0.06 * variety * (1.0 - fidelity);
 
-        if (variety > 1e-9 && fidelity < 1.0 - 1e-9 && tol > 0.0 && !prevBestId.empty() &&
-            bestCid == prevBestId) {
-            const std::string& bestBodyId =
-                baseShots[bestIdx].shot->plan.bodyId.empty() ? bestCid : baseShots[bestIdx].shot->plan.bodyId;
-            std::vector<std::size_t> alts;
+        const bool repeatedInLast4 =
+            std::find(recentBestBodies.begin(), recentBestBodies.end(), bestBodyId) !=
+            recentBestBodies.end();
+
+        // SOUND-P5.5 A4: V==0 or Fidelity==1 always preserves exact best shot.
+        // When the same best Body reappears within the last 4 TARGET events, lazily prepare
+        // up to 2 surface variants (Texture/Tail first) and allow them within tolerance.
+        if (variety > 1e-9 && fidelity < 1.0 - 1e-9 && tol > 0.0 && repeatedInLast4) {
+            if (surfaceProvider && baseShots[bestIdx].item &&
+                lazySurfacesByBody.find(bestBodyId) == lazySurfacesByBody.end()) {
+                auto supplied = surfaceProvider(*baseShots[bestIdx].item, 2);
+                std::vector<RenderedShot> preparedVars;
+                for (const auto& sm : supplied) {
+                    if (cancel) cancel->throwIfCancelled();
+                    if (!sm.prepared || sm.prepared->sampleRate != fs || sm.prepared->pcm.empty()) continue;
+                    if (sm.prepared->activeRms < shotFloor || sm.prepared->peak <= 1e-9) continue;
+                    RenderedShot rs = makeShotEntry(nullptr, sm.prepared);
+                    rs.candidateId = sm.candidateId.empty() ? bestCid : sm.candidateId;
+                    rs.bodyId = bestBodyId;
+                    if (!sm.planId.empty()) rs.planId = sm.planId;
+                    rs.identityKey = rs.bodyId + "|" + rs.planId + "|" +
+                                     rs.shot->imprintReport.imprintFingerprint;
+                    if (rs.identityKey == bestKey) continue;
+                    bool dupVar = false;
+                    for (const auto& ex : preparedVars) {
+                        if (ex.identityKey == rs.identityKey) { dupVar = true; break; }
+                    }
+                    if (dupVar) continue;
+                    rs.gain = std::min(kNominalShotRms / rs.shot->activeRms,
+                                       kMaxShotPeak / rs.shot->peak);
+                    preparedVars.push_back(std::move(rs));
+                    if (preparedVars.size() >= 2) break;
+                }
+                lazySurfacesByBody.emplace(bestBodyId, std::move(preparedVars));
+            }
+
+            struct AltPick {
+                const RenderedShot* rs = nullptr;
+                MatchDistance dist;
+                bool isSameBodySurface = false;
+            };
+            std::vector<AltPick> alts;
+
+            // 1. Lazy surface variants for bestBodyId
+            if (auto it = lazySurfacesByBody.find(bestBodyId); it != lazySurfacesByBody.end()) {
+                for (const auto& vs : it->second) {
+                    const auto d = compareEvents(vs.shot->renderedFeatures, ev);
+                    if (!std::isfinite(d.score) || d.score > bestErr + tol) continue;
+                    const auto selfDist = compareEvents(vs.shot->renderedFeatures,
+                                                        baseShots[bestIdx].shot->renderedFeatures);
+                    if (std::isfinite(selfDist.score) && selfDist.score > 0.14 + 0.22 * variety) continue;
+                    alts.push_back({&vs, d, true});
+                }
+            }
+            // 2. Existing pool candidates (same-Body surfaces at all V > 0; other Bodies only when V > 0.25)
             for (std::size_t i = 0; i < baseShots.size(); ++i) {
                 if (i == bestIdx) continue;
+                if (baseShots[i].identityKey == bestKey) continue;
                 if (!std::isfinite(allDist[i].score) || allDist[i].score > bestErr + tol) continue;
-                const std::string& altBodyId = baseShots[i].shot->plan.bodyId.empty()
-                                                   ? baseShots[i].item->candidateId
-                                                   : baseShots[i].shot->plan.bodyId;
-                // Low variety (<= 0.25): same Body surface alternatives only!
-                if (variety <= 0.25 && altBodyId != bestBodyId) continue;
-                // Guard against unrelated timbre jump relative to best candidate
+                const bool sameBody = (baseShots[i].bodyId == bestBodyId);
+                if (variety <= 0.25 && !sameBody) continue;
                 const auto selfDist = compareEvents(baseShots[i].shot->renderedFeatures,
                                                     baseShots[bestIdx].shot->renderedFeatures);
                 if (std::isfinite(selfDist.score) && selfDist.score > 0.14 + 0.22 * variety) continue;
-                alts.push_back(i);
-            }
-            if (!alts.empty()) {
-                // Deterministic hash from (eventOrdinal, bestCandidateId, variationSeed) — NO variety in seed!
-                std::uint64_t keyHash = variationSeed ^ (static_cast<std::uint64_t>(eventOrdinal) * 0x9e3779b97f4a7c15ULL);
-                for (unsigned char ch : bestCid) {
-                    keyHash = (keyHash ^ ch) * 1099511628211ULL;
+                bool already = false;
+                for (const auto& a : alts) {
+                    if (a.rs->identityKey == baseShots[i].identityKey) { already = true; break; }
                 }
-                // Splitmix64
-                keyHash += 0x9e3779b97f4a7c15ULL;
-                keyHash = (keyHash ^ (keyHash >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                keyHash = (keyHash ^ (keyHash >> 27)) * 0x94d049bb133111ebULL;
-                keyHash ^= (keyHash >> 31);
-                const double u = static_cast<double>(keyHash & 0xFFFFFFFFULL) / 4294967296.0;
-                if (u < 0.85 * variety) {
-                    // Prefer an alternative different from the immediate previous pick when > 1 available
-                    std::size_t pickPos = static_cast<std::size_t>((keyHash >> 32) % alts.size());
-                    if (alts.size() > 1 && baseShots[alts[pickPos]].item->candidateId == prevChosenId) {
-                        pickPos = (pickPos + 1) % alts.size();
+                if (!already) alts.push_back({&baseShots[i], allDist[i], sameBody});
+            }
+
+            if (!alts.empty()) {
+                // Prefer alternatives different from prevChosenKey; at low V prefer same-Body surfaces!
+                std::vector<std::size_t> distinctOrder;
+                for (std::size_t ai = 0; ai < alts.size(); ++ai) {
+                    if (alts[ai].rs->identityKey != prevChosenKey) distinctOrder.push_back(ai);
+                }
+                if (!distinctOrder.empty()) {
+                    std::uint64_t keyHash = variationSeed ^
+                                            (static_cast<std::uint64_t>(eventOrdinal) * 0x9e3779b97f4a7c15ULL);
+                    for (unsigned char ch : bestBodyId) {
+                        keyHash = (keyHash ^ ch) * 1099511628211ULL;
                     }
-                    chosenIdx = alts[pickPos];
-                    distance = allDist[chosenIdx];
+                    keyHash += 0x9e3779b97f4a7c15ULL;
+                    keyHash = (keyHash ^ (keyHash >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    keyHash = (keyHash ^ (keyHash >> 27)) * 0x94d049bb133111ebULL;
+                    keyHash ^= (keyHash >> 31);
+                    const std::size_t pickIdx =
+                        distinctOrder[static_cast<std::size_t>((keyHash >> 32) % distinctOrder.size())];
+                    chosenPtr = alts[pickIdx].rs;
+                    distance = alts[pickIdx].dist;
                     chosenErr = distance.score;
                 }
+                // Otherwise (only 1 alt exists and it was just played), naturally return to base best shot!
             }
         }
-        prevBestId = bestCid;
-        prevChosenId = baseShots[chosenIdx].item->candidateId;
+
+        recentBestBodies.push_back(bestBodyId);
+        if (recentBestBodies.size() > 4) recentBestBodies.pop_front();
+        prevChosenKey = chosenPtr->identityKey;
         ++eventOrdinal;
 
-        const auto& chosen = baseShots[chosenIdx];
-        const auto &shot = *chosen.shot;
+        const auto& chosen = *chosenPtr;
+        const auto& shot = *chosen.shot;
         double minDb = 0, maxDb = 0;
         const auto shaped = shapeByTargetEvent(shot.pcm, fs, shot.leadFrames, ev, fidelity,
                                                shot.renderedFeatures, minDb, maxDb);
@@ -935,10 +1015,10 @@ ResynthResult renderResynth(const analysis::TargetAnalysis& target,
             }
         }
 
-        res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.item->candidateId,
-                                  chosen.item->planId, chosenErr, ev.strength, ev.bandDecayMs,
-                                  ev.bandDecayMeasured, distance, minDb, maxDb, bestCid, bestErr,
-                                  shot.imprintReport});
+        res.placements.push_back({ev.onsetFrame, anchorFrame, chosen.candidateId,
+                                  chosen.planId, chosenErr, ev.strength, ev.bandDecayMs,
+                                  ev.bandDecayMeasured, distance, minDb, maxDb, bestCid, bestPlanId,
+                                  bestErr, shot.imprintReport});
     }
 
     if (res.placements.empty()) {
@@ -1036,6 +1116,9 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
             firstL = false;
             sidecar << "{\"layer\": " << core::json::quote(std::string(layerName(optL->layer)))
                     << ", \"candidateId\": " << core::json::quote(optL->candidateId)
+                    << ", \"componentKind\": "
+                    << core::json::quote(std::string(analysis::componentKindString(optL->componentKind)))
+                    << ", \"processingVersion\": " << core::json::quote(optL->processingVersion)
                     << ", \"first\": " << optL->first << ", \"end\": " << optL->end
                     << ", \"sourceFirst\": " << optL->sourceFirst
                     << ", \"sourceEnd\": " << optL->sourceEnd
@@ -1065,13 +1148,25 @@ KitExportResult exportKit(const std::filesystem::path& outputDir,
         } else {
             sidecar << "null";
         }
+        sidecar << ", \"lowDonor\": ";
+        if (ir.lowDonor.has_value()) {
+            sidecar << "{\"candidateId\": " << core::json::quote(ir.lowDonor->candidateId)
+                    << ", \"first\": " << ir.lowDonor->first
+                    << ", \"end\": " << ir.lowDonor->end << "}";
+        } else {
+            sidecar << "null";
+        }
         sidecar << ", \"filledErbBands\": [";
         for (std::size_t bi = 0; bi < ir.filledErbBands.size(); ++bi) {
             sidecar << (bi ? ", " : "") << ir.filledErbBands[bi];
         }
         sidecar << "], \"deficitBefore\": " << core::json::number(ir.deficitBefore)
                 << ", \"deficitAfter\": " << core::json::number(ir.deficitAfter)
-                << ", \"omittedReason\": " << core::json::quote(ir.omittedReason) << "},\n";
+                << ", \"lowBefore\": " << core::json::number(ir.lowBefore)
+                << ", \"lowAfter\": " << core::json::number(ir.lowAfter)
+                << ", \"lowFillApplied\": " << (ir.lowFillApplied ? "true" : "false")
+                << ", \"omittedReason\": " << core::json::quote(ir.omittedReason)
+                << ", \"lowOmittedReason\": " << core::json::quote(ir.lowOmittedReason) << "},\n";
         sidecar << "      \"sha256\": " << core::json::quote(result.files[i].contentSha256) << "\n";
         sidecar << "    }" << (i + 1 < sorted.size() ? "," : "") << "\n";
     }
@@ -1177,6 +1272,8 @@ LayerPick makePick(const analysis::SourceIndex& idx, const analysis::CandidateEn
     LayerPick pk;
     pk.layer = layer;
     pk.candidateId = c.id;
+    pk.componentKind = c.componentKind;
+    pk.processingVersion = c.processingVersion;
     const core::Frame imp = std::clamp<core::Frame>(c.impactFrame, 0, std::max<core::Frame>(0, idx.engineFrames - 1));
 
     if (layer == Layer::Body) {
@@ -1385,6 +1482,27 @@ double sliceRmsRange(const drum::Channels& chs, int start, int len) noexcept {
 
 } // namespace
 
+double materialXySelectionBonus(const analysis::CandidateEntry& c, double materialX,
+                                double materialY) noexcept {
+    if (!c.sourceFeatures.hasDetailedFeatures) return 0.0;
+    const auto w = core::materialWeights(materialX, materialY);
+    if (w[0] >= 1.0 - 1e-9) return 0.0;
+    const auto& sf = c.sourceFeatures;
+    const double mech = 0.55 * (sf.periodicityValid ? static_cast<double>(sf.periodicity) : 0.35) +
+                        0.45 * static_cast<double>(sf.evidence[1]);
+    const double digi = 0.45 * static_cast<double>(sf.earlyRatio) +
+                        0.30 * static_cast<double>(sf.evidence[0]) +
+                        0.25 * static_cast<double>(sf.evidence[4]);
+    const double deg = 0.55 * static_cast<double>(sf.evidence[2]) +
+                       0.25 * static_cast<double>(sf.flatness) +
+                       0.20 * (c.componentKind == analysis::ComponentKind::Residual ? 1.0 : 0.0);
+    const double alien = 0.55 * static_cast<double>(sf.evidence[4]) +
+                         0.25 * static_cast<double>(sf.evidence[3]) +
+                         0.20 * static_cast<double>(sf.flatness);
+    const double raw = w[1] * mech + w[2] * digi + w[3] * deg + w[4] * alien;
+    return std::clamp(0.10 * raw, 0.0, 0.10);
+}
+
 std::string computePlanId(const std::string& sourceFingerprint, core::Frame firstSourceFrame,
                           core::Frame endSourceFrame, int engineHz, const ShotPlan& plan) {
     std::ostringstream os;
@@ -1398,6 +1516,10 @@ std::string computePlanId(const std::string& sourceFingerprint, core::Frame firs
             os << p.candidateId << "," << p.first << ":" << p.end << "," << p.offset << ","
                << static_cast<std::int64_t>(std::llround(p.gainDb * 1000.0)) << ","
                << p.fadeIn << "," << p.fadeOut;
+            if (p.componentKind != analysis::ComponentKind::Raw || !p.processingVersion.empty()) {
+                os << "," << analysis::componentKindString(p.componentKind) << ":"
+                   << p.processingVersion;
+            }
         } else {
             os << "none";
         }
@@ -1408,19 +1530,28 @@ std::string computePlanId(const std::string& sourceFingerprint, core::Frame firs
 ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::CandidateEntry& body,
                             int roleIndex, std::uint64_t kitSeed, std::uint64_t surfaceRevision,
                             bool replaceSurface, const ShotPlan* previousPlan,
-                            const AssemblyConfig& cfg) {
+                            const AssemblyConfig& cfg,
+                            const MacroSettings* selectionXyBias) {
     ShotPlanCandidates result;
     const int role = std::clamp(roleIndex, 0, 3);
     const int fs = std::max(1, idx.engineHz);
     const int overlapMargin = std::max(1, fs * 25 / 1000);
 
+    const bool keepAttackLocked = (previousPlan && previousPlan->attackLocked);
     auto& plan = result.plan;
     plan.bodyId = body.id;
     plan.assemblyVersion = std::string(kAssemblyLayers);
     plan.roleIndex = role;
     plan.surfaceRevision = surfaceRevision;
-    plan.bodyLocked = previousPlan ? previousPlan->bodyLocked : false;
-    plan.layers[0] = makePick(idx, body, Layer::Body, role, cfg);
+    plan.bodyLocked = previousPlan ? (previousPlan->bodyLocked || previousPlan->attackLocked) : false;
+    plan.attackLocked = keepAttackLocked;
+    plan.layers[0] = (previousPlan && previousPlan->layers[0].has_value() && previousPlan->bodyId == body.id)
+                         ? previousPlan->layers[0]
+                         : makePick(idx, body, Layer::Body, role, cfg);
+    if (keepAttackLocked) {
+        // SOUND-P5.5 C2: preserve Attack layer verbatim (or none if absent — never invent an Attack!).
+        plan.layers[1] = previousPlan->layers[1];
+    }
 
     if (!body.sourceFeatures.hasDetailedFeatures || idx.candidates.size() <= 1) {
         plan.planId = computePlanId(idx.contentFingerprint, idx.firstSourceFrame, idx.endSourceFrame,
@@ -1440,6 +1571,7 @@ ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::Ca
 
     for (int l = 1; l <= 3; ++l) {
         const Layer layer = static_cast<Layer>(l);
+        if (keepAttackLocked && layer == Layer::Attack) continue;
         if (role == 3 && layer == Layer::Attack && !replaceSurface) continue;
 
         bool bodyElig = false;
@@ -1453,13 +1585,30 @@ ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::Ca
             if (c.id == body.id) continue;
             if (!c.sourceFeatures.hasDetailedFeatures) continue;
             bool elig = false;
-            const double sc = layerScore(layer, role, c, elig);
+            double sc = layerScore(layer, role, c, elig);
             if (!elig || sc < minScore) continue;
             if (sc < bodyLayerScore + gainMargin) continue;
+            // SOUND-P5.5 B2: prefer residual material for Texture/Tail & Hat surface layers.
+            if (c.componentKind == analysis::ComponentKind::Residual &&
+                (layer == Layer::Texture || layer == Layer::Tail || role == 2)) {
+                sc = std::min(1.0, sc + 0.08);
+            }
+            // SOUND-P5.5 C2: optional Material XY bias ONLY during explicit replace (capped <= 0.10).
+            if (selectionXyBias) {
+                sc = std::min(1.0, sc + materialXySelectionBonus(c, selectionXyBias->materialX,
+                                                                 selectionXyBias->materialY));
+            }
 
             LayerPick pk = makePick(idx, c, layer, role, cfg);
             if (pk.end - pk.first < std::max(16, fs * 6 / 1000)) continue;
-            if (intervalsOverlap(pk.first, pk.end, bodyPick.first, bodyPick.end, overlapMargin)) continue;
+            // Residual extracted from same region is still disallowed as self-Body replacement,
+            // and for auxiliary layers keep standard overlap separation from Body unless distinct residual.
+            const bool isSameParentResidual =
+                (c.componentKind == analysis::ComponentKind::Residual && c.parentCandidateId == body.id);
+            if (!isSameParentResidual &&
+                intervalsOverlap(pk.first, pk.end, bodyPick.first, bodyPick.end, overlapMargin)) {
+                continue;
+            }
             rankedPerLayer[static_cast<std::size_t>(l)].push_back({ci, sc, std::move(pk)});
         }
 
@@ -1480,6 +1629,7 @@ ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::Ca
 
     if (!replaceSurface) {
         for (int l : {1, 2, 3}) {
+            if (keepAttackLocked && l == 1) continue;
             const auto& vec = rankedPerLayer[static_cast<std::size_t>(l)];
             for (const auto& rc : vec) {
                 bool ok = true;
@@ -1527,7 +1677,16 @@ ShotPlanCandidates planShot(const analysis::SourceIndex& idx, const analysis::Ca
             return opts;
         };
 
-        const auto aOpts = topList(1);
+        std::vector<std::optional<RankedCand>> aOpts;
+        if (keepAttackLocked) {
+            if (plan.layers[1].has_value()) {
+                aOpts.push_back(RankedCand{0, 0.5, *plan.layers[1]});
+            } else {
+                aOpts.push_back(std::nullopt);
+            }
+        } else {
+            aOpts = topList(1);
+        }
         const auto tOpts = topList(2);
         const auto rOpts = topList(3);
 

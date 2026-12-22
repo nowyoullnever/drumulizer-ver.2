@@ -78,7 +78,11 @@ PreparationService::Component PreparationService::getComponentLocked(const io::S
                                                                      core::CancelToken* cancel) {
     checkpoint(cancel);
     const auto& i = reader.info();
-    const auto key = inputKey(i, c.id);
+    const std::string compId =
+        (c.componentKind == analysis::ComponentKind::Residual)
+            ? (c.id + "/res:" + c.processingVersion)
+            : c.id;
+    const auto key = inputKey(i, compId);
     if (auto hit = find(key)) {
         ++stats.componentHits;
         return std::get<Component>(*hit);
@@ -87,6 +91,20 @@ PreparationService::Component PreparationService::getComponentLocked(const io::S
     CountReader counted(reader, stats.reads, stats.frames);
     auto w = analysis::gatherWindow(counted, idx.probes.at(static_cast<size_t>(c.binIndex)), c.attack);
     checkpoint(cancel);
+    if (c.componentKind == analysis::ComponentKind::Residual) {
+        const int pcmLen = static_cast<int>(w.pcm[0].size());
+        const int validEnd = std::max(0, pcmLen - w.zeroPadTailFrames);
+        const int obsFrames =
+            (c.sourceFeatures.observedMs > 0.0f)
+                ? static_cast<int>(std::llround(c.sourceFeatures.observedMs * i.engineHz / 1000.0))
+                : (validEnd - w.hit);
+        const int obsEnd = std::clamp(w.hit + std::max(1, obsFrames), w.hit, validEnd);
+        auto res = analysis::extractResidualWindow(w.pcm, i.engineHz, w.hit, obsEnd);
+        if (res.valid && !res.pcm.empty()) {
+            w.pcm = std::move(res.pcm);
+        }
+        checkpoint(cancel);
+    }
     auto v = std::make_shared<session::CachedComponent>();
     v->base = w.base;
     v->hitFrame = w.hit;
@@ -155,15 +173,33 @@ PreparationService::Shot PreparationService::finalizeImprintLocked(
     rendering::ShapeVersion shape, const rendering::ImprintSettings& imprint,
     const std::optional<rendering::ImprintRange>& preferredEnvelopeDonor,
     core::CancelToken* cancel) {
-    // SOUND-P5 §1 & §5: Imprint 0 or off-v0 returns pre-P5 shot immediately with zero extra work!
+    // SOUND-P5 §1 & P5.5 A1: Imprint 0 or off-v0 returns pre-P5 shot immediately with zero extra work!
     if (!preP5Shot || !imprint.active()) {
         return preP5Shot;
     }
     checkpoint(cancel);
     const auto& i = reader.info();
-    const std::string srcKey = inputKey(i, std::string(rendering::kImprintV1));
-    if (imprintSourceKey_ != srcKey) {
-        imprintSourceKey_ = srcKey;
+
+    // SOUND-P5.5 A1: CommonKitEnvelope & RoleGapGoal MUST use the fixed UNPROTECTED selection set
+    // keyed by SOURCE + selectionVersion + regions + sensitivity + candidatePoolFingerprint!
+    Index ownedUnprotected;
+    const analysis::SourceIndex* envIdx = &idx;
+    if (idx.hasProtectedIds) {
+        analysis::IndexOptions unprotOpts;
+        unprotOpts.regions = idx.requestedRegions;
+        unprotOpts.sensitivity = idx.sensitivity;
+        unprotOpts.selection = idx.selectionVersion;
+        unprotOpts.collectDiagnostics = false;
+        ownedUnprotected = scanLocked(reader, unprotOpts, cancel);
+        envIdx = ownedUnprotected.get();
+    }
+    const std::string envPoolFp =
+        envIdx->candidatePoolFingerprint.empty()
+            ? analysis::computeCandidatePoolFingerprint(*envIdx)
+            : envIdx->candidatePoolFingerprint;
+    const std::string envKey = inputKey(i, "imprint-env-v2") + "/" + envPoolFp;
+    if (imprintEnvKey_ != envKey) {
+        imprintEnvKey_ = envKey;
         commonEnvCache_.reset();
         roleGoalCache_ = {};
         imprintPlanCache_.clear();
@@ -172,16 +208,16 @@ PreparationService::Shot PreparationService::finalizeImprintLocked(
     const analysis::BaseSourceScan* basePtr =
         (baseScan_ && baseScanKey_ == inputKey(i, std::string(analysis::kBaseScanVersion)))
             ? baseScan_.get()
-            : nullptr;
+            : (envIdx->baseScan ? envIdx->baseScan.get() : nullptr);
     CountReader counted(reader, stats.reads, stats.frames);
 
     if (!commonEnvCache_.has_value()) {
-        commonEnvCache_ = rendering::computeCommonKitEnvelope(counted, idx, basePtr, cancel);
+        commonEnvCache_ = rendering::computeCommonKitEnvelope(counted, *envIdx, basePtr, cancel);
     }
     const int rIdx = std::clamp(plan.roleIndex, 0, 3);
     if (!roleGoalCache_[static_cast<std::size_t>(rIdx)].has_value()) {
         roleGoalCache_[static_cast<std::size_t>(rIdx)] =
-            rendering::computeRoleGapGoal(counted, idx, rIdx, basePtr, cancel);
+            rendering::computeRoleGapGoal(counted, *envIdx, rIdx, basePtr, cancel);
     }
 
     const rendering::ShotPlan resolvedPlan =
@@ -192,9 +228,22 @@ PreparationService::Shot PreparationService::finalizeImprintLocked(
                                        i.engineHz, resolvedPlan)
             : resolvedPlan.planId;
 
-    // Plan key is strictly independent of Imprint amount `m` (SOUND-P5 §2.4 & §5)!
-    std::string planKey = srcKey + "/" + resolvedPlan.bodyId + "/" + pid + "/r" +
-                          std::to_string(rIdx) + "/bl" + (plan.bodyLocked ? "1" : "0");
+    const std::string activePoolFp =
+        idx.candidatePoolFingerprint.empty()
+            ? analysis::computeCandidatePoolFingerprint(idx)
+            : idx.candidatePoolFingerprint;
+
+    // SOUND-P5.5 A1: Plan key includes candidate pool fp, P2 plan, role, lock, preferred donor,
+    // P3 shapeVersion, length, pre-P5 macros, and imprintVersion — strictly EXCLUDING `m`!
+    std::string planKey = activePoolFp + "/" + resolvedPlan.bodyId + "/" + pid + "/r" +
+                          std::to_string(rIdx) + "/bl" + ((plan.bodyLocked || plan.attackLocked) ? "1" : "0") +
+                          "/al" + (plan.attackLocked ? "1" : "0") + "/" +
+                          std::string(rendering::shapeVersionString(shape)) + "/len" +
+                          std::to_string(length) + "/" +
+                          std::string(rendering::imprintVersionString(imprint.version));
+    for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY}) {
+        planKey += "/" + std::to_string(std::bit_cast<uint64_t>(x));
+    }
     if (preferredEnvelopeDonor.has_value() && preferredEnvelopeDonor->valid()) {
         planKey += "/pref:" + preferredEnvelopeDonor->candidateId + ":" +
                    std::to_string(preferredEnvelopeDonor->first) + ":" +
@@ -204,24 +253,29 @@ PreparationService::Shot PreparationService::finalizeImprintLocked(
     auto planIt = imprintPlanCache_.find(planKey);
     if (planIt == imprintPlanCache_.end()) {
         rendering::ShotPlan planWithLock = resolvedPlan;
-        planWithLock.bodyLocked = plan.bodyLocked;
+        planWithLock.bodyLocked = plan.bodyLocked || plan.attackLocked;
+        planWithLock.attackLocked = plan.attackLocked;
         planWithLock.roleIndex = rIdx;
         auto planned = rendering::planShotImprint(
             counted, idx, *preP5Shot, planWithLock, &(*commonEnvCache_),
             &(*roleGoalCache_[static_cast<std::size_t>(rIdx)]), basePtr, preferredEnvelopeDonor,
-            cancel);
+            cancel, imprint.version);
         if (imprintPlanCache_.size() >= 128) imprintPlanCache_.clear();
         planIt = imprintPlanCache_.emplace(planKey, std::move(planned)).first;
     }
     const auto& impPlan = planIt->second;
 
-    // Final P5 LRU key includes base input, macros, P3 version, planId, role, length, donor fp, bodyLocked, and exact m!
+    // Final P5 LRU key includes base input, macros, P3 version, planId, role, length,
+    // imprintVersion, donor+lowDonor fp, lock flags, and exact m!
     const double cleanM = rendering::validateImprint(imprint.amount);
-    std::string p5Key = inputKey(i, resolvedPlan.bodyId) + "/p5/" + pid + "/r" +
-                        std::to_string(rIdx) + "/" + std::string(rendering::shapeVersionString(shape)) +
-                        "/len" + std::to_string(length) + "/bl" + (plan.bodyLocked ? "1" : "0") +
-                        "/imp:" + impPlan.imprintFingerprint + "/m:" +
-                        std::to_string(std::bit_cast<uint64_t>(cleanM));
+    std::string p5Key = inputKey(i, resolvedPlan.bodyId) + "/p5/" +
+                        std::string(rendering::imprintVersionString(imprint.version)) + "/" + pid +
+                        "/r" + std::to_string(rIdx) + "/" +
+                        std::string(rendering::shapeVersionString(shape)) + "/len" +
+                        std::to_string(length) + "/bl" +
+                        ((plan.bodyLocked || plan.attackLocked) ? "1" : "0") + "/al" +
+                        (plan.attackLocked ? "1" : "0") + "/imp:" + impPlan.imprintFingerprint +
+                        "/m:" + std::to_string(std::bit_cast<uint64_t>(cleanM));
     for (double x : {m.identity, m.punch, m.decay, m.character, m.dirt, m.materialX, m.materialY}) {
         p5Key += "/" + std::to_string(std::bit_cast<uint64_t>(x));
     }
@@ -233,7 +287,8 @@ PreparationService::Shot PreparationService::finalizeImprintLocked(
     ++stats.shotMisses;
 
     rendering::ShotPlan planWithLock = resolvedPlan;
-    planWithLock.bodyLocked = plan.bodyLocked;
+    planWithLock.bodyLocked = plan.bodyLocked || plan.attackLocked;
+    planWithLock.attackLocked = plan.attackLocked;
     planWithLock.roleIndex = rIdx;
 
     auto impShot = std::make_shared<rendering::PreparedShot>(rendering::applyShotImprint(
@@ -487,10 +542,9 @@ PreparationService::BaseScan PreparationService::scanBase(const io::SourceReader
     return scanBaseLocked(reader, cancel);
 }
 
-PreparationService::Index PreparationService::scan(const io::SourceReader& reader,
-                                                   const analysis::IndexOptions& opts,
-                                                   core::CancelToken* cancel) {
-    std::lock_guard owner(lane_);
+PreparationService::Index PreparationService::scanLocked(const io::SourceReader& reader,
+                                                         const analysis::IndexOptions& opts,
+                                                         core::CancelToken* cancel) {
     checkpoint(cancel);
     const auto bKey = inputKey(reader.info(), std::string(analysis::kBaseScanVersion));
 
@@ -510,6 +564,11 @@ PreparationService::Index PreparationService::scan(const io::SourceReader& reade
         ++stats.selectHits;
         return sourceIndex_;
     }
+    if (sortedProtected.empty() && selKey == unprotectedIndexKey_ && unprotectedIndex_) {
+        ++stats.indexHits;
+        ++stats.selectHits;
+        return unprotectedIndex_;
+    }
 
     auto base = scanBaseLocked(reader, cancel);
     checkpoint(cancel);
@@ -518,23 +577,31 @@ PreparationService::Index PreparationService::scan(const io::SourceReader& reade
     ++stats.selectCalls;
     CountReader counted(reader, stats.sourceIndexReads, stats.sourceIndexFrames);
 
-    // Per-candidate feature cache bounded to <= 96 entries for the active SOURCE input (SP1-11!).
+    // SOUND-P5.5 A1: Per-candidate feature cache stores PURE measurements ONLY (no evidenceMask /
+    // evidence / nearDuplicate leakage across sensitivity changes!). Re-finalize on every hit!
     analysis::FeatureProviderFn provider;
-    if (opts.selection == analysis::SelectionVersion::MultiV1) {
+    if (opts.selection == analysis::SelectionVersion::MultiV1 ||
+        opts.selection == analysis::SelectionVersion::MultiV2) {
         provider = [&](const drum::Probe& probe, const std::string& cid, bool attack,
                        const std::array<float, 5>& coarseEv, std::uint8_t evMask) -> analysis::MeasuredCandidate {
             const std::string fKey = cid + "/" + std::string(analysis::kFeatureVersion);
             if (auto it = featureCache_.find(fKey); it != featureCache_.end()) {
                 ++stats.featureHits;
-                auto cached = it->second;
-                // Keep cached fine measurements; update coarse evidence mask if newly triggered.
-                cached.sourceFeatures.evidenceMask |= evMask;
-                return cached;
+                auto out = it->second;
+                analysis::finalizeSourceFeatures(out.sourceFeatures, coarseEv, evMask);
+                return out;
             }
             ++stats.featureMeasures;
             auto measured = analysis::measureSourceCandidate(counted, *base, probe, attack, coarseEv, evMask);
-            if (featureCache_.size() < 96) {
-                featureCache_.emplace(fKey, measured);
+            if (featureCache_.size() < 192) {
+                auto pure = measured;
+                pure.sourceFeatures.evidence = {};
+                pure.sourceFeatures.evidenceMask = 0;
+                pure.sourceFeatures.affinity = {};
+                pure.sourceFeatures.nearestId.clear();
+                pure.sourceFeatures.nearestDistance = -1.0f;
+                pure.sourceFeatures.nearDuplicate = false;
+                featureCache_.emplace(fKey, std::move(pure));
             }
             return measured;
         };
@@ -543,8 +610,22 @@ PreparationService::Index PreparationService::scan(const io::SourceReader& reade
     auto result = std::make_shared<const analysis::SourceIndex>(
         analysis::selectFromBaseScan(counted, base, opts, cancel, provider));
     checkpoint(cancel);
-    sourceIndexKey_ = std::move(selKey);
-    return sourceIndex_ = std::move(result);
+    if (sortedProtected.empty()) {
+        unprotectedIndexKey_ = selKey;
+        unprotectedIndex_ = result;
+    }
+    if (!opts.protectedCandidateIds.empty() || sourceIndexKey_ != selKey) {
+        sourceIndexKey_ = std::move(selKey);
+        sourceIndex_ = result;
+    }
+    return result;
+}
+
+PreparationService::Index PreparationService::scan(const io::SourceReader& reader,
+                                                   const analysis::IndexOptions& opts,
+                                                   core::CancelToken* cancel) {
+    std::lock_guard owner(lane_);
+    return scanLocked(reader, opts, cancel);
 }
 
 PreparationService::Target PreparationService::target(const io::SourceReader& reader,
@@ -608,5 +689,95 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
     m.attack = c.attack;
     m.timbre = c.timbre;
     return m;
+}
+
+rendering::TransferSurfaceProviderFn PreparationService::makeTransferSurfaceProvider(
+    const io::SourceReader& reader, const analysis::SourceIndex& idx,
+    const rendering::MacroSettings& macros, core::CancelToken* cancel,
+    rendering::AssemblyVersion assembly, rendering::ShapeVersion shape,
+    const rendering::ImprintSettings& imprint) {
+    return [this, &reader, &idx, macros, cancel, assembly, shape, imprint](
+               const rendering::SourceMaterial& bestMat, int maxVariants) -> std::vector<rendering::SourceMaterial> {
+        std::vector<rendering::SourceMaterial> out;
+        if (maxVariants <= 0 || assembly != rendering::AssemblyVersion::LayersV1 || idx.candidates.size() <= 1) {
+            return out;
+        }
+        const std::string bodyId =
+            (bestMat.prepared && !bestMat.prepared->plan.bodyId.empty())
+                ? bestMat.prepared->plan.bodyId
+                : bestMat.candidateId;
+        const analysis::CandidateEntry* bodyCand = nullptr;
+        for (const auto& c : idx.candidates) {
+            if (c.id == bodyId) {
+                bodyCand = &c;
+                break;
+            }
+        }
+        if (!bodyCand || !bodyCand->sourceFeatures.hasDetailedFeatures) return out;
+
+        int role = 0;
+        if (bestMat.prepared && !bestMat.prepared->plan.bodyId.empty()) {
+            role = std::clamp(bestMat.prepared->plan.roleIndex, 0, 3);
+        } else {
+            float bestAff = -1.0f;
+            for (int r = 0; r < 4; ++r) {
+                if (bodyCand->sourceFeatures.affinity[static_cast<std::size_t>(r)] > bestAff) {
+                    bestAff = bodyCand->sourceFeatures.affinity[static_cast<std::size_t>(r)];
+                    role = r;
+                }
+            }
+        }
+
+        rendering::ShotPlan basePlan;
+        if (bestMat.prepared && !bestMat.prepared->plan.bodyId.empty()) {
+            basePlan = bestMat.prepared->plan;
+        } else {
+            basePlan = rendering::planShot(idx, *bodyCand, role, 42, 0, false, nullptr).plan;
+        }
+        const std::string basePlanId =
+            basePlan.planId.empty()
+                ? rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                           idx.endSourceFrame, idx.engineHz, basePlan)
+                : basePlan.planId;
+        const std::optional<rendering::ImprintRange> prefEnv =
+            (bestMat.prepared && bestMat.prepared->imprintReport.envelopeDonor.has_value())
+                ? bestMat.prepared->imprintReport.envelopeDonor
+                : std::nullopt;
+
+        std::vector<std::string> seenPlans{basePlanId};
+        // SOUND-P5.5 A4: first attempt keeps Attack fixed so Texture or Tail changes first;
+        // subsequent attempts also allow Attack surface variants!
+        for (int attempt = 0; attempt < 6 && static_cast<int>(out.size()) < maxVariants; ++attempt) {
+            if (cancel) cancel->throwIfCancelled();
+            rendering::ShotPlan prev = basePlan;
+            if (attempt < 3) {
+                prev.attackLocked = true; // try Texture or Tail first!
+            }
+            auto cand = rendering::planShot(idx, *bodyCand, role, 42,
+                                            static_cast<std::uint64_t>(attempt + 1), true, &prev);
+            cand.plan.attackLocked = basePlan.attackLocked;
+            cand.plan.bodyLocked = basePlan.bodyLocked;
+            cand.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
+                                                        idx.endSourceFrame, idx.engineHz, cand.plan);
+            if (std::find(seenPlans.begin(), seenPlans.end(), cand.plan.planId) != seenPlans.end()) {
+                continue;
+            }
+            seenPlans.push_back(cand.plan.planId);
+            auto shot = prepareAssembled(reader, idx, cand.plan, macros, cancel, 0, cand.fallbacks,
+                                         shape, imprint, prefEnv);
+            if (!shot || shot->pcm.empty()) continue;
+            if (shot->plan.planId == basePlanId) continue;
+            rendering::SourceMaterial sm;
+            sm.candidateId = bodyCand->id;
+            sm.planId = shot->plan.planId;
+            sm.sourceFingerprint = idx.contentFingerprint;
+            sm.impactFrame = shot->impactFrame;
+            sm.attack = bodyCand->attack;
+            sm.timbre = bodyCand->timbre;
+            sm.prepared = std::move(shot);
+            out.push_back(std::move(sm));
+        }
+        return out;
+    };
 }
 } // namespace d2::app

@@ -281,7 +281,8 @@ struct EnvelopeTransferResult {
 EnvelopeTransferResult runEnvelopeTransfer(const drum::Channels& inputPcm, int fs, int lead,
                                            int roleIndex, const drum::Channels* donorPcm,
                                            const CommonKitEnvelope* commonEnv, double m,
-                                           bool useCommonTerm, core::CancelToken* cancel) {
+                                           bool useCommonTerm, core::CancelToken* cancel,
+                                           ImprintVersion version = ImprintVersion::ImprintV1) {
     EnvelopeTransferResult res;
     res.pcm = inputPcm;
     if (inputPcm.empty() || inputPcm[0].empty() || m <= 1e-9) return res;
@@ -402,6 +403,11 @@ EnvelopeTransferResult runEnvelopeTransfer(const drum::Channels& inputPcm, int f
 
         std::array<double, kErbBands> bandGainDb{};
         bandGainDb.fill(0.0);
+        // SOUND-P5.5 C2: imprint-v2 raises envelope strength above 35% and interpolates common weight 0.25 -> 0.50!
+        const bool isV2 = (version == ImprintVersion::ImprintV2);
+        const double mEnv = (isV2 && m > 0.35) ? (m + 0.25 * (m - 0.35)) : m;
+        const double commonW =
+            (isV2 && m > 0.35) ? (0.25 + 0.25 * std::clamp((m - 0.35) / 0.65, 0.0, 1.0)) : 0.25;
         for (int b = 0; b < kErbBands; ++b) {
             const double hz = erbMap.bandCenterHz[static_cast<std::size_t>(b)];
             const double rw = roleEnvelopeWeight(roleIndex, hz);
@@ -417,11 +423,11 @@ EnvelopeTransferResult runEnvelopeTransfer(const drum::Channels& inputPcm, int f
             }
             double commonTerm = 0.0;
             if (hasCommon && commonEnv->valid[static_cast<std::size_t>(b)]) {
-                commonTerm = 0.25 * commonEnv->deltaDb[static_cast<std::size_t>(b)];
+                commonTerm = commonW * commonEnv->deltaDb[static_cast<std::size_t>(b)];
                 if (conf < 1e-6) conf = rw;
             }
             if (conf <= 1e-6) continue;
-            const double gDb = m * conf * std::clamp(transferTerm + commonTerm, -9.0, +6.0);
+            const double gDb = std::clamp(mEnv * conf * std::clamp(transferTerm + commonTerm, -9.0, +6.0), -9.0, +6.0);
             bandGainDb[static_cast<std::size_t>(b)] = gDb;
             if (std::abs(gDb) > 1e-4) anyGainChanged = true;
         }
@@ -540,6 +546,83 @@ drum::Channels lowPass180(const drum::Channels& pcm, int fs) {
     return lo;
 }
 
+// SOUND-P5.5 A2: Separate 40..90 Hz and 90..180 Hz measurement (excluding 40..90 Hz when window < 50ms).
+struct LowBandMeasure {
+    double share40to90 = 0.0;
+    double share90to180 = 0.0;
+    double stereoLowPower = 0.0;
+    double monoLowPower = 0.0;
+    double totalPower = 0.0;
+    bool valid40to90 = false;
+    bool valid = false;
+
+    double combinedShare() const noexcept {
+        return (valid40to90 ? share40to90 : 0.0) + share90to180;
+    }
+};
+
+LowBandMeasure measureLowBands(const drum::Channels& pcm, int fs, int lead) {
+    LowBandMeasure out;
+    if (pcm.empty() || pcm[0].empty() || fs <= 0) return out;
+    const int n = static_cast<int>(pcm[0].size());
+    const int start = std::clamp(lead, 0, n);
+    const int avail = n - start;
+    const double availMs = 1000.0 * static_cast<double>(avail) / static_cast<double>(fs);
+    if (availMs < 35.0) return out;
+    out.valid = true;
+    out.valid40to90 = (availMs >= 50.0);
+
+    constexpr int kFft = 4096;
+    const int useLen = std::min(avail, std::min(kFft, static_cast<int>(std::llround(fs * 0.180))));
+    const double binHz = static_cast<double>(fs) / static_cast<double>(kFft);
+    const int bins = kFft / 2 + 1;
+    std::vector<detail::Complex> buf(kFft);
+    double p40 = 0.0, p90 = 0.0, pTot = 0.0;
+
+    for (const auto& ch : pcm) {
+        std::fill(buf.begin(), buf.end(), detail::Complex{0.0, 0.0});
+        for (int i = 0; i < useLen; ++i) {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * pi * static_cast<double>(i) / static_cast<double>(useLen));
+            buf[static_cast<std::size_t>(i)] = ch[static_cast<std::size_t>(start + i)] * w;
+        }
+        detail::fftRadix2(buf, false);
+        for (int k = 1; k < bins; ++k) {
+            const double hz = static_cast<double>(k) * binHz;
+            const double pw = std::norm(buf[static_cast<std::size_t>(k)]);
+            pTot += pw;
+            if (hz >= 40.0 && hz < 90.0) p40 += pw;
+            else if (hz >= 90.0 && hz <= 180.0) p90 += pw;
+        }
+    }
+
+    // Mono-summed low power check (catches L/R antiphase cancellation on low fill!)
+    std::fill(buf.begin(), buf.end(), detail::Complex{0.0, 0.0});
+    const double invCh = 1.0 / static_cast<double>(pcm.size());
+    for (int i = 0; i < useLen; ++i) {
+        const double w = 0.5 - 0.5 * std::cos(2.0 * pi * static_cast<double>(i) / static_cast<double>(useLen));
+        double sum = 0.0;
+        for (const auto& ch : pcm) sum += ch[static_cast<std::size_t>(start + i)];
+        buf[static_cast<std::size_t>(i)] = (sum * invCh) * w;
+    }
+    detail::fftRadix2(buf, false);
+    double pMonoLo = 0.0;
+    for (int k = 1; k < bins; ++k) {
+        const double hz = static_cast<double>(k) * binHz;
+        if ((out.valid40to90 && hz >= 40.0 && hz < 90.0) || (hz >= 90.0 && hz <= 180.0)) {
+            pMonoLo += std::norm(buf[static_cast<std::size_t>(k)]);
+        }
+    }
+
+    out.totalPower = pTot;
+    out.stereoLowPower = (out.valid40to90 ? p40 : 0.0) + p90;
+    out.monoLowPower = pMonoLo;
+    if (pTot > kFloorPower) {
+        out.share40to90 = out.valid40to90 ? (p40 / pTot) : 0.0;
+        out.share90to180 = p90 / pTot;
+    }
+    return out;
+}
+
 } // namespace
 
 std::string computeImprintFingerprint(const std::string& sourceFingerprint,
@@ -560,6 +643,12 @@ std::string computeImprintFingerprint(const std::string& sourceFingerprint,
            << plan.fillDonor->end << "|";
     } else {
         os << "fill:none|";
+    }
+    if (plan.lowDonor.has_value()) {
+        os << "low:" << plan.lowDonor->candidateId << ":" << plan.lowDonor->first << ":"
+           << plan.lowDonor->end << "|";
+    } else {
+        os << "low:none|";
     }
     if (commonEnv && commonEnv->distinctCount >= 3) {
         os << "comm:" << commonEnv->version << ":" << commonEnv->fingerprint;
@@ -779,9 +868,9 @@ ImprintPlan planShotImprint(const io::SourceReader& reader, const analysis::Sour
                             const CommonKitEnvelope* commonEnv, const RoleGapGoal* roleGoal,
                             const analysis::BaseSourceScan* baseScan,
                             const std::optional<ImprintRange>& preferredEnvelopeDonor,
-                            core::CancelToken* cancel) {
+                            core::CancelToken* cancel, ImprintVersion version) {
     ImprintPlan plan;
-    plan.imprintVersion = std::string(kImprintV1);
+    plan.imprintVersion = std::string(imprintVersionString(version));
     if (commonEnv && commonEnv->distinctCount >= 3) {
         plan.commonCandidateIds = commonEnv->sourceCandidateIds;
     }
@@ -1065,7 +1154,76 @@ ImprintPlan planShotImprint(const io::SourceReader& reader, const analysis::Sour
         }
     }
 
-    if (!plan.envelopeDonor.has_value() && !plan.fillDonor.has_value() && plan.commonCandidateIds.empty()) {
+    // 4. SOUND-P5.5 A2: Independent Kick low-end donor selection (NOT dependent on mid/high fillDonor!).
+    if (roleIndex == 0 && !shotPlan.bodyLocked && roleGoal && roleGoal->lowValid && !pool.empty()) {
+        const auto curLow = measureLowBands(preP5Shot.pcm, fs, preP5Shot.leadFrames);
+        const double goal40 = curLow.valid40to90 ? roleGoal->lowShareMedian[0] : 0.0;
+        const double goal90 = roleGoal->lowShareMedian[1];
+        const double goalLowSum = goal40 + goal90;
+        if (!curLow.valid) {
+            plan.lowOmittedReason = "low_window_too_short";
+        } else if (goalLowSum > 0.12 && curLow.combinedShare() < 0.45 * goalLowSum) {
+            const double miss40 = curLow.valid40to90 ? std::max(0.0, goal40 - curLow.share40to90) : 0.0;
+            const double miss90 = std::max(0.0, goal90 - curLow.share90to180);
+            const double missSum = std::max(1e-6, miss40 + miss90);
+            const double w40 = miss40 / missSum;
+            const double w90 = miss90 / missSum;
+
+            struct LowCand {
+                const analysis::CandidateEntry* c = nullptr;
+                ImprintRange range;
+                double score = 0.0;
+            };
+            std::vector<LowCand> lowPool;
+            for (const auto& el : pool) {
+                const auto& sf = el.c->sourceFeatures;
+                if (!sf.hasDetailedFeatures) continue;
+                const double c40 = curLow.valid40to90 ? static_cast<double>(sf.low40to90) : 0.0;
+                const double c90 = static_cast<double>(sf.low90to180);
+                if (c40 + c90 < 0.08) continue;
+                const double matchScore = w40 * c40 + w90 * c90;
+                const double stabScore = sf.lowStabilityValid ? static_cast<double>(sf.lowStability) : 0.35;
+                const double atkPen = (el.c->attack && sf.earlyRatio > 0.70f) ? 0.15 : 0.0;
+                const double sc = 0.60 * matchScore + 0.40 * stabScore - atkPen;
+                lowPool.push_back({el.c, el.range, sc});
+            }
+            std::sort(lowPool.begin(), lowPool.end(), [](const LowCand& a, const LowCand& b) {
+                const auto qa = static_cast<std::int64_t>(std::llround(a.score * 1e6));
+                const auto qb = static_cast<std::int64_t>(std::llround(b.score * 1e6));
+                if (qa != qb) return qa > qb;
+                return a.c->id < b.c->id;
+            });
+
+            // Detailed evaluation on top 2 low candidates only!
+            const std::size_t lowChecks = std::min<std::size_t>(2, lowPool.size());
+            double bestLowDetail = 0.0;
+            std::optional<ImprintRange> bestLowRange;
+            for (std::size_t k = 0; k < lowChecks; ++k) {
+                if (cancel) cancel->throwIfCancelled();
+                const auto pcmL = readCleanRangePcm(reader, lowPool[k].range);
+                if (pcmL.empty()) continue;
+                const auto ml = measureLowBands(pcmL, fs, 0);
+                if (!ml.valid || ml.combinedShare() < 0.10) continue;
+                const double detailMatch = w40 * ml.share40to90 + w90 * ml.share90to180;
+                if (detailMatch > bestLowDetail) {
+                    bestLowDetail = detailMatch;
+                    bestLowRange = lowPool[k].range;
+                }
+            }
+            if (bestLowRange.has_value()) {
+                plan.lowDonor = bestLowRange;
+            } else {
+                plan.lowOmittedReason = "no_eligible_low_donor";
+            }
+        } else {
+            plan.lowOmittedReason = "low_sufficient";
+        }
+    } else if (roleIndex == 0 && shotPlan.bodyLocked) {
+        plan.lowOmittedReason = "body_locked";
+    }
+
+    if (!plan.envelopeDonor.has_value() && !plan.fillDonor.has_value() &&
+        !plan.lowDonor.has_value() && plan.commonCandidateIds.empty()) {
         plan.omittedReason = "no_eligible_donor";
     }
     plan.imprintFingerprint = computeImprintFingerprint(
@@ -1084,13 +1242,15 @@ PreparedShot applyShotImprint(const io::SourceReader& reader, const PreparedShot
     PreparedShot out = inputShot;
     out.imprintReport = ImprintReport{};
     out.imprintReport.imprintVersion = std::string(imprintVersionString(settings.version));
-    out.imprintReport.amount = (settings.version == ImprintVersion::ImprintV1)
+    out.imprintReport.amount = (settings.version != ImprintVersion::OffV0)
                                    ? validateImprint(settings.amount)
                                    : 0.0;
     out.imprintReport.imprintFingerprint = imprintPlan.imprintFingerprint;
     out.imprintReport.envelopeDonor = imprintPlan.envelopeDonor;
     out.imprintReport.fillDonor = imprintPlan.fillDonor;
+    out.imprintReport.lowDonor = imprintPlan.lowDonor;
     out.imprintReport.commonCandidateIds = imprintPlan.commonCandidateIds;
+    out.imprintReport.lowOmittedReason = imprintPlan.lowOmittedReason;
 
     // Exact bypass at m == 0 or off-v0: zero reads, zero STFT, zero re-measurement!
     if (!settings.active()) {
@@ -1119,7 +1279,7 @@ PreparedShot applyShotImprint(const io::SourceReader& reader, const PreparedShot
     }
     const auto envRes = runEnvelopeTransfer(
         inputShot.pcm, fs, lead, roleIndex, envDonorPcm.empty() ? nullptr : &envDonorPcm,
-        commonEnv, m, useCommonTerm, cancel);
+        commonEnv, m, useCommonTerm, cancel, settings.version);
     drum::Channels working = envRes.pcm;
     out.imprintReport.envelopeApplied = envRes.applied;
 
@@ -1285,43 +1445,92 @@ PreparedShot applyShotImprint(const io::SourceReader& reader, const PreparedShot
                             }
                         }
                     }
+                }
+            }
+        }
+    }
 
-                    // Kick-only <180 Hz low-end fill when bodyLocked == false (SOUND-P5 §4.5)!
-                    if (roleIndex == 0 && !shotPlan.bodyLocked && roleGoal->lowValid && copyLen > fs * 35 / 1000) {
-                        const auto loWork = lowPass180(working, fs);
-                        const double totalRms = activeRms100ms(working, fs, lead);
-                        const double loRms = activeRms100ms(loWork, fs, lead);
-                        const double curLowShare = (totalRms > 1e-6) ? (loRms * loRms) / (totalRms * totalRms) : 0.0;
-                        const double goalLowShare = roleGoal->lowShareMedian[0] + roleGoal->lowShareMedian[1];
-                        if (goalLowShare > 0.12 && curLowShare < goalLowShare * 0.45) {
-                            const auto loDonor = lowPass180(alignedDonor, fs);
-                            const double dLoRms = activeRms100ms(loDonor, fs, lead);
-                            if (dLoRms > 1e-5) {
-                                const double lowGain =
-                                    std::clamp(0.30 * m * (totalRms * std::sqrt(goalLowShare) / dLoRms), 0.0, 0.35);
-                                drum::Channels candLow = working;
-                                for (int i = alignStart; i < outLen; ++i) {
-                                    const double u = std::clamp(
-                                        (1000.0 * static_cast<double>(i - lead) / static_cast<double>(fs) - kProtectMs) / kRampMs,
-                                        0.0, 1.0);
-                                    const double w = 0.5 - 0.5 * std::cos(pi * u);
-                                    for (int c = 0; c < chs; ++c) {
-                                        candLow[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] +=
-                                            lowGain * w * loDonor[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)];
-                                    }
-                                }
-                                const auto loAfter = lowPass180(candLow, fs);
-                                const double loRmsAfter = activeRms100ms(loAfter, fs, lead);
-                                if (loRmsAfter > loRms * 1.05) { // verify no low-end phase cancellation!
-                                    working = std::move(candLow);
-                                    out.imprintReport.lowFillApplied = true;
-                                }
+    // 2b. SOUND-P5.5 A2: Independent Kick-only <180 Hz low-end fill (runs regardless of mid/high fillDonor!).
+    if (roleIndex == 0 && !shotPlan.bodyLocked && roleGoal && roleGoal->lowValid &&
+        imprintPlan.lowDonor.has_value()) {
+        const auto lowBeforeMeas = measureLowBands(working, fs, lead);
+        out.imprintReport.lowBefore = lowBeforeMeas.combinedShare();
+        out.imprintReport.lowAfter = out.imprintReport.lowBefore;
+        const double goalLowShare =
+            (lowBeforeMeas.valid40to90 ? roleGoal->lowShareMedian[0] : 0.0) + roleGoal->lowShareMedian[1];
+        if (lowBeforeMeas.valid && goalLowShare > 0.12 &&
+            lowBeforeMeas.combinedShare() < goalLowShare * 0.45) {
+            const auto lowRaw = readCleanRangePcm(reader, *imprintPlan.lowDonor);
+            const int protectFrames = static_cast<int>(std::llround(kProtectMs * fs / 1000.0));
+            const int alignStart = std::min(outLen, lead + protectFrames);
+            const int donorLen = lowRaw.empty() ? 0 : static_cast<int>(lowRaw[0].size());
+            const int copyLen = std::min(donorLen, std::max(0, outLen - alignStart));
+            if (copyLen > fs * 30 / 1000) {
+                drum::Channels alignedLow(static_cast<std::size_t>(chs),
+                                          drum::Signal(static_cast<std::size_t>(outLen), 0.0));
+                const int fadeFrames = std::min(copyLen / 3, std::max(8, fs * 6 / 1000));
+                for (int i = 0; i < copyLen; ++i) {
+                    double env = 1.0;
+                    if (i < fadeFrames) {
+                        env *= 0.5 - 0.5 * std::cos(pi * static_cast<double>(i) / static_cast<double>(fadeFrames));
+                    }
+                    if (copyLen - 1 - i < fadeFrames) {
+                        env *= 0.5 - 0.5 * std::cos(pi * static_cast<double>(copyLen - 1 - i) /
+                                                    static_cast<double>(fadeFrames));
+                    }
+                    for (int c = 0; c < chs; ++c) {
+                        const std::size_t sc =
+                            std::min<std::size_t>(static_cast<std::size_t>(c), lowRaw.size() - 1);
+                        alignedLow[static_cast<std::size_t>(c)][static_cast<std::size_t>(alignStart + i)] =
+                            lowRaw[sc][static_cast<std::size_t>(i)] * env;
+                    }
+                }
+                const auto loDonor = lowPass180(alignedLow, fs);
+                const double totalRms = activeRms100ms(working, fs, lead);
+                const double dLoRms = activeRms100ms(loDonor, fs, lead);
+                if (dLoRms > 1e-5 && totalRms > 1e-6) {
+                    const double baseLowGain =
+                        std::clamp(0.30 * m * (totalRms * std::sqrt(goalLowShare) / dLoRms), 0.0, 0.35);
+                    auto tryLowGain = [&](double g, drum::Channels& candOut, LowBandMeasure& measOut) -> bool {
+                        candOut = working;
+                        for (int i = alignStart; i < outLen; ++i) {
+                            const double u = std::clamp(
+                                (1000.0 * static_cast<double>(i - lead) / static_cast<double>(fs) - kProtectMs) /
+                                    kRampMs,
+                                0.0, 1.0);
+                            const double w = 0.5 - 0.5 * std::cos(pi * u);
+                            for (int c = 0; c < chs; ++c) {
+                                candOut[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)] +=
+                                    g * w * loDonor[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)];
                             }
                         }
+                        measOut = measureLowBands(candOut, fs, lead);
+                        const bool stereoImproved = measOut.stereoLowPower > lowBeforeMeas.stereoLowPower * 1.04;
+                        const bool monoImproved = measOut.monoLowPower > lowBeforeMeas.monoLowPower * 1.03;
+                        const bool notExcessive = measOut.combinedShare() <= std::min(0.85, goalLowShare * 2.2);
+                        return stereoImproved && monoImproved && notExcessive;
+                    };
+
+                    drum::Channels candLow;
+                    LowBandMeasure measLow;
+                    if (tryLowGain(baseLowGain, candLow, measLow)) {
+                        working = std::move(candLow);
+                        out.imprintReport.lowFillApplied = true;
+                        out.imprintReport.lowAfter = measLow.combinedShare();
+                        out.imprintReport.lowOmittedReason.clear();
+                    } else if (tryLowGain(0.5 * baseLowGain, candLow, measLow)) {
+                        working = std::move(candLow);
+                        out.imprintReport.lowFillApplied = true;
+                        out.imprintReport.lowAfter = measLow.combinedShare();
+                        out.imprintReport.lowOmittedReason.clear();
+                    } else {
+                        out.imprintReport.lowOmittedReason = "low_fill_no_improvement";
                     }
                 }
             }
         }
+    } else if (roleIndex == 0 && shotPlan.bodyLocked) {
+        out.imprintReport.lowOmittedReason = "body_locked";
     }
 
     // 3. Safety limits: preserve attack peak, bound broadband RMS shift (+-3 dB), common 0.95 peak cap!
@@ -1381,6 +1590,9 @@ PreparedShot applyShotImprint(const io::SourceReader& reader, const PreparedShot
     out.leadFrames = lead;
     out.peak = pk;
     out.activeRms = activeRms100ms(out.pcm, fs, lead);
+    if (out.imprintReport.lowFillApplied) {
+        out.imprintReport.lowAfter = measureLowBands(out.pcm, fs, lead).combinedShare();
+    }
     if (measurementCalls) ++(*measurementCalls);
     out.renderedFeatures = analysis::measureEvent(out.pcm, fs, lead, std::max(1, outLen - lead));
     return out;
