@@ -24,8 +24,8 @@ inline void fftRadix2Local(std::vector<C>& a, bool inverse) {
 }
 
 inline double combineShape(double x, double lo, double hi, double shapedLo, double shapedHi,
-                           double msFromImpact, double protectMs) noexcept {
-    const double u = std::clamp((msFromImpact - protectMs) / 8.0, 0.0, 1.0);
+                           double msFromImpact, double protectMs, double ramp) noexcept {
+    const double u = std::clamp((msFromImpact - protectMs) / ramp, 0.0, 1.0);
     if (u == 0.0) return x;
     const double w = 0.5 - 0.5 * std::cos(pi * u);
     return x + w * ((shapedLo - lo) + (shapedHi - hi));
@@ -544,6 +544,78 @@ drum::Channels shapeHighErbMap(const drum::Channels& hi, int fs, int lead, int v
     return detail::inverseStftOverlapAdd(stft, cancel);
 }
 
+// V2 runs on the finite assembled shot, before Imprint. Use the same read
+// positions and gains for both channels. No oscillator or independent noise.
+void colourBodyV2(drum::Channels& high, const drum::Channels& dryHigh,
+                  const drum::Channels& low, int fs, int lead, int end,
+                  const MacroSettings& s, const std::array<double, 5>& w,
+                  core::CancelToken* cancel) {
+    if (end <= lead + 1) return;
+    const double character = 2.0 * (s.character - 0.5);
+    const double punch = (s.punch - 0.60) / (s.punch < 0.60 ? 0.60 : 0.40);
+    const double obscurity = std::clamp((0.55 - s.identity) / 0.55, 0.0, 1.0);
+    const double detail = std::clamp((s.identity - 0.55) / 0.45, 0.0, 1.0);
+    const double radial = 1.0 - w[0];
+    const double depth = 0.98 - 0.24 * s.identity;
+    const double a = 1.0 - std::exp(-2.0 * pi * 1950.0 / fs);
+    const int tap1 = std::max(1, static_cast<int>(std::lround(fs * 0.00271)));
+    const int tap2 = std::max(1, static_cast<int>(std::lround(fs * 0.00413)));
+    const int hold = std::max(2, static_cast<int>(std::lround(fs * 0.000155)));
+    const int tail = std::min(end - lead, std::max(1, fs / 400));
+    const double ref = std::max(1e-7, activeRms100msLocal(dryHigh, fs, lead));
+    const double loRef = activeRms100msLocal(low, fs, lead);
+    // A bass-only source still excites the material paths. Remove the
+    // slowly moving part again to keep most of the original fundamental.
+    const double support = std::clamp(0.60 - 0.35 * ref / (loRef + 1e-8), 0.0, 0.60);
+    const double level = std::max(ref, loRef * support);
+    for (std::size_t c = 0; c < high.size(); ++c) {
+        auto& y = high[c];
+        const auto& h = dryHigh[c];
+        const auto& l = low[c];
+        drum::Signal ring1(tap1, 0.0), ring2(tap2, 0.0);
+        double pos = lead, filtered = 0, slow = 0, held = 0, band = 0;
+        for (int i = lead; i < end; ++i) {
+            if ((i & 2047) == 0 && cancel) cancel->throwIfCancelled();
+            const int k = i - lead;
+            const double t = double(k) / fs;
+            const double x = h[i] + support * l[i];
+            double& r1 = ring1[k % tap1];
+            double& r2 = ring2[k % tap2];
+            // Two short feedback delays with different periods and signs.
+            const double metal = 0.68 * r1 + 0.50 * r2 + 0.20 * x;
+            r1 = x + 0.74 * r1;
+            r2 = x - 0.67 * r2;
+            // Quantise actual sample values and hold time, not ERB gains.
+            if (k % hold == 0) held = std::round(x * 12.0 / level) * level / 12.0;
+            const double digital = 0.88 * held + 0.12 * x;
+            // Dark, compressed surface driven by the local source.
+            filtered += a * (x - filtered);
+            const double worn = 1.25 * level * std::tanh(2.2 * filtered / level);
+            // One continuous, falling read-rate sweep, no discontinuous wraps.
+            const int j = std::min(end - 2, static_cast<int>(pos));
+            const double frac = std::clamp(pos - j, 0.0, 1.0);
+            const double alien = std::lerp(h[j] + support * l[j], h[j+1] + support * l[j+1], frac);
+            pos += 0.55 + 0.40 * std::exp(-t / 0.012);
+            const double wet = w[1]*metal + w[2]*digital + w[3]*worn + w[4]*alien;
+            const double change = depth * (wet - radial * y[i]);
+            slow += (1.0 - std::exp(-2.0 * pi * 150.0 / fs)) * (change - slow);
+            double v = y[i] + change - slow;
+            // Identity below its default compresses source detail into short
+            // fragments. Above it, favour intact source over processed detail.
+            v = std::lerp(v, digital, 0.53 * obscurity);
+            v = std::lerp(v, h[i], 0.34 * detail);
+            band += a * (v - band);
+            v += character * (0.85 * (v - band) - 0.48 * band);
+            // Change onset/body contrast instead of scaling the entire shot.
+            v *= std::exp2(punch * (1.8 * std::exp(-t / 0.016) - 0.65));
+            const double fade = std::clamp(double(end - 1 - i) / tail, 0.0, 1.0);
+            y[i] += fade * (v - y[i]);
+        }
+    }
+}
+
+
+
 } // namespace
 
 PreparedShot applyShotShape(const PreparedShot& inputShot, const MacroSettings& userSettings,
@@ -555,7 +627,7 @@ PreparedShot applyShotShape(const PreparedShot& inputShot, const MacroSettings& 
     out.shapeVersion = std::string(shapeVersionString(ctx.version));
 
     // Exact neutral bypass (XY=(0,0), Character=0.5) or off-v0 -> ZERO PCM modification (SOUND-P3 §1)!
-    if (ctx.version == ShapeVersion::OffV0 || isNeutralShape(userSettings)) {
+    if (ctx.version == ShapeVersion::OffV0 || isNeutralShape(userSettings, ctx.version)) {
         return out;
     }
     if (inputShot.pcm.empty() || inputShot.pcm[0].empty() || inputShot.peak <= 1e-9 ||
@@ -605,9 +677,13 @@ PreparedShot applyShotShape(const PreparedShot& inputShot, const MacroSettings& 
     if (cancel) cancel->throwIfCancelled();
 
     // 3. 32-ERB perceptual time-frequency shaping on hi (P3.3)
-    const drum::Channels shapedHi =
+    drum::Channels shapedHi =
         shapeHighErbMap(hi, fs, lead, validObsFrames, protectFrames, userSettings, wMat, cancel);
     if (cancel) cancel->throwIfCancelled();
+
+    const bool v2 = ctx.version == ShapeVersion::ShapeV2;
+    if (v2) colourBodyV2(shapedHi, hi, lo, fs, lead, lead + validObsFrames,
+                         userSettings, wMat, cancel);
 
     // 4. Combine delta with attack protection + short tail-end delta closure (SOUND-P3 §5)
     drum::Channels delta(static_cast<std::size_t>(chs), drum::Signal(static_cast<std::size_t>(n), 0.0));
@@ -627,7 +703,7 @@ PreparedShot applyShotShape(const PreparedShot& inputShot, const MacroSettings& 
                 hi[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)],
                 shapedLo[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)],
                 shapedHi[static_cast<std::size_t>(c)][static_cast<std::size_t>(i)],
-                msFromImpact, protectMs);
+                msFromImpact, protectMs, v2 ? 2.0 : 8.0);
             const double d = (comb - x) * endFade;
             if (!std::isfinite(d)) {
                 throw core::EngineError(core::ErrorCode::InvalidPcm, "Non-finite sample in P3 shot shaping");
@@ -658,7 +734,18 @@ PreparedShot applyShotShape(const PreparedShot& inputShot, const MacroSettings& 
 
     // Reduce excessive delta to keep <= 0.95 peak without attenuating protected attack when possible!
     const double rawPk = peakLocal(combined);
-    if (rawPk > 0.95) {
+    if (v2 && rawPk > 0.95) {
+        // One linked local gain envelope. A single full-scale sample must
+        // never force the dry signal on every frame in the entire shot.
+        double g = 1.0;
+        const double release = 1.0 - std::exp(-1.0 / (0.004 * fs));
+        for (int i = lead + protectFrames; i < n; ++i) {
+            double pk = 0.0;
+            for (const auto& ch : combined) pk = std::max(pk, std::abs(ch[i]));
+            g = std::min(g + (1.0 - g) * release, 0.95 / std::max(0.95, pk));
+            for (auto& ch : combined) ch[i] *= g;
+        }
+    } else if (rawPk > 0.95) {
         double neededScale = deltaScale;
         for (int c = 0; c < chs; ++c) {
             for (int i = 0; i < n; ++i) {

@@ -183,7 +183,7 @@ d2::rendering::AssemblyVersion parseAssemblyOpt(const std::vector<std::string>& 
 
 d2::rendering::ShapeVersion parseShapeOpt(const std::vector<std::string>& args) {
     const auto s = getOpt(args, "--shape");
-    if (s.empty()) return d2::rendering::ShapeVersion::ShapeV1;
+    if (s.empty()) return d2::rendering::ShapeVersion::ShapeV2;
     return d2::rendering::parseShapeVersion(s);
 }
 

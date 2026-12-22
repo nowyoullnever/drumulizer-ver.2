@@ -1488,7 +1488,7 @@ void prepareSlotShot(const io::SourceReader& reader, const analysis::SourceIndex
         slot.plan.attackLocked = slot.attackLocked;
         slot.plan.planId = rendering::computePlanId(idx.contentFingerprint, idx.firstSourceFrame,
                                                     idx.endSourceFrame, idx.engineHz, slot.plan);
-        if (shape == rendering::ShapeVersion::ShapeV1 || imprint.active()) {
+        if (shape != rendering::ShapeVersion::OffV0 || imprint.active()) {
             slot.shot = preparation.prepareAssembled(reader, idx, slot.plan, macros, cancel, 0, {},
                                                      shape, imprint);
         } else {

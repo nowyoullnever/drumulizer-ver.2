@@ -445,7 +445,7 @@ private:
     double variety_ = 0.5;
     analysis::SelectionVersion sourceSelectionVersion_ = analysis::SelectionVersion::MultiV2;
     rendering::AssemblyVersion assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
-    rendering::ShapeVersion shapeVersion_ = rendering::ShapeVersion::ShapeV1;
+    rendering::ShapeVersion shapeVersion_ = rendering::ShapeVersion::ShapeV2;
     rendering::VariationVersion variationVersion_ = rendering::VariationVersion::TakesV2;
     rendering::ImprintSettings imprint_{rendering::ImprintVersion::ImprintV2, 0.35};
     rhythm::SequenceVersion sequenceVersion_ = rhythm::SequenceVersion::PhraseV1;

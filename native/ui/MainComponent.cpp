@@ -1087,8 +1087,18 @@ void MainComponent::setupControls() {
             macros_.materialX = x;
             macros_.materialY = y;
         }
-        if (commit) onMacroGestureEnd(stable::EditParam::Material);
-        else onMacroGestureValue(stable::EditParam::Material, diff);
+        const auto param = stable::EditParam::Material;
+        if (!commit) {
+            onMacroGestureValue(param, diff);
+            return;
+        }
+        // Keyboard and double-click send a single final event without a drag.
+        if (diff) {
+            gestureChanged_ = true;
+            previewRenderedSameAsEnd_ = false;
+            pendingChanges_.add(param);
+        }
+        onMacroGestureEnd(param);
     };
 
     // Sensitivity re-selects from cached BaseSourceScan without re-opening or re-scanning file (SOUND-P1 §6.1)!
@@ -2910,7 +2920,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
 
             auto kit = app::buildActiveKit(*loaded.reader, *idx, macros, kSeed, kRev, nullptr, false, {},
                                            {}, cancel.get(), prep.get(), rendering::AssemblyVersion::LayersV1,
-                                           {}, {}, rendering::ShapeVersion::ShapeV1, false, impSet);
+                                           {}, {}, rendering::ShapeVersion::ShapeV2, false, impSet);
             cancel->throwIfCancelled();
             if (mySerial != safe->sourceSerial_.load(std::memory_order_acquire))
                 return;
@@ -2925,7 +2935,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                     rhythm::resolveSequence(catCopy, *pat, bars, rSeed, rRev, seqVer);
                 app::prepareLoopTakes(*loaded.reader, *idx, kit, *pat, bpmMilli, bars, macros, kSeed,
                                       variety, varVer, rendering::AssemblyVersion::LayersV1,
-                                      rendering::ShapeVersion::ShapeV1, prep.get(), cancel.get(),
+                                      rendering::ShapeVersion::ShapeV2, prep.get(), cancel.get(),
                                       nullptr, false, {}, impSet, &resolvedSeq);
                 loopRes = std::make_shared<app::LoopRenderResult>(app::renderDrumulizeLoop(
                     kit, *pat, catCopy.version(), bpmMilli, bars, rSeed, rRev, kRev, macros,
@@ -2973,7 +2983,7 @@ void MainComponent::requestLoadSource(const std::filesystem::path& path, core::F
                     }
                     safe->sourceSelectionVersion_ = analysis::SelectionVersion::MultiV2;
                     safe->assemblyVersion_ = rendering::AssemblyVersion::LayersV1;
-                    safe->shapeVersion_ = rendering::ShapeVersion::ShapeV1;
+                    safe->shapeVersion_ = rendering::ShapeVersion::ShapeV2;
                     safe->variationVersion_ = rendering::VariationVersion::TakesV2;
                     safe->imprint_.version = rendering::ImprintVersion::ImprintV2;
                     safe->sequenceVersion_ = rhythm::SequenceVersion::PhraseV1;

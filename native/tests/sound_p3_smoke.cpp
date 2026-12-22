@@ -138,6 +138,40 @@ int main() {
     const double centLeft = highBandEnergyCentroidMs(shotLeft->pcm, kFs, shotLeft->leadFrames);
     req(centLeft < centNeutral - 2.0, "High-band energy temporal centroid pulled earlier at Character=0.0");
 
+    // V2 must change the waveform after matching energy. A gain-only
+    // implementation (even one with a different peak) fails this check.
+    const rendering::MacroSettings defaults;
+    const auto v2 = rendering::parseShapeVersion("shape-v2");
+    auto getV2 = [&](const rendering::MacroSettings& m) {
+        return prep.prepareAssembled(reader, *idx, planned.plan, m, nullptr, 0,
+                                     planned.fallbacks, v2);
+    };
+    const auto center = getV2(defaults);
+    const auto oldCenter = prep.prepareAssembled(reader, *idx, planned.plan, defaults, nullptr,
+                                                0, planned.fallbacks, rendering::ShapeVersion::ShapeV1);
+    req(center && oldCenter && center->pcm == oldCenter->pcm, "V2 default centre is transparent");
+    for (int corner = 0; corner < 4; ++corner) {
+        auto m = defaults;
+        m.materialX = (corner & 1) ? 1.0 : -1.0;
+        m.materialY = (corner & 2) ? 1.0 : -1.0;
+        const auto z = getV2(m);
+        req(z && z->lengthFrames == center->lengthFrames && z->leadFrames == center->leadFrames,
+            "V2 preserves shot alignment and length");
+        double xx = 0, yy = 0, xy = 0;
+        for (std::size_t c = 0; c < z->pcm.size(); ++c) {
+            for (int i = 0; i < z->lengthFrames; ++i) {
+                const double x = center->pcm[c][i], y = z->pcm[c][i];
+                req(std::isfinite(y) && std::abs(y) <= 0.950001, "V2 finite peak");
+                if (i < z->leadFrames + protect4ms) req(x == y, "V2 keeps protected attack");
+                else { xx += x*x; yy += y*y; xy += x*y; }
+            }
+        }
+        req(xx > 0 && yy > 0 && std::abs(xy) < 0.995 * std::sqrt(xx*yy),
+            "V2 corner must do more than change gain on the friction fixture");
+    }
+    req(getV2(defaults)->pcm == center->pcm, "V2 reset returns to original PCM");
+
+
     std::cout << "SOUND-P3 SMOKE PASS: neutralMatch=exact maxDiff4ms=" << maxDiff4ms
               << " len=" << shotLeft->lengthFrames << " hiCentroidMs=" << centNeutral << " -> "
               << centLeft << "\n";

@@ -368,7 +368,7 @@ PreparationService::Shot PreparationService::prepareAssembled(
 
     const bool useAssembly =
         (plan.assemblyVersion != rendering::kAssemblySingle) && plan.hasAuxiliaryLayers();
-    const bool useShape = (shape == rendering::ShapeVersion::ShapeV1) && !rendering::isNeutralShape(m);
+    const bool useShape = (shape != rendering::ShapeVersion::OffV0) && !rendering::isNeutralShape(m, shape);
 
     // SOUND-P5 §5: Even when !useAssembly && !useShape (e.g. neutral P3 macros), still pass through P5 finalize!
     if (!useAssembly && !useShape) {
@@ -398,7 +398,7 @@ PreparationService::Shot PreparationService::prepareAssembled(
         // When P3 shaping is active, prepare internal P2 Body with neutral XY/Character so legacy
         // Material/Character paths don't double-apply with P3 (SOUND-P3 §2.3)!
         const rendering::MacroSettings prepMacros =
-            (shape == rendering::ShapeVersion::ShapeV1) ? rendering::neutralShapeMacros(m) : m;
+            (shape != rendering::ShapeVersion::OffV0) ? rendering::neutralShapeMacros(m) : m;
 
         auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, prepMacros, cancel, length);
         rendering::PreparedShot preShaped = *bodyShot;
@@ -435,7 +435,7 @@ PreparationService::Shot PreparationService::prepareAssembled(
 
         // Common P3 shaping point (applied ONCE across single, fallback, and assembled paths!).
         rendering::PreparedShot finalShot = preShaped;
-        if (shape == rendering::ShapeVersion::ShapeV1) {
+        if (shape != rendering::ShapeVersion::OffV0) {
             rendering::ShapeInputContext sctx;
             sctx.roleIndex = plan.roleIndex;
             sctx.version = shape;
@@ -496,7 +496,7 @@ drum::Channels PreparationService::auditionLayer(const io::SourceReader& reader,
     const auto* bodyCand = findCand(plan.bodyId);
     if (!bodyCand) return {};
     const rendering::MacroSettings prepMacros =
-        (shape == rendering::ShapeVersion::ShapeV1) ? rendering::neutralShapeMacros(m) : m;
+        (shape != rendering::ShapeVersion::OffV0) ? rendering::neutralShapeMacros(m) : m;
     auto bodyShot = prepareSingleLocked(reader, idx, *bodyCand, prepMacros, cancel, 0);
 
     std::vector<Component> heldComponents;
@@ -671,7 +671,7 @@ rendering::SourceMaterial PreparationService::material(const io::SourceReader& r
         m.prepared = prepareAssembled(reader, idx, planned.plan, macros, cancel, 0,
                                       planned.fallbacks, shape, imprint);
         m.planId = m.prepared->plan.planId;
-    } else if (shape == rendering::ShapeVersion::ShapeV1 || imprint.active()) {
+    } else if (shape != rendering::ShapeVersion::OffV0 || imprint.active()) {
         rendering::ShotPlan sp;
         sp.bodyId = c.id;
         sp.assemblyVersion = std::string(rendering::kAssemblySingle);
